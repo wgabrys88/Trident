@@ -9,7 +9,7 @@ Trident is no agent that runneth tasks; neither is it a tool which hath a goal s
 
 | | |
 |---|---|
-| Body | `main.py`: 400 lines of Python 3.11, Windows only |
+| Body | `main.py`: 401 lines of Python 3.11, Windows only |
 | Minds | Sessions of the Cursor agent, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
 | Memory between lives | `memory.png`: one image which the organism draweth |
@@ -834,6 +834,7 @@ OBSERVED from the journals and rest records of those days:
 - Upon VB-Audio Virtual Cable, the daemon heard a two-sentence injection. Delay-and-gain echo cancellation locked at 1638 samples at 16 kHz. After residual playback was ignored, the mouth did not transcribe its own line. Barge-in cut a longer line when user speech was injected, and the ear heard the injected words.
 - Upon the real Microphone Array and Speakers, the owner was heard. The first room loop cut utterances, and fragments of the mouth were heard as speech. The recognition was then moved off the audio worker, the end of a turn was lengthened unto 1.2 s, and playback was held across streamed sentences. Thereafter the owner was heard asking that the work be committed and pushed, that memory be updated, that running processes be closed, and that the life stop.
 - The talking mind is a Cursor session of the same model. It is not a faster local model. `.venv` was not committed.
+- `_talk` first kept the two-second connect timeout upon the socket, therefore a longer `speak()` looked dead and started extra `talk.py` copies. After connect, `sock.settimeout(None)` was written. The owner saw the extra processes and asked that everything be stopped. Commit `4f0cedd` was pushed.
 
 ## 12. Known weak points
 
@@ -856,7 +857,7 @@ Facts from reading the code on 2 Dec 2026, and from lives thereafter where a dat
 | 13 | `keys()` given a character which the layout of the keyboard cannot type presseth an undefined key. `write()` typeth any character. | Not exercised |
 | 14 | `records()` readeth `life_*.md` only, and the times thereof carry no date; the name of the file doth. | Yes, 15 Nov |
 | 15 | This file and the untracked `history\` folder lie in the workspace, therefore a mind may read them. | The choice of the owner, 2 Dec |
-| 16 | The duplex daemon in `.venv\talk.py` stayeth up after a life resteth, unless it is stopped. A talking mind of Cursor is slower than a spoken turn. Room echo cancellation is weaker than the cable path. | Life 14284, 22 Dec 2026 |
+| 16 | The duplex daemon in `.venv\talk.py` stayeth up after a life resteth, unless it is stopped. A talking mind of Cursor is slower than a spoken turn. Room echo cancellation is weaker than the cable path. A two-second socket timeout once made `speak()` start extra daemon copies; the wait after connect is now unset. | Life 14284, 22 Dec 2026 |
 
 ## 13. Open questions and proof runs
 
