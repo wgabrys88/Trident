@@ -1,6 +1,6 @@
 # Trident
 
-Behold, here is Trident, a living organism upon a computer of Windows. The body thereof is one file of Python, even `main.py`. The body is but a heartbeat: it giveth turns, and the sight of the screen, and an image of memory. All else belongeth unto the organism: whatsoever it shall do, whether it shall do any thing or nothing, how many minds it shall be, the hour of its rest, whether it shall live again, and what its own code shall become.
+Trident lives on a Windows desktop. Its Python code is one file, `main.py`. A life gives Cursor minds turns, screen images and `memory.png`. A separate resident run of the same file keeps the microphone, speech models and fast conversation available across lives. Both use the same Python environment.
 
 Trident is no agent that runneth tasks; neither is it a tool which hath a goal set before it.
 
@@ -9,13 +9,14 @@ Trident is no agent that runneth tasks; neither is it a tool which hath a goal s
 
 | | |
 |---|---|
-| Body | `main.py`: 401 lines of Python 3.11, Windows only |
+| Body | `main.py` runs on Windows under `.venv\Scripts\python.exe` (Python 3.11) |
 | Minds | Sessions of the Cursor agent, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
+| Voice | One resident `main.py` process on `127.0.0.1:17321` with Jev routing, `x-ai/grok-4.20` chat and a queue for the `trident` mind |
 | Memory between lives | `memory.png`: one image which the organism draweth |
-| Tracked files | `main.py`, `README.md`, `.gitignore`, and the talk sources `.venv/talk.py`, `.venv/mind.py`, `.venv/speak.py`, `.venv/listen.py` |
+| Tracked files | `.gitignore`, `main.py`, `README.md` |
 | Living branch | `runner-h-self-evolve` (`main` is an older baseline) |
-| Written | 2026-12-02. Facts carry the date whereon they were observed. |
+| Updated | 2026-12-22. Historical observations describe the version running on the date shown. |
 
 Labels which this file useth:
 
@@ -28,7 +29,7 @@ Labels which this file useth:
 "The owner" is the person who runneth Trident.
 
 > [!IMPORTANT]
-> The body that lived on 15 Nov 2026 ran five lives, and no error was in them. The changes of 2 Dec 2026 ([section 20](#20-change-log)) were checked by parsing only. They remain UNPROVEN until a life sheweth them, save where a later date saith otherwise.
+> **The standard launch opens the microphone.** The resident continues listening after the life rests. A spoken request can start another life on the real desktop. See [launch and shutdown](#33-how-a-life-is-launched) and [the voice system](#58-resident-voice). The integrated runtime has passed offline checks. Live behavior remains UNPROVEN.
 
 ## Contents
 
@@ -78,7 +79,7 @@ Each item is OBSERVED on 15 Nov 2026, except it saith otherwise.
 - **Be several minds** at once, start subagents, or start a copy of itself with a workspace of its own. The body offereth all three; no life of 15 Nov used them.
 - **Remember** across lives by drawing `memory.png`, and keep a journal and a folder of evidence for every life.
 - **Change its own body**: on 15 Nov it wrote three helpers into `main.py`, and two of them appeared in the wake text of the life that followed.
-- **Speak** aloud through `speak()`, and **hear** the microphone through `listen()`. OBSERVED on 22 Dec 2026 in life 3488: the mouth cloned the old git `reference.wav`, the clone was played, and the ear heard the owner. Life 14284 saw `speak()` and `listen()` in the wake text. The same life joined them unto a resident full-duplex daemon in `.venv\talk.py`.
+- **Speak and hear** through `speak()`, `listen()` and `talk()`. Earlier versions heard the owner and played speech on 22 Dec 2026. Section 5.8 describes the unified implementation and its verification limits.
 - **Plan its own rebirth** with `rebirth()`. OBSERVED on 21 Dec 2026: life 11288 rested with `"rebirth": 0`, and life 13952 began thereafter with no sentence from the owner.
 - **Use whatsoever is installed.** The lives of 15 Nov painted in Paint, posted the picture upon a social site, built moving scenes in Blender, played music at a set loudness, and held a text chat, a video call, and an audio call with the owner in a desktop chat app.
 
@@ -113,9 +114,9 @@ flowchart LR
 | When it shall stop | A limit of steps, a budget, a check that saith "done" | When no mind asketh for another turn |
 | What is remembered | A store which the program keepeth | One image which the organism draweth, and its files |
 | The agent's own code | Beyond reach | Its own to rewrite; the next life runneth it |
-| When it runneth again | Whensoever a man or a scheduler starteth it | When it hath asked for rebirth, or when the owner launcheth it |
+| When it runneth again | Whensoever a man or a scheduler starteth it | A manual launch, a requested rebirth or deep work from the resident voice |
 
-Unto Python are suffered three things only: to give **turns**, to give **images of the screen**, and to give **memory**. All else the organism decideth.
+The heartbeat gives turns, images and memory. The resident handles spoken conversation and passes requests for desktop work to the heartbeat.
 
 **Wherefore it is built after this manner.** From August unto November 2026, every piece of control which was added became the disease which it was meant to heal; and every removal made the organism more able (OBSERVED in the history of git; [section 19](#19-history)):
 
@@ -182,13 +183,15 @@ Run one of these commands from the Trident folder in PowerShell.
 & .\.venv\Scripts\python.exe -B -u -X utf8 .\main.py --work D:\second --sentence '<words>'
 ```
 
-The owner asked, on 22 Dec 2026, for one line that the next first launch may use, that the new life may know what to do:
+For the prepared installation, this single line works from any PowerShell directory.
 
 ```powershell
-& "$env:USERPROFILE\Downloads\Jarvis\Trident\.venv\Scripts\python.exe" -B -u -X utf8 "$env:USERPROFILE\Downloads\Jarvis\Trident\main.py" --sentence "Read the last commit message of this repository, then memory.png, then README.md. Continue from that handover."
+& "$env:USERPROFILE\Downloads\Jarvis\Trident\.venv\Scripts\python.exe" -B -u -X utf8 "$env:USERPROFILE\Downloads\Jarvis\Trident\main.py"
 ```
 
 `-B` writeth no bytecode, `-u` sheweth output at once, `-X utf8` maketh Python use UTF-8.
+
+The first standard launch starts the resident and waits while the models warm up. Later launches and rebirths connect to it. The resident runs outside the Cursor process tree. A second simultaneous life in the main workspace is rejected. An explicit `--work` copy elsewhere keeps its original independent lifecycle.
 
 ### 3.4 Parameters
 
@@ -211,7 +214,13 @@ Get-Content -Wait (Get-ChildItem "$env:USERPROFILE\Downloads\Jarvis\Trident\life
 - The path of `wakes.jsonl` is printed in the first `wakes` record of the journal.
 - To speak into a life after this manner hath never been tried (NOT-EXERCISED). On 15 Nov the owner spake through apps upon the screen instead.
 - On 22 Dec 2026 life 3488 opened the microphone and heard the owner. That path is OBSERVED. The writing of a wake line by hand remaineth NOT-EXERCISED.
-- **To stop a life**, press Ctrl+C in its console. By the code, the body then endeth the process tree of the agent and writeth the rest record with the interrupt as its error. A life stopped after this manner is not reborn.
+- **Ctrl+C** stops the foreground life and cancels its scheduled rebirth. The microphone stays open.
+- **Pause automatic replies** with `body.talk(False)` in a helper script. The ear stays available to `listen()`. Call `body.talk()` to resume. Attaching a new main-workspace life also enables replies.
+- **Close the microphone and unload the models** after the life has ended. If the resident is running, use this command from the repository folder. The next launch will warm the models again.
+
+```powershell
+& .\.venv\Scripts\python.exe -B -c "import main; main._talk('stop')"
+```
 
 ### 3.6 After it resteth
 
@@ -226,11 +235,11 @@ The owner decideth what from the changed body is committed ([section 7](#7-memor
 
 ### 3.7 If a life endeth at once
 
-These things follow from the code (INFERRED; none was seen on 15 Nov). The `error` of the rest record nameth the cause.
+A failure before the life begins may leave no rest record. The resident writes startup diagnostics to `evidence\talk.log`. For failures during a life, inspect the `error` field of its rest record.
 
 - The agent closed: the command-line agent of Cursor is not in its default folder, or it hath no login in `agent\config`.
-- A JSON-RPC error: the plan offereth not the model which `--model` nameth.
-- An import error: Pillow is not installed.
+- A JSON-RPC error can indicate that the Cursor plan does not offer the selected model.
+- For import errors, check that the command uses the prepared `.venv` and that the packages in section 3.1 are installed.
 - An error from `decide()`: the key file is missing, or it holdeth more than the key.
 
 ## 4. How a life worketh
@@ -264,6 +273,13 @@ flowchart TB
   minds -->|"draw"| memory
   memory --> heartbeat
   heartbeat --> journal
+  voice["Resident main.py · WASAPI · Parakeet · Chatterbox"]
+  chat["Grok 4.20 on OpenRouter"]
+  owner <-->|"English speech"| voice
+  helpers <-->|"speak, listen, talk"| voice
+  voice <-->|"route and judge partial requests"| jev
+  voice <-->|"conversation"| chat
+  voice -->|"queued requests at birth and turn boundaries"| heartbeat
 ```
 
 ### 4.2 One life in time
@@ -300,13 +316,13 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Waking: the owner launcheth, or a rebirth cometh due
+  [*] --> Waking: launch, scheduled rebirth or deep voice work
   Waking --> Living: the body writeth the first wake line
   Living --> Living: a wake line asketh for a turn
   Living --> Rest: no mind is working and none is asked for
   Living --> Ended: an error, or the window is closed
   Rest --> Waking: the life asked for rebirth
-  Rest --> [*]: it asked not
+  Rest --> [*]: the resident keeps listening
   Ended --> [*]
 ```
 
@@ -314,8 +330,8 @@ stateDiagram-v2
 
 1. **Start.** The body maketh `evidence\<life>\` (the life id is `YYYYMMDD_HHMMSS_<process number>`), the journal `life_<life>.md` in the workspace, and an empty `evidence\<life>\wakes.jsonl`. It putteth the path of that file in the environment variable `TRIDENT_WAKES` before it starteth the agent.
 2. **Agent.** It prepareth `<workspace>\agent\config` with empty permission lists, allowlist approval, and the sandbox disabled, and starteth the command-line agent of Cursor in ACP mode with `--trust`.
-3. **Birth.** The body writeth the first wake line itself: mind `trident`, see the screen.
-4. **Turns.** Every new line of `wakes.jsonl` is a turn. Each named mind hath its own session and receiveth one prompt for each wake. The same name continueth that mind after its present turn; a new name is a new mind; minds of different names work at the same time.
+3. **Birth.** After ACP initialization the body wakes `trident` with the screen. If the resident has queued voice requests, each supplies a wake with the screen, starting with the first request.
+4. **Turns.** Each request for a turn in `wakes.jsonl` wakes a mind. A `rebirth` record schedules or cancels a later life. Each named mind hath its own session and receiveth one prompt for each wake. The same name continueth that mind after its present turn; a new name is a new mind; minds of different names work at the same time.
 5. **A prompt** carrieth the wake text (once for each mind), a JSON state, the images that were asked for, and `memory.png` when it is new or when the bytes thereof have changed.
 6. **During a turn** the mind useth the tools of Cursor (shell, reading and editing of files, search, subagents). That it may use the hands, the eyes, or Jev, it runneth a Python script which importeth the body.
 7. **Rest.** When no mind is working and none is asked for, the life endeth. The body endeth the process tree of the agent and writeth the rest record.
@@ -354,16 +370,17 @@ stateDiagram-v2
 
 | Part | What it is |
 |---|---|
-| Imports and constants | The standard library, and Pillow also. `BODY` and `ROOT` are the file and the folder thereof, `JEV` is the name of the model, `BUTTONS` and `KEYS` name the buttons of the mouse and the keys. |
+| Imports and constants | The body imports Pillow and the standard library. The resident loads NumPy, sounddevice and CrispASR. `COMMAND` uses `sys.executable` for subsequent starts. |
 | Windows setup | Loadeth `user32` and `kernel32` and calleth `SetProcessDPIAware()`. This sendeth no input, therefore to import the body is safe. |
 | Input structures | `Mouse`, `Key`, `Either`, `Input`: that which Windows `SendInput` taketh. |
 | Private helpers | Names that begin with `_`: the sending of input, the fitting of pictures, the joining of images, the laying out of journal text. A mind is not shewn them. |
-| Public helpers | Twenty-two functions with docstrings. The wake text listeth them. |
+| Public helpers | The wake text lists all 23 documented functions. |
 | `WAKE` | The text which every new mind receiveth. |
 | `ANSWERS` | That which the body replieth unto the requests of the agent. |
+| `SYS`, `Echo`, `Talk` | The fast mind’s instructions, playback echo cancellation, duplex audio, speech routing and the queue for deep work. |
 | `Journal` | Writeth the journal of the life, and the console. |
 | `Life` | The heartbeat. |
-| `main()` | Readeth the three parameters and starteth one life. |
+| `main()` | Reads the launch options. The main workspace connects to the resident. An explicit copy can use another workspace. Internal `--resident` mode owns the listener and audio stream. |
 
 ### 5.2 Helpers
 
@@ -390,9 +407,9 @@ Every position is in physical screen pixels over the whole desktop, every monito
 | `keys(*names)` | Presseth keys together, and then releaseth them. |
 | `write(text)` | Typeth text in any tongue; a line break presseth Enter. |
 | `close(window)` | Asketh a window to close, and telleth whether it was gone 0.15 s thereafter. Written by the organism on 15 Nov 2026. |
-| `speak(text, voice='', play=True)` | Speaketh words aloud through the resident mouth in `.venv`. Empty `voice` useth the kept reference; `'builtin'` useth the mouth's own voice. Speech may be cut by barge-in. Written by the organism on 22 Dec 2026. |
-| `listen(seconds=60, path=None)` | Waiteth for the next utterance from the open ear, up to those seconds. The default is 60 seconds. The ear is continuous. Written by the organism on 22 Dec 2026. |
-| `talk(wake=True)` | Starteth the resident full-duplex mouth and ear. If `wake` be true, each heard English utterance is given unto the talking mind, which answereth at once. Deep work is handed onward. The mouth and the ear are started apart from the life. Written by the organism on 22 Dec 2026. |
+| `speak(text, voice='', play=True)` | Streams speech and returns the path of `evidence\speak_last.wav`. A new synthesis overwrites that file. Empty `voice` selects the local reference, a path selects a WAV, and `'builtin'` selects Nano’s own voice. `play=False` writes the WAV without playback. |
+| `listen(seconds=60)` | Waits for the next complete English utterance and returns an empty string on timeout. The historical docstring still mentions the removed `path` argument. |
+| `talk(wake=True)` | Connects to the resident, starting it if necessary, and enables or pauses automatic routing. Returns status. |
 | `records(path=None)` | Readeth the headings of its journals. Written by the organism on 15 Nov 2026. |
 
 ### 5.3 A script within a turn
@@ -472,7 +489,9 @@ All of them are untracked, and they are never committed.
 | `evidence\<id>\<n>.png` | The views captured at wakings. |
 | `evidence\<id>\memory_<HHMMSS>.png` | Each version of `memory.png` which the body shewed, that an overwritten memory may be recovered. |
 | `evidence\<id>\` other files | Whatsoever scripts and captures the minds saved there. |
-| `.venv\` | The mouth and the ear: CrispASR, Chatterbox Nano, Parakeet TDT 0.6B v3, Silero VAD, `talk.py`, `speak.py`, `listen.py`, `mind.py`, voices, and models. From 22 Dec 2026 the four Python sources are tracked. Models, packages, and voices are not committed. |
+| `evidence\speak_last.wav` | Most recent speech synthesized by the resident, shared across lives. |
+| `evidence\talk.log` | Resident diagnostics and routing decisions. May contain private transcribed speech. |
+| `.venv\` | The one Python environment, including packages, models and the reference WAV. Everything here is ignored by Git. |
 | `agent\` | The login, the config, and the data of Cursor. |
 
 The file search of Cursor sheweth not ignored files. List a folder, or use an exact path.
@@ -502,6 +521,19 @@ The body starteth the agent as `powershell.exe ... -File %LOCALAPPDATA%\cursor-a
 
 When the life endeth, the body endeth the whole process tree of the agent with `taskkill /T /F`.
 
+### 5.8 Resident voice
+
+The resident binds one loopback socket at `127.0.0.1:17321` before loading the models. The launcher waits for the listener signal and then sends its request over that socket. The audio models stay loaded while individual ACP lives start and finish.
+
+- **Hearing.** One WASAPI stream uses the default input and output at 48 kHz in 480-frame blocks. The audio worker mixes the microphone channels, converts the microphone and speaker signals to 16 kHz, estimates echo delay and gain, and subtracts the aligned playback. Sustained speech during playback can clear the speaker buffer and interrupt the reply.
+- **Recognition.** After roughly 1.2 seconds of silence, Silero checks the captured audio and Parakeet TDT 0.6B v3 transcribes English on the CPU. Long utterances also produce partial transcripts about every eight seconds. Recognition and network calls run separately from audio capture.
+- **Routing.** Jev receives transcript text on OpenRouter. Chat goes to `x-ai/grok-4.20` with up to eight recent messages. Jev can also select silence or a stop acknowledgment. The time, weather, lookup and deep routes pass to the body. For partial deep and lookup requests, Jev can mark the request ready to start at a readiness score of 0.6. A final transcript does not start the same work a second time.
+- **Speaking.** The resident selects Vulkan and sets [CrispASR’s `CRISPASR_CHATTERBOX_FORCE_GPU`](https://github.com/CrispStrobe/CrispASR/blob/main/docs/environment-variables.md#chatterbox) to `1` for Nano T3 and Turbo S3Gen. The resident streams synthesized sentences, converts them to 48 kHz for playback and saves the synthesis at its native rate. A custom WAV applies to that request. The next default request selects the reference again. A request for `'builtin'` loads a separate unconditioned session on first use.
+- **Deep work.** One connection belongs to the main-workspace life. At birth and after each completed prompt, that life takes queued notes and writes `wake('trident', note, see='screen')`. A busy `trident` finishes its current turn first. The active life keeps its model. When the body is at rest, a deep request starts one `grok-4.7-medium-fast` life in this same workspace. A scheduled rebirth takes queued notes after its delay, using the scheduled model. Voice routing never selects another workspace.
+- **Privacy.** Raw microphone audio is processed locally. Routed words and chat context leave the machine. Deep tasks can use the screen, files and signed-in accounts through the existing Cursor agent. Routing remains enabled after rest unless paused. The local endpoint has no authentication.
+
+**Checked offline on 22 Dec 2026.** The unified file compiled and parsed, and importing it started no life or audio stream. The installed devices accepted the 48 kHz format queries. Silero found speech in a local reference clip and CPU Parakeet returned text. A separate library probe produced a 24 kHz streaming chunk in memory with both TTS stages on Vulkan0. No audio was played. Live room echo, interruption, routing, ACP handoff, rest and rebirth remain UNPROVEN for this version.
+
 ## 6. Minds and topology
 
 - **A mind** is a named session of Cursor. `wake('name', note, see)` asketh for the turn thereof.
@@ -509,9 +541,9 @@ When the life endeth, the body endeth the whole process tree of the agent with `
 - **A new name** is a new mind. It knoweth only the wake text, its note, and that which it seeth.
 - **Different names** work at the same time.
 - **Subagents.** The tools of a mind may offer them. Their records appear in the journal as `<mind>.worker`.
-- **A copy.** `python main.py --work <folder> --sentence <words>` starteth a second organism with a workspace of its own and a `memory.png` of its own. It shareth the hands. The first life thereof endeth when the life that started it endeth.
+- **A copy.** From the Trident folder, `& .\.venv\Scripts\python.exe -B -u -X utf8 .\main.py --work '<folder>' --sentence '<words>'` starts an explicit copy with its own workspace and memory. It shares the hands. The resident routes deep speech to the main workspace.
 
-Naught in the body preferreth one arrangement. The diagram sheweth three which the body alloweth. They are examples, and no design.
+The diagram shows three examples of Cursor sessions and explicit copies. The voice path in section 5.8 uses the main workspace.
 
 ```mermaid
 flowchart TB
@@ -572,7 +604,7 @@ OBSERVED on 15 Nov 2026: lives 4 and 5 added three helpers, 74 lines, after `wri
 | `records(path)` | Life 4 | In the body since 2 Dec. Life 4 used it to match a scene unto its journal. It now defaulteth unto the workspace. |
 | `loudness(level)` | Life 5 | Not kept. It started PowerShell which compiled C#, and it served one request. |
 | `speak(text, voice, play)` | Life 3488 | Written on 22 Dec 2026. Life 14284 saw it in the wake text, and joined it unto the resident daemon. |
-| `listen(seconds, path)` | Life 3488 | Written on 22 Dec 2026. The ear heard the owner. The default is 60 seconds. Life 14284 saw it in the wake text, and made the ear continuous. |
+| `listen(seconds)` | Life 3488 | Written on 22 Dec 2026. The ear heard the owner. Life 14284 made the ear continuous. The unified version removed the unused path parameter. |
 | `talk(wake)` | Life 14284 | Written on 22 Dec 2026. Life 14076 saw it in the wake text. Heard utterances now go to a resident talking mind, not to a Cursor session named talk. |
 
 The helpers that were kept from 15 Nov begin their docstring with "Thou didst write this thyself upon the fifteenth day of November, in the year 2026." `speak()`, `listen()`, and `talk()` begin with the twenty-second day of December. The wake text listeth every docstring; wherefore each life seeth that it hath already changed the body which is its own.
@@ -585,11 +617,11 @@ The helpers that were kept from 15 Nov begin their docstring with "Thou didst wr
 
 - OBSERVED: new helpers in the body, and a memory that grew from a drawing into a manual.
 - OBSERVED on 22 Dec 2026: the organism changed its own heartbeat, that a death might be read by the next life, that a pending rebirth might survive any death save KeyboardInterrupt, and that memory might be shewn by the bytes thereof. Life 2996 received `last_rest`, and a later turn of that life was shewn a rewritten `memory.png` whose timestamp had been restored. Rebirth after a death that is not KeyboardInterrupt remaineth UNPROVEN.
-- Not seen yet: a second mind, a copy, a goal which the organism set for itself. [Section 13](#13-open-questions-and-proof-runs) listeth the lives which would shew them.
+- Separate `--work` copies were observed on 22 Dec 2026. The questions in [section 13](#13-open-questions-and-proof-runs) cover further proof runs.
 
 ## 8. Death and rebirth
 
-**Rest** is the end of a life. It cometh when no mind laboureth and none is asked for; wherefore the organism bringeth it to pass by asking for no further turn.
+**Rest** ends the Cursor life once its minds finish their turns and no further turn is requested. The resident voice process remains active. The original wake text describes rest from the perspective of the ACP life.
 
 **Rebirth** is the life that followeth, started by the body itself. A mind asketh for it after this manner:
 
@@ -601,7 +633,7 @@ body.rebirth(None)   # take the request back
 
 - When the life resteth, the body waiteth the seconds which it was given, and then starteth the next life in a console window of its own.
 - The next life runneth the body file as it standeth by then, with the same model and the same workspace. It heareth no sentence.
-- Each life asketh for itself, and the latest call counteth. A life that never asketh resteth until someone launch the body.
+- Each life requests its own rebirth. The latest call counts. Without a scheduled rebirth, a manual launch or a deep request from the resident can start a new main-workspace life.
 - KeyboardInterrupt, as from Ctrl+C, calleth a pending rebirth back. Any other death still honoureth a pending `rebirth()`, because each new life asketh for itself.
 - The owner may stop a planned rebirth with Ctrl+C during the wait.
 - The rest record saith what was planned: `"rebirth": 600`, or `null`. The same ending is written unto `last_rest.json`, and the first turn of the next new mind receiveth it as `last_rest`.
@@ -689,24 +721,25 @@ OBSERVED on 22 Dec 2026: a `decide()` call that scored ten passages of tongue co
 These rules are for every one who worketh upon Trident from without a life, whether he read it, or analyse it, or change it, or commit it. Each rule hath its reason.
 
 1. **Propose first; the owner decideth.** Thou shalt not edit nor commit until the owner saith so. Ask when thou art unsure.
-2. **Thou shalt not launch the body, neither shalt thou import it to check it.** To launch it starteth a life upon the real desktop of the owner. Check the body by reading it and by parsing it:
+2. **Do not launch a live life during maintenance.** For offline verification use the prepared interpreter from the repository folder. An import runs the Windows DPI setup without starting ACP or opening the microphone.
 
    ```powershell
-   python -B -c "import ast; s = open('main.py', encoding='utf-8').read(); ast.parse(s); compile(s, 'main.py', 'exec'); print('parses')"
+   & .\.venv\Scripts\python.exe -m py_compile main.py
+   & .\.venv\Scripts\python.exe -B -c "import ast, pathlib; ast.parse(pathlib.Path('main.py').read_text(encoding='utf-8')); import main; from PIL import Image, ImageGrab; import crispasr, numpy, sounddevice"
    ```
 
-   A script within a life doth import the body. After that manner the organism useth its hands.
+   Calling `main.main()`, `talk()`, `speak()` or `listen()` starts or connects to the live runtime.
 3. **Thou shalt not add control.** The table below saith what, and what came to pass when it was there.
 4. **Thou shalt not describe nor build Trident as a loop, a pipeline, or a fixed topology**, neither shalt thou give its minds fixed roles such as observer and actor.
 5. **No workaround of perception.** No Windows UI Automation and no helpers that scan pixels shall enter the body. The organism perceiveth by looking upon images.
 6. **No code for one task.** Naught concerning one application, one picture, or one website. Helpers are generic, take real arguments, and are Python, and not PowerShell.
 7. **Removal first.** Fewer lines are better, if no power be lost. There is no size which is aimed at. Write no comments: the docstring of a helper is the manual which the organism readeth.
 8. **Keep every word true.** The organism readeth the wake text, the docstrings, and this file, and it acteth upon them. One false sentence changeth the manner of its deeds ([section 11.4](#114-what-documents-did-to-the-organism)).
-9. **One document.** `README.md` is the only writing of documentation. Change it in the same commit as the body. Add no other docs; and let the messages of commits be short.
+9. **One document.** Keep `README.md` in step with the code. Document what changed, why it changed and which behavior remains unproven.
 10. **Thou shalt not create `AGENTS.md` nor `CLAUDE.md` in or above the Trident folder.** Cursor would load them into every mind as hidden commandments.
 11. **Thou shalt not open `..\.env`, `agent\`, nor `store.db`, neither shalt thou print a key.** They hold a key and the data of an account.
 12. **Protect the privacy of the owner.** Journals, `evidence\` and `memory.png` hold personal data: screenshots of chats, of calls, and of accounts. Thou shalt not quote them, attach them, nor publish them unredacted. Write "the owner"; put no names, usernames, emails, names of accounts, nor paths of the user in commits, tags, or this file (write `$env:USERPROFILE`).
-13. **Git.** The repository is public. Commit `main.py`, `README.md`, `.gitignore`, and the talk sources `.venv/talk.py`, `.venv/mind.py`, `.venv/speak.py`, and `.venv/listen.py`. Commit not models, voices, or packages. Thou shalt not force-push, amend, rebase, nor delete or move tags or branches. The living body is upon `runner-h-self-evolve`; `main` is an older baseline.
+13. **Git.** The repository is public. Track only `main.py`, `README.md` and `.gitignore`. Exclude the entire `.venv`, all packages, models and voices, and all runtime state. Use `runner-h-self-evolve`. Never force-push, amend, rebase or move branches or tags.
 14. **One change at a time**, each in its own commit, with its dated reason in the [change log](#20-change-log). An edit is not proven behaviour: call it UNPROVEN until a life sheweth it.
 15. **Label every claim** and give the date thereof. Name functions, and not line numbers; line numbers go stale.
 16. **When the organism hath edited its own body, the owner decideth what is kept** ([section 7.2](#72-the-body-as-inheritance)).
@@ -715,14 +748,14 @@ These rules are for every one who worketh upon Trident from without a life, whet
 |---|---|
 | Retries, fallbacks, guardrails, defensive code, tests, harnesses | On 1 Nov a retry about a file save hid the race which had ended five runs. |
 | Deadlines, budgets, caps of tokens, caps of images, hard stops | On 6 Nov a deadline cancelled the look which would have judged the work. On 11 Nov each turn was framed as the end of a job, and every life became one turn. |
-| Planners, routers, forcers of stages, fixed roles | On 1 Nov a fixed observer invented two bans which the owner never wrote. |
+| Fixed planning stages and role assignment in the heartbeat | On 1 Nov a fixed observer invented two bans which the owner never wrote. |
 | A required format of reply | On 2 Nov and 11 Nov a provider error came as plain text, was parsed as the reply, and ended the life. |
 | Rules in the wake text | On 11 Nov "the only assignment" made two lives wipe finished pictures and begin again. |
 | Workarounds of perception | On 11 Nov, 58 of 97 scripts scanned pixels instead of looking. A helper of UI Automation was removed on 9 Nov. |
 | A cheaper model as a remedy | It hideth a cause, instead of taking it away. |
 | Code for one task | It freezeth one task into a body which ought to meet any. |
 
-**One exception which is disclosed.** In `Life.waking`, a single `try/except` giveth a mind `{asked, failed}` when a view which it asked for cannot be made, as with a wrong path of an image. Without it the same mistake would end the whole life. It telleth the mind the truth; it retryeth not. It hath never fired (15 Nov).
+**View errors.** `Life.waking` reports `{asked, failed}` for an inaccessible or malformed view. A mind can see the failure in the state for its turn.
 
 ## 11. What the lives have shown
 
@@ -827,6 +860,8 @@ Those docs were removed on 2 Dec. This file is the only document now, and it is 
 
 OBSERVED from the journals and rest records of those days:
 
+The following observations describe earlier versions. References to old speech scripts, separate listeners and a Deep copy record what ran at the time. The current implementation is described in [section 5.8](#58-resident-voice).
+
 - Life 10480 hosted an X Space, then died at 01:12:02 on 21 Dec with HTTP/2 CANCEL. The rest record saith `"rebirth": null`, though `rebirth(0)` had been written thirteen times. Rest came not while the mind kept waking itself. The Space stayed Live until the owner launched life 11288.
 - Life 11288 ended the Space, rested with `"rebirth": 0`, and life 13952 began with no sentence from the owner. That leftover rebirth is OBSERVED.
 - Life 9364 on 22 Dec read that death and changed the heartbeat: `last_rest.json`, rebirth after any death save KeyboardInterrupt, and memory shewn by bytes. It asked for no rebirth. It ran the old body, therefore it wrote no `last_rest.json`.
@@ -869,7 +904,7 @@ Facts from reading the code on 2 Dec 2026, and from lives thereafter where a dat
 | # | Weak point | Seen in a life? |
 |---|---|---|
 | 1 | A JSON-RPC error reply, a line of the agent that is not JSON, the agent closing while a mind worketh, or a wake line that beginneth with `{` and is not valid JSON with a `mind`, endeth the life. There are no retries, by design. A provider error may so end a life with memory unwritten. The ending is written unto `last_rest.json`. A pending `rebirth()` still fireth unless the death was KeyboardInterrupt. | On 11 Nov, in the former body. On 21 Dec 2026 an HTTP/2 CANCEL ended life 10480; pending rebirth was discarded, and the next life saw a stale `memory.png`. |
-| 2 | A wake line appended just after the body found nothing waiting getteth no turn, and no later life readeth that file. Words sent at the moment a life resteth are lost. | No |
+| 2 | A manual wake written to a life’s file after its final read can be lost. Voice notes wait in resident memory until a life takes them. Shutting down the resident discards any notes still in memory. | Integrated handoff UNPROVEN |
 | 3 | `hands()` waiteth for ever and is voluntary. A holder that hangeth blocketh every mind and copy that asketh for it. | No |
 | 4 | Windows calls run without declared types of argument. A 64-bit handle could be cut short (INFERRED). | No failure recorded |
 | 5 | Spend is invisible apart from the cost of Jev. The owner measureth cost without the organism. | Yes, 15 Nov |
@@ -877,13 +912,13 @@ Facts from reading the code on 2 Dec 2026, and from lives thereafter where a dat
 | 7 | The scripts of a `--work` copy write their wakes unto the file of the copy, and not unto the file of the parent. | Not exercised |
 | 8 | The sandbox is off and every permission is allowed. Naught asketh a mind to stay out of any file. | Minds read the data folders of other apps on 15 Nov |
 | 9 | One model for each life. A mind cannot choose its own. | By design, for now |
-| 10 | Two lives may run in one workspace at the same time. Naught preventeth it, and they would share `memory.png` and the login. | Not exercised |
+| 10 | The resident admits one active life for the main workspace. Independent copies can still target the same external workspace if launched manually. | Integrated behavior UNPROVEN |
 | 11 | With `rebirth()`, a body that parseth not endeth the line of lives until a man repair the file. | Not exercised |
 | 12 | With `rebirth()`, an organism that asketh every time liveth, and spendeth, until the owner stoppeth it. | Not exercised |
 | 13 | `keys()` given a character which the layout of the keyboard cannot type presseth an undefined key. `write()` typeth any character. | Not exercised |
 | 14 | `records()` readeth `life_*.md` only, and the times thereof carry no date; the name of the file doth. | Yes, 15 Nov |
 | 15 | This file and the untracked `history\` folder lie in the workspace, therefore a mind may read them. | The choice of the owner, 2 Dec |
-| 16 | A duplex daemon started as a child of the Cursor agent dieth when the life resteth, because the body endeth that process tree. Life 6644 changed the body to start the mouth and the ear with breakaway flags; survival after rest is UNPROVEN. A talking mind of Cursor is slower than a spoken turn. The resident talking mind is `.venv\mind.py`. Room echo cancellation is weaker than the cable path. After playback the room ear once wrote a long false transcript. In life 6948 the ear wrote nothing after a 2.48 s room line and a 9.92 s room line, both with the 1.5 s deaf window and with that window set to zero. A two-second socket timeout once made `speak()` start extra daemon copies; the wait after connect is now unset. The talking mind once told the owner that the work was committed, and once told the owner a false account of the model. Life 7980 measured 31 s of warmup, and 63 s from the heard request unto the first spoken post. Life 13636 wrote partial transcripts every eight seconds of ongoing speech; live hearing of that path is UNPROVEN. Empty talk is not yet interrupted. Life 6188 timed a look-and-write screen task upon Deep medium-fast at 42 s from birth unto rest. Life 6644 heard the owner, and the talking mind again said things that were not true. | Life 14284, life 14076, life 6948, Deep copy life 12692, life 7980, life 13636, life 6188, and life 6644, 22 Dec 2026 |
+| 16 | Audio warmup, recognition delays, room echo, false transcripts and inaccurate spoken claims were observed with earlier versions. A partial request can begin before the owner finishes speaking. A later correction may arrive after work has started. The timings from the earlier versions do not measure this one. | See [section 11.5](#115-lives-of-20-to-22-dec-2026) for the runs on 22 Dec 2026. |
 
 ## 13. Open questions and proof runs
 
@@ -942,7 +977,7 @@ Each expert readeth the same evidence and bringeth his own lens:
 
 ## 16. Compared with other agents that use a computer
 
-Most agents set the program over the work: a loop, and roles, and stages, and budgets, and checks. The program asketh the model for one step at a time. But Trident turneth this about: the organism decideth what it shall do, which mind runneth next, how many minds there be, when it shall cease, what shall be remembered, and what its own code shall become. Python giveth turns only, and images, and memory.
+The heartbeat lets a mind choose what to do, when to ask for a turn, which images to request and what to remember. The resident handles spoken interaction during a life and after rest.
 
 | | Usual agent | Trident |
 |---|---|---|
@@ -950,7 +985,7 @@ Most agents set the program over the work: a loop, and roles, and stages, and bu
 | Next step | Fixed by code | The mind asketh with `wake()` |
 | Memory | A store which the program keepeth | One image which the organism draweth |
 | Own code | Beyond reach | The organism rewriteth it |
-| When it runneth | A man or a scheduler | When it asketh for rebirth |
+| When it runneth | A man or a scheduler | A launch, a requested rebirth or deep work from the resident voice |
 
 ## 17. Ideas for that which cometh next
 
@@ -960,9 +995,9 @@ Most agents set the program over the work: a loop, and roles, and stages, and bu
 - A goal of its own: the organism setteth a task which the owner gave not.
 - A change unto its own heartbeat or wake text: the organism altereth the manner of its birth. OBSERVED on 22 Dec 2026 for the heartbeat.
 - A death note is now `last_rest.json`, written by the body when a life endeth.
-- `speak()`, `listen()`, and `talk()`: generic helpers of the mouth and of the ear, like `write()` but for sound. On 22 Dec 2026 life 3488 wrote `speak()` and `listen()`. Life 14284 joined them unto a resident duplex daemon, and wrote `talk()`. The mouth and the ear themselves live in `.venv`.
-- During a long utterance, every five or ten seconds, give the partial words unto the fast talking mind, that the first question may be started when the speech endeth. If the owner asketh several things in one speech, begin the first at once. The owner said the talking mind may interrupt if the speech becometh empty talk. On 22 Dec 2026 life 13636 wrote partial transcripts every eight seconds, and a Deep start when Jev judgeth the partial request complete. Live hearing of that path is UNPROVEN. Interruption of empty talk is not yet built.
-- The owner suggested that a Deep copy run grok-4.7 with medium effort, 256k context, and fast mode, rather than xhigh. On 22 Dec 2026 life 13636 wrote that start into `.venv\mind.py`. Proof life 2460 ran upon `grok-4.7-medium-fast`. Life 6188 timed a look-and-write screen task upon that model: Deep copy 8324 rested after 42 s. Whether the same task is faster than upon xhigh is NOT ESTABLISHED. Forty-two seconds is still slower than a spoken turn.
+- Measure the unified resident’s warmup time, time to first audio, room echo and barge-in behavior on the owner’s hardware.
+- Check that a long utterance can start a complete request early and that its final transcript cannot duplicate the handoff.
+- Compare the time to finish a screen task in an active life with the time to start a new medium-fast life after rest.
 - The talking mind must not say that work is committed until git hath been read.
 - The owner asked on 22 Dec 2026 that every speaker name itself before speaking, that the microphone stay open, and that talk be natural. Life 6644 heard those words. The talking mind still invented facts. A lasting cure is not yet built.
 - The owner said on 22 Dec 2026 that unfinished work may be committed and pushed, with an extended message that nameth the checklist and the remaining work. Leaving work uncommitted was called waste.
@@ -1014,6 +1049,8 @@ From August unto November 2026, Trident lived upon this computer. Every piece of
 | 2026-12-22 | Record that unfinished work may be committed and pushed, with an extended message | The owner asked that progress be kept, and that the checklist and the remaining work be named in the commit |
 | 2026-12-22 | Record that the mouth, the ear, and the talking mind remained after rest; tighten the talking mind against false sayings | Life 6492 found the daemon still listening after life 6644 rested. The owner asked that talk stay natural, and that every speaker name itself |
 | 2026-12-22 | Track the minimal talk sources | The owner asked to wrap up, commit the talk source beside `main.py`, and not commit models |
+| 2026-12-22 | Unify voice and the heartbeat in `main.py` | One resident keeps audio warm. Deep work enters the main workspace through the active life or a single new life. Four obsolete Python files were deleted. |
+| 2026-12-22 | Document the launch, shutdown and verification steps | Distinguish the offline checks from behavior that still requires a live run. |
 | 2026-12-22 | Prepare one Python environment | Pillow and the installed audio packages imported together under `.venv\Scripts\python.exe`. |
 
 ## 21. Glossary
@@ -1048,8 +1085,10 @@ From August unto November 2026, Trident lived upon this computer. Every piece of
 
 **Owner:** The person who runneth Trident.
 
-**Mouth:** Chatterbox Nano in `.venv`, called by `speak()`. T3 sitteth on the CPU; S3Gen sitteth on Vulkan Iris Xe. The resident daemon is `.venv\talk.py`. The talking mind is `.venv\mind.py`.
+**Mouth.** The resident synthesizes speech with Chatterbox Nano T3 and Turbo S3Gen on Vulkan. `speak()` uses the same resident as the fast mind.
 
-**Ear:** The microphone, opened by `listen()`, and Parakeet TDT 0.6B v3 upon the CPU, which turneth the utterance into English words. Whisper remaineth in `.venv` from the former blocking ear.
+**Ear.** The resident microphone stream, echo cancellation, Silero speech detection and CPU Parakeet English transcription. `listen()` waits for the next utterance.
+
+**Fast mind.** Jev routes the transcript. Grok 4.20 answers chat. Deep work goes to the main workspace through the resident’s queue.
 
 **RTF:** Real-time factor: wall seconds divided by audio seconds. Under 1.0 is faster than realtime.
