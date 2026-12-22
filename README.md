@@ -159,7 +159,7 @@ Jarvis\                  any folder
   Trident\               the clone; also the default workspace
     main.py              the body
     README.md            this file
-    .gitignore           ignoreth everything except the three tracked files
+    .gitignore           ignoreth everything except the tracked files
     agent\               Cursor login and data                      never committed
     memory.png           appeareth when the organism draweth it      never committed
     life_<id>.md         one journal for each life                  never committed
@@ -468,7 +468,7 @@ All of them are untracked, and they are never committed.
 | `evidence\<id>\<n>.png` | The views captured at wakings. |
 | `evidence\<id>\memory_<HHMMSS>.png` | Each version of `memory.png` which the body shewed, that an overwritten memory may be recovered. |
 | `evidence\<id>\` other files | Whatsoever scripts and captures the minds saved there. |
-| `.venv\` | The mouth and the ear: CrispASR, Chatterbox Nano, Parakeet TDT 0.6B v3, Silero VAD, `talk.py`, `speak.py`, `listen.py`, `mind.py`, voices, and models. From 22 Dec 2026 the four Python sources are committed. Models, packages, and voices are not committed. |
+| `.venv\` | The mouth and the ear: CrispASR, Chatterbox Nano, Parakeet TDT 0.6B v3, Silero VAD, `talk.py`, `speak.py`, `listen.py`, `mind.py`, voices, and models. From 22 Dec 2026 the four Python sources are tracked. Models, packages, and voices are not committed. |
 | `agent\` | The login, the config, and the data of Cursor. |
 
 The file search of Cursor sheweth not ignored files. List a folder, or use an exact path.
@@ -702,7 +702,7 @@ These rules are for every one who worketh upon Trident from without a life, whet
 10. **Thou shalt not create `AGENTS.md` nor `CLAUDE.md` in or above the Trident folder.** Cursor would load them into every mind as hidden commandments.
 11. **Thou shalt not open `..\.env`, `agent\`, nor `store.db`, neither shalt thou print a key.** They hold a key and the data of an account.
 12. **Protect the privacy of the owner.** Journals, `evidence\` and `memory.png` hold personal data: screenshots of chats, of calls, and of accounts. Thou shalt not quote them, attach them, nor publish them unredacted. Write "the owner"; put no names, usernames, emails, names of accounts, nor paths of the user in commits, tags, or this file (write `$env:USERPROFILE`).
-13. **Git.** The repository is public. Commit only `main.py`, `README.md` and `.gitignore`. Thou shalt not force-push, amend, rebase, nor delete or move tags or branches. The living body is upon `runner-h-self-evolve`; `main` is an older baseline.
+13. **Git.** The repository is public. Commit `main.py`, `README.md`, `.gitignore`, and the talk sources `.venv/talk.py`, `.venv/mind.py`, `.venv/speak.py`, and `.venv/listen.py`. Commit not models, voices, or packages. Thou shalt not force-push, amend, rebase, nor delete or move tags or branches. The living body is upon `runner-h-self-evolve`; `main` is an older baseline.
 14. **One change at a time**, each in its own commit, with its dated reason in the [change log](#20-change-log). An edit is not proven behaviour: call it UNPROVEN until a life sheweth it.
 15. **Label every claim** and give the date thereof. Name functions, and not line numbers; line numbers go stale.
 16. **When the organism hath edited its own body, the owner decideth what is kept** ([section 7.2](#72-the-body-as-inheritance)).
