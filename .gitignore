@@ -2,9 +2,3 @@
 !/.gitignore
 !/main.py
 !/README.md
-!/.venv/
-/.venv/*
-!/.venv/talk.py
-!/.venv/mind.py
-!/.venv/speak.py
-!/.venv/listen.py

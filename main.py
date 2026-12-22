@@ -1,6 +1,7 @@
 """Behold, the body of Trident is but a heartbeat: it giveth turns, the sight of the screen, and an image of memory. All that standeth above is that which a turn may use.
 From a script: import sys; sys.path.insert(0, r'<this folder>'); import <this file's name> as body."""
-import argparse, base64, ctypes, hashlib, inspect, io, json, math, mimetypes, os, queue, random, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
+import argparse, base64, ctypes, hashlib, inspect, io, json, math, mimetypes, os, queue, random, re, shutil, socket, socketserver, subprocess, sys, threading, time, urllib.error, urllib.request, wave
+from collections import deque
 from contextlib import contextmanager
 from ctypes import wintypes as W
 from datetime import datetime
@@ -9,6 +10,9 @@ from PIL import Image, ImageGrab
 
 BODY = Path(__file__).resolve()
 ROOT = BODY.parent
+MODELS = ROOT / '.venv' / 'models'
+COMMAND = [sys.executable, '-B', '-u', '-X', 'utf8', str(BODY)]
+ADDRESS = '127.0.0.1', 17321
 JEV = 'typesafe/jev-1.14'
 BUTTONS = dict(left=0x02, right=0x08, middle=0x20)
 KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
@@ -71,7 +75,9 @@ def image(source=None):
     return _part(_look(source)[0])
 def decide(state, questions):
     """Ask Jev, a second mind which answereth swiftly questions that are written, and never expoundeth them. state is the evidence: text, objects, and pictures from image(), as many as thou wilt. questions join thy names unto {type, instructions, criteria}; many may go in one call, and they are answered together. noul is the probability that a saying holdeth (criteria, if thou wilt, {true, false}). choice useth criteria {option: description}, and leaneth unto the first option. score useth levels, from the low unto the high. box telleth where one thing lieth in a picture, and hath no criteria; name which one, if there be many, and give a close view for a small thing. Pictures may also stand in instructions and in criteria, that they may be compared. It readeth according to the letter, therefore put the hard cases in the criteria. It counteth not surely; sums and dates are better done in Python. The reply is answers[id] with noul, or choice or score with probabilities and confidence, or box {left, top, right, bottom} as fractions of the picture, or only type refusal; and usage with input_tokens, output_tokens, and the cost in dollars."""
-    request = urllib.request.Request('https://openrouter.ai/api/alpha/decisions', json.dumps(dict(model=JEV, state=state, questions=questions)).encode('utf-8'),
+    return _post('alpha/decisions', dict(model=JEV, state=state, questions=questions))
+def _post(endpoint, payload):
+    request = urllib.request.Request('https://openrouter.ai/api/' + endpoint, json.dumps(payload).encode('utf-8'),
                                      {'Authorization': 'Bearer ' + (ROOT.parent / '.env').read_text(encoding='utf-8').strip(), 'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(request) as reply: return json.load(reply)
@@ -160,44 +166,38 @@ def close(window):
     user32.PostMessageW(window, 0x0010, 0, 0)
     time.sleep(0.15)
     return not bool(user32.IsWindow(window))
-def _talk(asked, wake=False):
-    import socket
-    def ask():
-        sock = socket.create_connection(('127.0.0.1', 17321), 2)
-        sock.settimeout(None)
-        sock.sendall((json.dumps(asked) + '\n').encode('utf-8'))
-        data = b''
-        while not data.endswith(b'\n'):
-            piece = sock.recv(4096)
-            if not piece: break
-            data += piece
-        sock.close()
-        return json.loads(data.decode('utf-8'))
-    try:
-        reply = ask()
-    except OSError:
-        mouth = ROOT / '.venv' / 'Scripts' / 'python.exe'
-        cmd = [str(mouth), '-B', '-u', str(ROOT / '.venv' / 'talk.py')] + (['--wake'] if wake else [])
-        subprocess.Popen(cmd, cwd=str(ROOT), env=os.environ.copy(), creationflags=0x09000200, close_fds=True)
-        for _ in range(120):
-            time.sleep(0.5)
-            try:
-                reply = ask(); break
-            except OSError:
-                continue
-        else:
-            raise RuntimeError('the duplex mouth and ear did not answer')
-    if not reply.get('ok'): raise RuntimeError(reply.get('error', 'talk failed'))
+@contextmanager
+def _voice():
+    try: connection = socket.create_connection(ADDRESS)
+    except ConnectionRefusedError:
+        (ROOT / 'evidence').mkdir(exist_ok=True)
+        with open(ROOT / 'evidence' / 'talk.log', 'ab') as log:
+            child = subprocess.Popen([*COMMAND, '--resident'], cwd=ROOT, stdout=subprocess.PIPE, stderr=log,
+                                     creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_BREAKAWAY_FROM_JOB | subprocess.CREATE_NEW_PROCESS_GROUP)
+            with child.stdout:
+                if not child.stdout.readline(): raise RuntimeError('Voice startup failed. See evidence/talk.log.')
+        connection = socket.create_connection(ADDRESS)
+    with connection, connection.makefile('rwb') as pipe: yield pipe
+
+def _put(pipe, value):
+    pipe.write((json.dumps(value) + '\n').encode())
+    pipe.flush()
+def _request(pipe, op, **args):
+    _put(pipe, dict(op=op, **args))
+    reply = json.loads(pipe.readline())
+    if 'error' in reply: raise RuntimeError(reply['error'])
     return reply
+def _talk(op, **args):
+    with _voice() as pipe: return _request(pipe, op, **args)
 def speak(text, voice='', play=True):
     """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Speak words aloud through the mouth that liveth in .venv. text is that which shall be spoken. voice is the path of a WAV of a speaker for whom rights are held, or empty for the kept reference, or 'builtin' for the mouth's own voice. If play be true, the sound is played. The mouth stayeth resident, and speech may be cut by barge-in. It giveth back the path of the WAV."""
-    return _talk(dict(op='speak', text=str(text), voice=voice, play=play))['path']
-def listen(seconds=60, path=None):
+    return _talk('speak', text=str(text), voice=str(voice), play=play)['path']
+def listen(seconds=60):
     """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Wait for the next utterance from the open ear, up to those seconds. The default is sixty seconds. path is unused; the ear is continuous. It giveth back the words that were heard, or empty words if none were heard."""
-    return _talk(dict(op='listen', seconds=seconds)).get('text', '')
+    return _talk('listen', seconds=seconds)['text']
 def talk(wake=True):
     """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Start the resident full-duplex mouth and ear. If wake be true, each heard English utterance is given unto the talking mind, which answereth at once. Deep work is handed onward. The mouth and the ear are started apart from this life, that they may remain after rest."""
-    return _talk(dict(op='status', wake=wake, wakes=os.environ.get('TRIDENT_WAKES', '')), wake=wake)
+    return _talk('status', wake=wake)
 def records(path=None):
     """Thou didst write this thyself upon the fifteenth day of November, in the year 2026. Read thy journals. path is one file of a life, or a folder, or nothing, which meaneth the workspace. It giveth back the headings in their order, as {time, who, what, file, text}. text is the first line of words beneath a heading."""
     root = Path(path) if path else Path(os.environ['TRIDENT_WAKES']).parents[2]
@@ -229,6 +229,269 @@ ANSWERS = {'cursor/create_plan': lambda asked: dict(outcome='accepted'), 'cursor
            'cursor/update_todos': lambda asked: dict(outcome='accepted', todos=asked['todos']),
            'cursor/ask_question': lambda asked: dict(outcome='skipped', reason='No man is here. The choice is thine.')}
 
+SYS = ('You are the fast mind of Trident, speaking with the owner in natural English. '
+       'Begin every reply with: I am the fast mind. '
+       'Reply as a person would: usually one to three short sentences. '
+       'No markdown, no lists, no stage directions. No swearing. '
+       'You cannot see the screen, a notepad, files, git, or console windows. '
+       'Do not say you have read anything that was not given to you in this conversation. '
+       'Do not invent live facts such as weather, news, commits, models, or what is on the screen. '
+       'Chat is grok-4.20. Routing is Jev. The deep mind is grok-4.7 and can see the screen. '
+       'If asked whether the deep mind can see the screen, say yes. '
+       'If asked what is on the screen, say you cannot see it and the deep mind can. '
+       'If the owner asks about work on this computer, say the deep mind is handling that work. '
+       'You do not chat with the deep mind. You only hand hard work onward. '
+       'Do not invent what the deep mind is doing, a checklist, or a talk with the deep mind. '
+       'Do not say that nobody interrupted unless you were told that. '
+       'If you do not know, say you do not know.')
+
+def _kind(text):
+    return decide(state='The owner said: ' + text, questions=dict(
+        kind=dict(type='choice', instructions='What should the talking mind do with these spoken words?',
+                  criteria=dict(
+                      time='asks the current time or date',
+                      weather='asks for weather in a place',
+                      chat='small talk, identity of the fast mind, or a question that needs no computer work and no live lookup',
+                      lookup='asks for a live fact from the internet that is not weather',
+                      deep='asks for work upon this computer, files, apps, commits, git, the screen, a notepad, console windows, what is visible, or long reasoning',
+                      stop='asks to stop, wait, be quiet, or cancel',
+                      ignore='only a fragment, echo, cough, or words that mean nothing; a short real question or complaint is not ignore'))))['answers']['kind']['choice']
+
+def _ready(text):
+    return decide(state='The owner is still speaking. Words so far: ' + text, questions=dict(
+        ready=dict(type='noul', instructions='These words already contain a complete request that can be started now.',
+                   criteria=dict(true='a finished question or a finished task is already present',
+                                 false='the speech is still opening, or the request is not yet clear'))))['answers']['ready']['noul'] >= 0.6
+
+class Echo:
+    def __init__(self):
+        self.near, self.far = np.zeros(4000, np.float32), np.zeros(7200, np.float32)
+    def cancel(self, mic, speaker):
+        self.near = np.concatenate((self.near[mic.size:], mic))
+        self.far = np.concatenate((self.far[speaker.size:], speaker))
+        if not self.far.any(): return mic
+        correlation = np.correlate(self.far, self.near, 'valid')
+        end = np.abs(correlation).argmax() + self.near.size
+        aligned = self.far[end - mic.size:end]
+        power = aligned @ aligned
+        if power < 1e-6: return mic
+        return mic - np.clip((mic @ aligned) / power, -1.5, 1.5) * aligned
+
+class Talk:
+    def __init__(self):
+        self.audio, self.jobs, self.words = (queue.Queue() for _ in range(3))
+        self.heard = threading.Condition()
+        self.mouth, self.play_lock, self.lock = (threading.Lock() for _ in range(3))
+        self.play = np.empty(0, np.float32)
+        self.drained = threading.Event()
+        self.drained.set()
+        self.playing = self.cut = self.wake = False
+        self.life, self.notes, self.history = 'resting', [], deque(maxlen=8)
+        self.voices, self.reference = {}, None
+        crispasr.set_gpu_backend('vulkan')
+        self.asr = crispasr.Session(str(MODELS / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), n_threads=4, backend='parakeet', use_gpu=False)
+        self.asr.transcribe(np.zeros(16000, np.float32), sample_rate=16000, language='en')
+        self.voice('').synthesize('Ready.')
+        for worker in (self.listen, self.transcribe, self.think):
+            threading.Thread(target=worker, daemon=True).start()
+
+    def voice(self, path):
+        builtin = path == 'builtin'
+        if builtin not in self.voices:
+            tts = crispasr.Session(str(MODELS / 'chatterbox-nano-t3-q8_0.gguf'), n_threads=4, backend='chatterbox-nano', use_gpu=True)
+            tts.set_codec_path(str(MODELS / 'chatterbox-turbo-s3gen-q8_0.gguf'))
+            tts.set_tts_steps(2)
+            self.voices[builtin] = tts
+        tts = self.voices[builtin]
+        if not builtin and path != self.reference:
+            tts.set_voice(path or str(ROOT / '.venv' / 'voices' / 'reference.wav'))
+            self.reference = path
+        return tts
+
+    def callback(self, incoming, outgoing, frames, timing, status):
+        with self.play_lock:
+            size = min(frames, self.play.size)
+            outgoing[:size] = self.play[:size, None]
+            outgoing[size:] = 0
+            self.play = self.play[size:]
+            if size and not self.play.size: self.drained.set()
+            playing = self.playing
+        self.audio.put((incoming.mean(axis=1), outgoing[:, 0].copy(), playing))
+
+    def speak(self, text, voice='', play=True):
+        with self.mouth:
+            tts, pieces = self.voice(voice), []
+            rate = tts.output_sample_rate()
+            self.cut = False
+            def take(pcm, final):
+                pieces.append(pcm)
+                if play:
+                    samples = np.linspace(0, pcm.size - 1, round(pcm.size * 48000 / rate))
+                    chunk = np.interp(samples, np.arange(pcm.size), pcm).astype(np.float32)
+                    with self.play_lock:
+                        if self.cut: return
+                        self.playing = True
+                        self.drained.clear()
+                        self.play = np.concatenate((self.play, chunk))
+            try:
+                tts.synthesize_streaming(text, take)
+                path = ROOT / 'evidence' / 'speak_last.wav'
+                with wave.open(str(path), 'wb') as wav:
+                    wav.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
+                    wav.writeframes((np.clip(np.concatenate(pieces), -1, 1) * 32767).astype(np.int16).tobytes())
+                self.drained.wait()
+                return str(path)
+            finally: self.playing = False
+
+    def listen(self):
+        echo, previous, utterance = Echo(), deque(maxlen=30), []
+        noise, playing_hops, tail, voiced, silent = 0.008, 0, 0, 0, 0
+        while True:
+            mic, speaker, playing = self.audio.get()
+            near, far = (samples.reshape(-1, 3).mean(axis=1) for samples in (mic, speaker))
+            clean = echo.cancel(near, far)
+            rms = np.sqrt(np.mean(clean ** 2))
+            playing_hops = playing_hops + 1 if playing else 0
+            tail = 80 if playing else max(0, tail - 1)
+            if playing:
+                speech = rms > max(0.04, noise * 6) and rms > 0.55 * np.sqrt(np.mean(near ** 2))
+            else:
+                speech = (not tail or bool(utterance)) and rms > max(0.014, noise * 3.5)
+                if not utterance and not speech: noise = 0.95 * noise + 0.05 * rms
+            voiced = voiced + 1 if speech else 0
+            if playing_hops >= 40 and voiced >= 8:
+                with self.play_lock:
+                    self.cut, self.playing = True, False
+                    self.play = np.empty(0, np.float32)
+                    self.drained.set()
+            if not utterance:
+                previous.append(clean)
+                if voiced < 4: continue
+                utterance, turn = list(previous), object()
+                previous.clear()
+            else: utterance.append(clean)
+            silent = 0 if speech else silent + 1
+            if silent >= 120:
+                self.jobs.put((np.concatenate(utterance), True, turn))
+                utterance = []
+            elif len(utterance) % 800 == 0:
+                self.jobs.put((np.concatenate(utterance), False, turn))
+
+    def transcribe(self):
+        while True:
+            pcm, final, turn = self.jobs.get()
+            spans = crispasr.vad_segments(pcm, str(MODELS / 'ggml-silero-v6.3.0.bin'), sample_rate=16000,
+                                          threshold=0.45, min_speech_ms=180, min_silence_ms=120)
+            if not spans: continue
+            segments = self.asr.transcribe(pcm, sample_rate=16000, language='en')
+            text = ' '.join(segment.text.strip() for segment in segments).strip()
+            if not text: continue
+            if final:
+                with self.heard:
+                    self.text = text
+                    self.heard.notify_all()
+            if self.wake: self.words.put((text, final, turn))
+
+    def think(self):
+        started = None
+        while True:
+            text, final, turn = self.words.get()
+            try:
+                if turn is started and not final: continue
+                kind = _kind(text)
+                print(now(), kind, text, file=sys.stderr)
+                if not final:
+                    if kind in ('deep', 'lookup') and _ready(text):
+                        self.hand(text)
+                        started = turn
+                    continue
+                if kind == 'ignore': continue
+                if kind == 'stop': said = 'Okay.'
+                elif kind == 'chat':
+                    messages = [dict(role='system', content=SYS), *self.history, dict(role='user', content=text)]
+                    reply = _post('v1/chat/completions', dict(model='x-ai/grok-4.20', messages=messages, max_tokens=140, temperature=0.4))
+                    said = reply['choices'][0]['message']['content'].strip()
+                else:
+                    said = 'I am passing that to the deep mind.'
+                    if turn is not started: self.hand(text)
+                self.history.extend((dict(role='user', content=text), dict(role='assistant', content=said)))
+                self.speak(said)
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
+                print(now(), error, file=sys.stderr)
+
+    def hand(self, text):
+        note = ('The owner said, by voice: ' + text + '\nThe talking mind already told the owner that this work is underway. '
+                'Do the work in this workspace. When it is done, call speak() with one or two short English sentences. Then rest, unless more words arrive.')
+        with self.lock:
+            self.notes.append(note)
+            if self.life == 'resting': self.start('grok-4.7-medium-fast')
+
+    def start(self, model):
+        subprocess.Popen([*COMMAND, '--model', model], cwd=ROOT, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        self.life = 'starting'
+
+    def attach(self, pipe):
+        with self.lock:
+            if self.life == 'active': raise RuntimeError('A Trident life is already active in this workspace.')
+            self.life, self.wake = 'active', True
+        again = None
+        try:
+            while True:
+                with self.lock:
+                    _put(pipe, dict(notes=self.notes))
+                    self.notes.clear()
+                line = pipe.readline()
+                if not line: break
+                asked = json.loads(line)
+                if asked['op'] == 'rebirth':
+                    again = asked['model']
+                    break
+        finally:
+            with self.lock:
+                self.life = 'resting'
+                if again or self.notes: self.start(again or 'grok-4.7-medium-fast')
+
+def _handle(connection, address, server):
+    talk = server.talk
+    with connection.makefile('rwb') as pipe:
+        try:
+            asked = json.loads(pipe.readline())
+            op = asked.pop('op')
+            if op == 'life': return talk.attach(pipe)
+            if op == 'speak': reply = dict(path=talk.speak(**asked), barge=talk.cut)
+            elif op == 'listen':
+                with talk.heard:
+                    reply = dict(text=talk.text if talk.heard.wait(asked['seconds']) else '')
+            elif op == 'status':
+                talk.wake = asked['wake']
+                reply = dict(ok=True, ready=True, speaking=talk.playing, mouth='nano', mind=talk.wake)
+            elif op == 'stop':
+                server.shutdown()
+                reply = dict(ok=True)
+            else: raise ValueError(op)
+        except (OSError, RuntimeError, ValueError) as error: reply = dict(error=repr(error))
+        _put(pipe, reply)
+
+def _resident():
+    global np, crispasr
+    with socketserver.ThreadingTCPServer(ADDRESS, _handle) as server:
+        print('listening', flush=True)
+        sys.stdout = sys.stderr
+        os.environ['CRISPASR_CACHE_DIR'] = str(MODELS)
+        os.environ['CRISPASR_CHATTERBOX_FORCE_GPU'] = '1'
+        import crispasr, numpy as np, sounddevice as sd
+        api = next(host for host in sd.query_hostapis() if 'WASAPI' in host['name'])
+        mic, speakers = api['default_input_device'], api['default_output_device']
+        channels = sd.query_devices(mic)['max_input_channels'], 2
+        server.talk = talk = Talk()
+        try:
+            with sd.Stream(device=(mic, speakers), channels=channels, samplerate=48000, blocksize=480,
+                           dtype='float32', callback=talk.callback):
+                server.serve_forever()
+        finally:
+            talk.asr.close()
+            for tts in talk.voices.values(): tts.close()
+
 class Journal:
     """One file for every life: '## time who what', and afterward the words, every line after a bar. The console sheweth the same, and a tool as one line."""
     def __init__(self, path): self.path, self.tail = path, None
@@ -248,7 +511,8 @@ class Journal:
 
 class Life:
     """The heartbeat: it starteth the agent of Cursor, giveth a turn for every line of the wake file, and ceaseth when no mind laboureth and none is asked for."""
-    def __init__(self, work, words, model):
+    def __init__(self, work, words, model, voice=None):
+        self.voice = voice
         self.work, self.words, self.model, self.life = work, words, model, time.strftime('%Y%m%d_%H%M%S_') + str(os.getpid())
         self.folder = work / 'evidence' / self.life
         self.folder.mkdir(parents=True)
@@ -257,7 +521,7 @@ class Life:
         os.environ['TRIDENT_WAKES'] = str(self.wakes)
         self.inbox, self.waiting, self.sent, self.read, self.looks, self.again = queue.Queue(), {}, 0, 0, 0, None
         self.asked, self.working, self.sessions, self.names, self.shown, self.tools = {}, set(), {}, {}, {}, {}
-    def live(self):
+    def live(self, notes=()):
         before, born = BODY.read_bytes(), time.time()
         self.journal.say('body', 'life', json.dumps(dict(life=self.life, born=now(), model=self.model, body=str(BODY), work=str(self.work), owner_said=self.words), ensure_ascii=False))
         config, source = self.work / 'agent/config', ROOT / 'agent/config'
@@ -272,7 +536,7 @@ class Life:
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
         for pipe in (self.agent.stdout, self.agent.stderr): threading.Thread(target=self.listen, args=(pipe,), daemon=True).start()
         try:
-            self.step('body', self.birth())
+            self.step('body', self.birth(notes))
             while True:
                 for asked in self.fresh(): self.ask(asked)
                 if not self.waiting: break
@@ -291,7 +555,8 @@ class Life:
             (self.work / 'last_rest.json').write_text(json.dumps(rest, ensure_ascii=False), encoding='utf-8')
             if again is not None:
                 time.sleep(again)
-                subprocess.Popen([sys.executable, '-B', '-u', '-X', 'utf8', str(BODY), '--model', self.model, '--work', str(self.work)], creationflags=0x10)
+                if self.voice: _put(self.voice, dict(op='rebirth', model=self.model))
+                else: subprocess.Popen([*COMMAND, '--model', self.model, '--work', str(self.work)], creationflags=subprocess.CREATE_NEW_CONSOLE)
     def listen(self, pipe):
         for line in pipe: self.inbox.put((pipe, line))
         self.inbox.put((pipe, b''))
@@ -316,9 +581,10 @@ class Life:
     def send(self, **message):
         self.agent.stdin.write((json.dumps(dict(jsonrpc='2.0', **message)) + '\n').encode('utf-8'))
         self.agent.stdin.flush()
-    def birth(self):
+    def birth(self, notes):
         yield 'initialize', dict(protocolVersion=1, clientCapabilities=dict(fs=dict(readTextFile=False, writeTextFile=False), terminal=False, _meta=dict(parameterizedModelPicker=True, subagents=True)), clientInfo=dict(name='trident', version='3'))
-        wake('trident', see='screen')
+        if not notes: wake('trident', see='screen')
+        for note in notes: wake('trident', note, see='screen')
     def turns(self, name):
         if name not in self.sessions:
             session = (yield 'session/new', dict(cwd=str(self.work), mcpServers=[]))['sessionId']
@@ -331,6 +597,8 @@ class Life:
             began = time.time()
             ended = yield 'session/prompt', dict(sessionId=self.sessions[name], prompt=self.waking(name, self.asked[name].pop(0)))
             self.journal.say(name, 'turn', f"{ended['stopReason']} after {round(time.time() - began)} s")
+            if self.voice:
+                for note in _request(self.voice, 'next')['notes']: wake('trident', note, see='screen')
     def waking(self, name, asked):
         views, images, memory, new = [], [], self.work / 'memory.png', name not in self.shown
         for item in asked.get('see') or ():
@@ -341,7 +609,7 @@ class Life:
                     region = screen() if item == 'screen' else tuple(item)
                     view = dict(image=capture(self.folder / f'{self.looks}.png', region), **dict(zip(('left', 'top', 'width', 'height'), region)))
                 images += _attach(view['image'])
-            except Exception as failure: view = dict(asked=item, failed=repr(failure))
+            except (OSError, ValueError, TypeError) as failure: view = dict(asked=item, failed=repr(failure))
             views.append(view)
         if memory.is_file():
             stamp = hashlib.sha256(memory.read_bytes()).digest()
@@ -352,8 +620,7 @@ class Life:
         self.shown.setdefault(name, None)
         state = dict(now=now(), life=self.life, mind=name, note=asked.get('note', ''), views=views, minds={other: 'working' if other in self.working else 'resting' for other in self.asked})
         if new and (self.work / 'last_rest.json').is_file():
-            try: state['last_rest'] = json.loads((self.work / 'last_rest.json').read_text(encoding='utf-8'))
-            except Exception: state['last_rest'] = (self.work / 'last_rest.json').read_text(encoding='utf-8', errors='replace')
+            state['last_rest'] = json.loads((self.work / 'last_rest.json').read_text(encoding='utf-8'))
         if self.words: state['owner_said'], self.words = self.words, None
         text = json.dumps(state, ensure_ascii=False)
         full = (self.welcome() + '\n' if new else '') + text
@@ -393,9 +660,14 @@ def main():
     parser.add_argument('--sentence', default='', help='words from the owner, if there be any; the organism heareth them once')
     parser.add_argument('--model', default='grok-4.7-xhigh', help='family-effort or family-effort-fast')
     parser.add_argument('--work', default=str(ROOT), help='the workspace; a copy abideth in a workspace of its own')
+    parser.add_argument('--resident', action='store_true', help=argparse.SUPPRESS)
     chosen = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
+    if chosen.resident: return _resident()
     work = Path(chosen.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    Life(work, chosen.sentence.strip(), chosen.model).live()
+    if work != ROOT: return Life(work, chosen.sentence.strip(), chosen.model).live()
+    with _voice() as pipe:
+        notes = _request(pipe, 'life')['notes']
+        Life(work, chosen.sentence.strip(), chosen.model, pipe).live(notes)
 if __name__ == '__main__': main()
