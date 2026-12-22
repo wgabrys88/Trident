@@ -160,24 +160,44 @@ def close(window):
     user32.PostMessageW(window, 0x0010, 0, 0)
     time.sleep(0.15)
     return not bool(user32.IsWindow(window))
+def _talk(asked, wake=False):
+    import socket
+    def ask():
+        sock = socket.create_connection(('127.0.0.1', 17321), 2)
+        sock.settimeout(None)
+        sock.sendall((json.dumps(asked) + '\n').encode('utf-8'))
+        data = b''
+        while not data.endswith(b'\n'):
+            piece = sock.recv(4096)
+            if not piece: break
+            data += piece
+        sock.close()
+        return json.loads(data.decode('utf-8'))
+    try:
+        reply = ask()
+    except OSError:
+        mouth = ROOT / '.venv' / 'Scripts' / 'python.exe'
+        cmd = [str(mouth), '-B', '-u', str(ROOT / '.venv' / 'talk.py'), '--wake']
+        subprocess.Popen(cmd, cwd=str(ROOT), env=os.environ.copy(), creationflags=0x08000000)
+        for _ in range(120):
+            time.sleep(0.5)
+            try:
+                reply = ask(); break
+            except OSError:
+                continue
+        else:
+            raise RuntimeError('the duplex mouth and ear did not answer')
+    if not reply.get('ok'): raise RuntimeError(reply.get('error', 'talk failed'))
+    return reply
 def speak(text, voice='', play=True):
-    """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Speak words aloud through the mouth that liveth in .venv. text is that which shall be spoken. voice is the path of a WAV of a speaker for whom rights are held, or empty for the kept reference, or 'builtin' for the mouth's own voice. If play be true, the sound is played. It giveth back the path of the WAV."""
-    mouth = ROOT / '.venv' / 'Scripts' / 'python.exe'
-    script = ROOT / '.venv' / 'speak.py'
-    out = Path(os.environ['TRIDENT_WAKES']).parent / 'speak_last.wav'
-    cmd = [str(mouth), str(script), str(text), '--out', str(out), '--stream']
-    if play: cmd.append('--play-stream')
-    if voice == 'builtin': cmd.append('--builtin')
-    elif voice: cmd += ['--voice', str(voice)]
-    subprocess.run(cmd, check=True)
-    return str(out)
+    """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Speak words aloud through the mouth that liveth in .venv. text is that which shall be spoken. voice is the path of a WAV of a speaker for whom rights are held, or empty for the kept reference, or 'builtin' for the mouth's own voice. If play be true, the sound is played. The mouth stayeth resident, and speech may be cut by barge-in. It giveth back the path of the WAV."""
+    return _talk(dict(op='speak', text=str(text), voice=voice, play=play))['path']
 def listen(seconds=60, path=None):
-    """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Open the microphone for those seconds, then shut it. The default is sixty seconds. path is the WAV that shall be written, or nothing for a file beside the wakes of this life. It giveth back the words that were heard, or empty words if none were heard."""
-    ear = ROOT / '.venv' / 'Scripts' / 'python.exe'
-    script = ROOT / '.venv' / 'listen.py'
-    out = Path(path) if path else Path(os.environ['TRIDENT_WAKES']).parent / 'listen_last.wav'
-    done = subprocess.run([str(ear), str(script), '--seconds', str(seconds), '--out', str(out)], check=True, capture_output=True, text=True, encoding='utf-8')
-    return done.stdout.strip()
+    """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Wait for the next utterance from the open ear, up to those seconds. The default is sixty seconds. path is unused; the ear is continuous. It giveth back the words that were heard, or empty words if none were heard."""
+    return _talk(dict(op='listen', seconds=seconds)).get('text', '')
+def talk(wake=True):
+    """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Start the resident full-duplex mouth and ear. If wake be true, each heard English utterance asketh a turn of the mind named talk."""
+    return _talk(dict(op='status'), wake=wake)
 def records(path=None):
     """Thou didst write this thyself upon the fifteenth day of November, in the year 2026. Read thy journals. path is one file of a life, or a folder, or nothing, which meaneth the workspace. It giveth back the headings in their order, as {time, who, what, file, text}. text is the first line of words beneath a heading."""
     root = Path(path) if path else Path(os.environ['TRIDENT_WAKES']).parents[2]
