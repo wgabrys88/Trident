@@ -134,18 +134,22 @@ That which groweth from life unto life, in the body and in `memory.png`, is the 
 
 ### 3.1 What a life needeth
 
-A clone alone runneth not. Checked on 16 Nov 2026:
+A clone alone runneth not. The prepared Windows environment was checked on 22 Dec 2026.
 
 | Need | Detail |
 |---|---|
 | Windows with a desktop session | The body sendeth real input and captureth the screen. On 15 Nov the screen was 1920x1080. |
-| Python 3.11 with Pillow | `pip install pillow` |
+| One Python environment | `.venv\Scripts\python.exe` runs Python 3.11.9 with Pillow 13.0.0, CrispASR 0.8.61+vulkan, sounddevice 0.5.6 and NumPy 2.4.6. |
+| Local speech models | Keep `parakeet-tdt-0.6b-v3-q8_0.gguf`, `chatterbox-nano-t3-q8_0.gguf`, `chatterbox-turbo-s3gen-q8_0.gguf` and `ggml-silero-v6.3.0.bin` in `.venv\models\`. The reference recording is `.venv\voices\reference.wav`. |
+| Audio devices | WASAPI Microphone Array and Realtek Speakers at 48 kHz, with Vulkan available on the Intel Iris Xe. |
 | The command-line agent of Cursor | In its default folder for the user. The body starteth `%LOCALAPPDATA%\cursor-agent\agent.ps1` in ACP mode. |
 | A Cursor login in `agent\config` | The body pointeth the agent unto `<workspace>\agent\config` and `<workspace>\agent\data`. |
 | A Cursor plan that offereth the model | The default is `grok-4.7-xhigh`. |
 | An OpenRouter key | Alone in the file `.env`, one folder above the Trident folder. `decide()` sendeth the whole file as the key, therefore write no `NAME=` therein. |
 
 How the first login was placed in `agent\config` is not recorded (NOT ESTABLISHED). INFERRED from the code: start the agent of Cursor once with the environment variable `CURSOR_CONFIG_DIR` set unto `<Trident folder>\agent\config`, and sign in.
+
+On the prepared machine, the audio packages, models and voice were already present. To add Pillow to that environment from the repository folder, use `& .\.venv\Scripts\python.exe -m pip install pillow`. The packages, recordings and model weights stay outside Git.
 
 ### 3.2 How to obtain it
 
@@ -160,6 +164,7 @@ Jarvis\                  any folder
     main.py              the body
     README.md            this file
     .gitignore           ignoreth everything except the tracked files
+    .venv\               Python, installed packages, models and voices
     agent\               Cursor login and data                      never committed
     memory.png           appeareth when the organism draweth it      never committed
     life_<id>.md         one journal for each life                  never committed
@@ -168,20 +173,19 @@ Jarvis\                  any folder
 
 ### 3.3 How a life is launched
 
-```powershell
-$py   = "$env:USERPROFILE\AppData\Local\Python\pythoncore-3.11-64\python.exe"
-$body = "$env:USERPROFILE\Downloads\Jarvis\Trident\main.py"
+Run one of these commands from the Trident folder in PowerShell.
 
-& $py -B -u -X utf8 $body                                        # a life with no sentence
-& $py -B -u -X utf8 $body --sentence '<words>'                   # a life that heareth thy words once
-& $py -B -u -X utf8 $body --model grok-4.7-high                  # another effort for every mind of this life
-& $py -B -u -X utf8 $body --work D:\second --sentence '<words>'  # a copy with its own workspace and memory
+```powershell
+& .\.venv\Scripts\python.exe -B -u -X utf8 .\main.py
+& .\.venv\Scripts\python.exe -B -u -X utf8 .\main.py --sentence '<words>'
+& .\.venv\Scripts\python.exe -B -u -X utf8 .\main.py --model grok-4.7-high
+& .\.venv\Scripts\python.exe -B -u -X utf8 .\main.py --work D:\second --sentence '<words>'
 ```
 
 The owner asked, on 22 Dec 2026, for one line that the next first launch may use, that the new life may know what to do:
 
 ```powershell
-& "$env:USERPROFILE\AppData\Local\Python\pythoncore-3.11-64\python.exe" -B -u -X utf8 "$env:USERPROFILE\Downloads\Jarvis\Trident\main.py" --sentence "Read the last commit message of this repository, then memory.png, then README.md. Continue from that handover."
+& "$env:USERPROFILE\Downloads\Jarvis\Trident\.venv\Scripts\python.exe" -B -u -X utf8 "$env:USERPROFILE\Downloads\Jarvis\Trident\main.py" --sentence "Read the last commit message of this repository, then memory.png, then README.md. Continue from that handover."
 ```
 
 `-B` writeth no bytecode, `-u` sheweth output at once, `-X utf8` maketh Python use UTF-8.
@@ -201,7 +205,7 @@ The owner asked, on 22 Dec 2026, for one line that the next first launch may use
 Get-Content -Wait (Get-ChildItem "$env:USERPROFILE\Downloads\Jarvis\Trident\life_*.md" | Sort-Object LastWriteTime | Select-Object -Last 1)
 
 # Speak into the living life: one line of plain words becometh a turn for the mind "trident"
-python -c "open(r'<workspace>\evidence\<life id>\wakes.jsonl','a',encoding='utf-8').write('your words\n')"
+& .\.venv\Scripts\python.exe -c "open(r'<workspace>\evidence\<life id>\wakes.jsonl','a',encoding='utf-8').write('your words\n')"
 ```
 
 - The path of `wakes.jsonl` is printed in the first `wakes` record of the journal.
@@ -1010,6 +1014,7 @@ From August unto November 2026, Trident lived upon this computer. Every piece of
 | 2026-12-22 | Record that unfinished work may be committed and pushed, with an extended message | The owner asked that progress be kept, and that the checklist and the remaining work be named in the commit |
 | 2026-12-22 | Record that the mouth, the ear, and the talking mind remained after rest; tighten the talking mind against false sayings | Life 6492 found the daemon still listening after life 6644 rested. The owner asked that talk stay natural, and that every speaker name itself |
 | 2026-12-22 | Track the minimal talk sources | The owner asked to wrap up, commit the talk source beside `main.py`, and not commit models |
+| 2026-12-22 | Prepare one Python environment | Pillow and the installed audio packages imported together under `.venv\Scripts\python.exe`. |
 
 ## 21. Glossary
 
