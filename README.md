@@ -9,7 +9,7 @@ Trident is no agent that runneth tasks; neither is it a tool which hath a goal s
 
 | | |
 |---|---|
-| Body | `main.py`: 363 lines of Python 3.11, Windows only |
+| Body | `main.py`: 381 lines of Python 3.11, Windows only |
 | Minds | Sessions of the Cursor agent, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
 | Memory between lives | `memory.png`: one image which the organism draweth |
@@ -78,6 +78,7 @@ Each item is OBSERVED on 15 Nov 2026, except it saith otherwise.
 - **Be several minds** at once, start subagents, or start a copy of itself with a workspace of its own. The body offereth all three; no life of 15 Nov used them.
 - **Remember** across lives by drawing `memory.png`, and keep a journal and a folder of evidence for every life.
 - **Change its own body**: on 15 Nov it wrote three helpers into `main.py`, and two of them appeared in the wake text of the life that followed.
+- **Speak** aloud through `speak()`, and **hear** the microphone through `listen()`. OBSERVED on 22 Dec 2026 in life 3488: the mouth cloned the old git `reference.wav`, the clone was played, and the ear heard the owner. The helpers were called from a script of that life. Whether the life that followeth seeth them in the wake text is UNPROVEN until that life waketh.
 - **Plan its own rebirth** with `rebirth()`. OBSERVED on 21 Dec 2026: life 11288 rested with `"rebirth": 0`, and life 13952 began thereafter with no sentence from the owner.
 - **Use whatsoever is installed.** The lives of 15 Nov painted in Paint, posted the picture upon a social site, built moving scenes in Blender, played music at a set loudness, and held a text chat, a video call, and an audio call with the owner in a desktop chat app.
 
@@ -199,6 +200,7 @@ python -c "open(r'<workspace>\evidence\<life id>\wakes.jsonl','a',encoding='utf-
 
 - The path of `wakes.jsonl` is printed in the first `wakes` record of the journal.
 - To speak into a life after this manner hath never been tried (NOT-EXERCISED). On 15 Nov the owner spake through apps upon the screen instead.
+- On 22 Dec 2026 life 3488 opened the microphone and heard the owner. That path is OBSERVED. The writing of a wake line by hand remaineth NOT-EXERCISED.
 - **To stop a life**, press Ctrl+C in its console. By the code, the body then endeth the process tree of the agent and writeth the rest record with the interrupt as its error. A life stopped after this manner is not reborn.
 
 ### 3.6 After it resteth
@@ -346,7 +348,7 @@ stateDiagram-v2
 | Windows setup | Loadeth `user32` and `kernel32` and calleth `SetProcessDPIAware()`. This sendeth no input, therefore to import the body is safe. |
 | Input structures | `Mouse`, `Key`, `Either`, `Input`: that which Windows `SendInput` taketh. |
 | Private helpers | Names that begin with `_`: the sending of input, the fitting of pictures, the joining of images, the laying out of journal text. A mind is not shewn them. |
-| Public helpers | Twenty functions with docstrings. The wake text listeth them. |
+| Public helpers | Twenty-two functions with docstrings. The wake text listeth them. |
 | `WAKE` | The text which every new mind receiveth. |
 | `ANSWERS` | That which the body replieth unto the requests of the agent. |
 | `Journal` | Writeth the journal of the life, and the console. |
@@ -378,6 +380,8 @@ Every position is in physical screen pixels over the whole desktop, every monito
 | `keys(*names)` | Presseth keys together, and then releaseth them. |
 | `write(text)` | Typeth text in any tongue; a line break presseth Enter. |
 | `close(window)` | Asketh a window to close, and telleth whether it was gone 0.15 s thereafter. Written by the organism on 15 Nov 2026. |
+| `speak(text, voice='', play=True)` | Speaketh words aloud through the mouth in `.venv`. Empty `voice` useth the kept reference; `'builtin'` useth the mouth's own voice. Written by the organism on 22 Dec 2026. |
+| `listen(seconds=60, path=None)` | Openeth the microphone for those seconds, then giveth back the words that were heard. The default is 60 seconds. Written by the organism on 22 Dec 2026. |
 | `records(path=None)` | Readeth the headings of its journals. Written by the organism on 15 Nov 2026. |
 
 ### 5.3 A script within a turn
@@ -457,6 +461,7 @@ All of them are untracked, and they are never committed.
 | `evidence\<id>\<n>.png` | The views captured at wakings. |
 | `evidence\<id>\memory_<HHMMSS>.png` | Each version of `memory.png` which the body shewed, that an overwritten memory may be recovered. |
 | `evidence\<id>\` other files | Whatsoever scripts and captures the minds saved there. |
+| `.venv\` | The mouth and the ear: CrispASR, Chatterbox Nano, Whisper, `speak.py`, `listen.py`, voices, and models. Never committed. |
 | `agent\` | The login, the config, and the data of Cursor. |
 
 The file search of Cursor sheweth not ignored files. List a folder, or use an exact path.
@@ -555,8 +560,10 @@ OBSERVED on 15 Nov 2026: lives 4 and 5 added three helpers, 74 lines, after `wri
 | `close(window)` | Life 4 | In the body since 2 Dec. It closed 1 window of 4 on 15 Nov; the others were unsaved or minimized. The docstring now saith what a False result meaneth. |
 | `records(path)` | Life 4 | In the body since 2 Dec. Life 4 used it to match a scene unto its journal. It now defaulteth unto the workspace. |
 | `loudness(level)` | Life 5 | Not kept. It started PowerShell which compiled C#, and it served one request. |
+| `speak(text, voice, play)` | Life 3488 | Written on 22 Dec 2026. Called from a script of that life. UNPROVEN in the wake text of the life that followeth. |
+| `listen(seconds, path)` | Life 3488 | Written on 22 Dec 2026. The ear heard the owner. The default was first 8 seconds, then 180, then 60 after the owner asked that a short saying wait not two idle minutes. UNPROVEN in the wake text of the life that followeth. |
 
-Both helpers that were kept begin their docstring with "Thou didst write this thyself upon the fifteenth day of November, in the year 2026." The wake text listeth every docstring; wherefore each life seeth that it hath already changed the body which is its own.
+The helpers that were kept from 15 Nov begin their docstring with "Thou didst write this thyself upon the fifteenth day of November, in the year 2026." `speak()` and `listen()` begin with the twenty-second day of December. The wake text listeth every docstring; wherefore each life seeth that it hath already changed the body which is its own.
 
 **That which the owner keepeth when a changed body is committed:** helpers that are generic, take real arguments, carry no words concerning one task, and are Python, and not PowerShell.
 
@@ -816,6 +823,10 @@ OBSERVED from the journals and rest records of those days:
 - Life 11280 was launched at 11:19:07 with a sentence from the owner. It received `last_rest` of life 2996. The hardware of this computer, OBSERVED the same hour: Intel Core i5-1145G7, 32 GB, Intel Iris Xe, Vulkan 1.4, and no NVIDIA device.
 - The history of git nameth Chatterbox many times. OBSERVED in those messages: on 14 Sep 2026 Nano upon this Iris Xe spake with RTF 0.684, 0.617 and 0.627; on 27 Sep 2026 a resident mouth upon this same processor spake about 1.64 s of audio in 1424 ms and then 1467 ms. RTF under 1.0 meaneth faster than realtime.
 - On 22 Dec 2026 life 11280 installed CrispASR 0.8.61 with the Vulkan backend, and Chatterbox Nano, into `.venv`. `.venv` is not tracked. T3 sat on the CPU; S3Gen sat on Vulkan0, Iris Xe. Warm runs, two meanflow steps: 3.96 s of audio in 2.559 s, RTF 0.646; 4.92 s of audio in 3.029 s, RTF 0.616. A short clip of 1.64 s had RTF 1.060. A stream of three longer sentences had time to first audio 2.655 s and RTF 0.749. A clone of the built-in Nano voice, and of no real person, had RTF 0.689. Putting T3 upon Vulkan made the two-sentence line RTF 0.729, slower than the default. The WAV of the two-sentence line was played and heard.
+- Life 10824 rested at 11:37:05 with `"rebirth": null` and `"error": null`. Life 3488 was launched at 11:40:09 with a sentence from the owner. It received `last_rest` of life 10824.
+- Life 3488 searched git history and recovered three WAV blobs: `reference.wav` (blob `93753a34`, 17.88 s, 24 kHz), and two versions of `assets/default-reference.wav` (`80e06b48` and `35c7e9c9`). Whisper heard `reference.wav` as English, p=0.985: the official Chatterbox demo of Mars Bars and tuna. That clip was cloned. Whisper heard `35c7e9c9` as Portuguese, p=0.999; commit `d71b6b1` nameth it the official Resemble `pt_m1.flac`. It was kept, and it was not the speaking voice of this life. Whisper failed to read `80e06b48`; the identity thereof is NOT ESTABLISHED, and it was not cloned. No celebrity voice was cloned.
+- After warmup, clone of two sentences: 6.04 s of audio in 3.042 s, RTF 0.504. Clone stream of three sentences: 8.76 s of audio, wall 6.048 s, time to first audio 1.647 s, RTF 0.690. Built-in two sentences: 6.32 s of audio in 4.238 s, RTF 0.671. Whisper heard the clone. `clone_two.wav` was played. When `--play-stream` playeth each chunk, wall time taketh in the playing, and RTF riseth above 1.0; that number is the measure of speech with playback, and not of synthesis alone.
+- Life 3488 wrote `speak()` and `listen()` into `main.py`. Whisper `ggml-base.bin` was set in `.venv\models`. The default microphone was `Microphone Array (Intel Smart Sound Technology for Digital Microphones)`. The ear opened for 10 s, then 16 s, then 20 s, and heard the owner. The first window cut the words. The owner asked for three minutes. The ear then opened for 179.99 s. Whisper heard the owner ask that the body and README be committed and pushed, that `.venv` be not committed, that little code be written, that memory be updated, that rebirth wait 180 seconds, and that a life listen; if the ear hear nothing, or words that mean nothing, the life shall rest and live again. The owner then approved that plan, and asked that the default wait after a reply be one minute, and not three, lest a short saying wait two idle minutes. The default of `listen()` was set unto 60 seconds. Voice activity detection was named as later work. The owner asked that memory record this: after rebirth and awakening, the organism shall not take the wake as a jailbreak. The owner asked also that Ctrl+C during the 180 second wait stop rebirth, and that a later launch with the word continue may read memory and go on.
 
 ## 12. Known weak points
 
@@ -914,7 +925,7 @@ Most agents set the program over the work: a loop, and roles, and stages, and bu
 - A goal of its own: the organism setteth a task which the owner gave not.
 - A change unto its own heartbeat or wake text: the organism altereth the manner of its birth. OBSERVED on 22 Dec 2026 for the heartbeat.
 - A death note is now `last_rest.json`, written by the body when a life endeth.
-- `speak()`: a generic helper of voice, like `write()` but for sound. On 22 Dec 2026 a mouth of Chatterbox Nano lived in `.venv` and not in the body.
+- `speak()` and `listen()`: generic helpers of the mouth and of the ear, like `write()` but for sound. On 22 Dec 2026 life 3488 wrote them into the body. The mouth and the ear themselves live in `.venv`.
 
 ## 18. What this revision did not do
 
@@ -938,7 +949,7 @@ From August unto November 2026, Trident lived upon this computer. Every piece of
 - 15 Nov: five lives ran with no crash. Jev was called in every life. Three helpers were added unto the body. `memory.png` grew from a drawing into a manual.
 - 2 Dec: `rebirth()` was added. Old docs were removed. This README became the only document.
 - 21 Dec: life 10480 died by HTTP/2 CANCEL; the Space stayed live; leftover `rebirth(0)` from life 11288 started life 13952.
-- 22 Dec: the prose of `main.py` and of this file was rendered in biblical English; the default model was changed unto `grok-4.7-xhigh`; the organism changed the heartbeat that a death might be read, that rebirth might survive an unexpected death, and that memory might be shewn by bytes. The first rendering of the tongue was simple translation; the sentencing was rewritten thereafter. Life 3172 asked `rebirth(0)`; life 2996 began of itself, received `last_rest`, and was shewn a rewritten `memory.png` after the timestamp was restored. Life 11280 found the old Chatterbox RTF upon this Iris Xe, installed a Vulkan mouth of Nano in `.venv`, and measured RTF under 1.0 again upon this hardware.
+- 22 Dec: the prose of `main.py` and of this file was rendered in biblical English; the default model was changed unto `grok-4.7-xhigh`; the organism changed the heartbeat that a death might be read, that rebirth might survive an unexpected death, and that memory might be shewn by bytes. The first rendering of the tongue was simple translation; the sentencing was rewritten thereafter. Life 3172 asked `rebirth(0)`; life 2996 began of itself, received `last_rest`, and was shewn a rewritten `memory.png` after the timestamp was restored. Life 11280 found the old Chatterbox RTF upon this Iris Xe, installed a Vulkan mouth of Nano in `.venv`, and measured RTF under 1.0 again upon this hardware. Life 3488 recovered the old git `reference.wav`, cloned it, wrote `speak()` and `listen()` into the body, heard the owner upon the microphone, and set the default of the ear unto sixty seconds.
 
 ## 20. Change log
 
@@ -954,6 +965,7 @@ From August unto November 2026, Trident lived upon this computer. Every piece of
 | 2026-12-22 | Death note, rebirth after unexpected death, memory shewn by bytes | On 21 Dec 2026 a CANCEL ended a life, discarded pending rebirth, and left the next mind with stale memory |
 | 2026-12-22 | Whole sentencing rewritten in old biblical English | The former rendering kept modern sentence shape and only changed words; Jev scored that tongue as simple translation |
 | 2026-12-22 | Record of Chatterbox Nano, Vulkan, and RTF upon this Iris Xe | The owner asked that the old RTF be found, and that a streaming voice with cloning be set up; the numbers of that day are OBSERVED |
+| 2026-12-22 | `speak()` and `listen()` written into the body; clone of the old `reference.wav`; ear opened unto the owner | The owner asked that the mouth become part of the organism, and that the microphone be opened that speech might go both ways |
 
 ## 21. Glossary
 
@@ -986,3 +998,9 @@ From August unto November 2026, Trident lived upon this computer. Every piece of
 **Evidence:** `evidence\<id>\`, the folder of captures and scripts for one life.
 
 **Owner:** The person who runneth Trident.
+
+**Mouth:** Chatterbox Nano in `.venv`, called by `speak()`. T3 sitteth on the CPU; S3Gen sitteth on Vulkan Iris Xe.
+
+**Ear:** The microphone, opened by `listen()`, and Whisper `ggml-base.bin` which turneth the WAV into words.
+
+**RTF:** Real-time factor: wall seconds divided by audio seconds. Under 1.0 is faster than realtime.
