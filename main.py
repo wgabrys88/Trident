@@ -5,6 +5,30 @@ from contextlib import contextmanager
 from ctypes import wintypes as W
 from datetime import datetime
 from pathlib import Path
+
+def _setup():
+    env = Path(__file__).resolve().parent / '.venv'
+    if Path(sys.prefix) == env: return
+    python = env / 'Scripts' / 'python.exe'
+    if not env.exists():
+        import venv
+        venv.create(env, with_pip=True)
+        subprocess.check_call([python, '-m', 'pip', 'install', 'Pillow==13.0.0', 'numpy==2.4.6', 'sounddevice==0.5.6',
+                               'https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-0.8.61%2Bvulkan-py3-none-win_amd64.whl'])
+        models = env / 'models'
+        models.mkdir()
+        for repo, revision, name in (
+            ('cstr/parakeet-tdt-0.6b-v3-GGUF', 'dff69b0e675921ffd5a6133f5fbe2aac690d3ec3', 'parakeet-tdt-0.6b-v3-q8_0.gguf'),
+            ('cstr/chatterbox-nano-GGUF', 'e974b29a5aa94ddf1ea8653e79e1601fecb8ba16', 'chatterbox-nano-t3-q8_0.gguf'),
+            ('cstr/chatterbox-turbo-GGUF', 'b544cf8b49504d880640864a757b3ff3e4421a42', 'chatterbox-turbo-s3gen-q8_0.gguf'),
+            ('ggml-org/whisper-vad', 'c37ea01db919723597240467db0bae632603c373', 'ggml-silero-v6.3.0.bin'),
+        ):
+            urllib.request.urlretrieve(f'https://huggingface.co/{repo}/resolve/{revision}/{name}', models / name)
+        (env / 'voices').mkdir()
+    raise SystemExit(subprocess.call([python, *sys.orig_argv[1:]]))
+
+if __name__ == '__main__': _setup()
+
 from PIL import Image, ImageGrab
 
 BODY = Path(__file__).resolve()

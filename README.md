@@ -173,6 +173,14 @@ Jarvis\                  any folder
 
 ### 3.3 Launch a life
 
+From the Trident folder, with 64-bit Python 3.11, the same command serves for the first life and the next.
+
+```powershell
+python -B -u -X utf8 .\main.py
+```
+
+If `.venv` is absent, the body makes it beside `main.py`, installs Pillow and the sound packages and downloads the four models. An existing `.venv` is used as it stands. The owner supplies the voice as `.venv\voices\reference.wav` or gives `speak()` a WAV path.
+
 For speech and hearing, the Python that starts the life needs the sound packages too. On the machine of 22 Dec 2026 this is how a life starts from the Trident folder.
 
 ```powershell
@@ -355,6 +363,7 @@ stateDiagram-v2
 
 | Part | What it is |
 |---|---|
+| `_setup()` | Before Pillow, a launch continues under the body's own Python with the same arguments. Importing the body skips setup. |
 | Imports and constants | The standard library plus Pillow. `BODY` and `ROOT` are the file and its folder, `JEV` is the model name, `BUTTONS` and `KEYS` name mouse buttons and keys. |
 | Windows setup | Loads `user32` and `kernel32` and calls `SetProcessDPIAware()`. This sends no input, so importing the body is safe. |
 | Input structures | `Mouse`, `Key`, `Either`, `Input`: what Windows `SendInput` takes. |
@@ -1192,6 +1201,8 @@ Older records stay in git:
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
 
 ### 22 Dec 2026
+
+The clone can now make its own `.venv` on first launch ([section 3.3](#33-launch-a-life)). UNPROVEN on a fresh clone.
 
 `a7bc82b` added the two helpers to the body of `0fc0fc3`. This file describes them where the other helpers are described.
 
