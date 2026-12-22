@@ -178,7 +178,7 @@ def _talk(asked, wake=False):
     except OSError:
         mouth = ROOT / '.venv' / 'Scripts' / 'python.exe'
         cmd = [str(mouth), '-B', '-u', str(ROOT / '.venv' / 'talk.py')] + (['--wake'] if wake else [])
-        subprocess.Popen(cmd, cwd=str(ROOT), env=os.environ.copy(), creationflags=0x08000000)
+        subprocess.Popen(cmd, cwd=str(ROOT), env=os.environ.copy(), creationflags=0x09000200, close_fds=True)
         for _ in range(120):
             time.sleep(0.5)
             try:
@@ -196,7 +196,7 @@ def listen(seconds=60, path=None):
     """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Wait for the next utterance from the open ear, up to those seconds. The default is sixty seconds. path is unused; the ear is continuous. It giveth back the words that were heard, or empty words if none were heard."""
     return _talk(dict(op='listen', seconds=seconds)).get('text', '')
 def talk(wake=True):
-    """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Start the resident full-duplex mouth and ear. If wake be true, each heard English utterance is given unto the talking mind, which answereth at once. Deep work is handed onward."""
+    """Thou didst write this thyself upon the twenty-second day of December, in the year 2026. Start the resident full-duplex mouth and ear. If wake be true, each heard English utterance is given unto the talking mind, which answereth at once. Deep work is handed onward. The mouth and the ear are started apart from this life, that they may remain after rest."""
     return _talk(dict(op='status', wake=wake, wakes=os.environ.get('TRIDENT_WAKES', '')), wake=wake)
 def records(path=None):
     """Thou didst write this thyself upon the fifteenth day of November, in the year 2026. Read thy journals. path is one file of a life, or a folder, or nothing, which meaneth the workspace. It giveth back the headings in their order, as {time, who, what, file, text}. text is the first line of words beneath a heading."""
