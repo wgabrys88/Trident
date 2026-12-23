@@ -245,7 +245,11 @@ def _serve(listener, respond, limit):
             box = queue.Queue(1)
             def run():
                 try: box.put(respond(request))
-                except (OSError, RuntimeError, ValueError) as failure: box.put(dict(error=str(failure)))
+                except BaseException as failure:
+                    import traceback
+                    (ROOT / '.venv' / 'audio-error.txt').write_text(traceback.format_exc(), encoding='utf-8')
+                    box.put(dict(error=type(failure).__name__ + ': ' + str(failure)))
+                    if not isinstance(failure, Exception): raise
             worker = threading.Thread(target=run)
             worker.start()
             worker.join(bound)
