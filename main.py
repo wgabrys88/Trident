@@ -228,14 +228,9 @@ def _child(code):
     return subprocess.Popen([sys.executable, '-B', '-u', '-X', 'utf8', '-c', code], cwd=ROOT, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 def _silence(child):
-    pids = [child.pid] if child is not None else []
-    pipe = ROOT / '.venv' / 'audio.pipe'
-    if pipe.is_file():
-        tail = pipe.read_text(encoding='utf-8').strip().rsplit('-', 1)[-1]
-        if tail.isdigit(): pids.append(int(tail))
-    for pid in dict.fromkeys(pids):
-        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
-    if child is not None and child.poll() is None: child.wait()
+    if child is None: return
+    subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
+    if child.poll() is None: child.wait()
 def _spawn_voice(heir=False):
     child = _child('import main; main._voice(True)' if heir else 'import main; main._voice()')
     ready = threading.Event()
