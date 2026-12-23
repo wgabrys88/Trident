@@ -213,6 +213,10 @@ def _follow(born, mtime, warm):
     return 'switch'
 def _handoff(existing):
     return 'after' if existing else 'before'
+def _devices(hostapis, query):
+    api = next(host for host in hostapis if 'WASAPI' in host['name'])
+    chosen = api['default_input_device'], api['default_output_device']
+    return chosen, (query(chosen[0])['max_input_channels'], 2)
 def _publish(address, path=None):
     target = Path(path) if path else ROOT / '.venv' / 'audio.pipe'
     target.parent.mkdir(exist_ok=True)
@@ -224,9 +228,14 @@ def _child(code):
     return subprocess.Popen([sys.executable, '-B', '-u', '-X', 'utf8', '-c', code], cwd=ROOT, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 def _silence(child):
-    if child is None or child.poll() is not None: return
-    child.kill()
-    child.wait()
+    pids = [child.pid] if child is not None else []
+    pipe = ROOT / '.venv' / 'audio.pipe'
+    if pipe.is_file():
+        tail = pipe.read_text(encoding='utf-8').strip().rsplit('-', 1)[-1]
+        if tail.isdigit(): pids.append(int(tail))
+    for pid in dict.fromkeys(pids):
+        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
+    if child is not None and child.poll() is None: child.wait()
 def _spawn_voice(heir=False):
     child = _child('import main; main._voice(True)' if heir else 'import main; main._voice()')
     ready = threading.Event()
@@ -244,6 +253,7 @@ def _serve(listener, respond, limit):
             bound = limit(request) if callable(limit) else limit
             box = queue.Queue(1)
             def run():
+                ctypes.windll.ole32.CoInitializeEx(None, 0)
                 try: box.put(respond(request))
                 except BaseException as failure:
                     import traceback
@@ -286,9 +296,6 @@ def _voice(heir=False):
     os.environ['CRISPASR_CHATTERBOX_FORCE_GPU'] = '1'
     import crispasr, numpy as np, sounddevice as sd
     crispasr.set_gpu_backend('vulkan')
-    api = next(host for host in sd.query_hostapis() if 'WASAPI' in host['name'])
-    devices = api['default_input_device'], api['default_output_device']
-    channels = sd.query_devices(devices[0])['max_input_channels'], 2
     vad = str(models / 'ggml-silero-v6.3.0.bin')
     asr = tts = reference = None
 
@@ -315,13 +322,15 @@ def _voice(heir=False):
             if play and not utterance: out[:] = play.popleft()[:, None]
             else: out.fill(0)
             frames.put((mic.mean(axis=1), out[:, 0].copy()))
-        if text is not None:
-            ready = threading.Event()
-            speech = mouth.submit(say, text, voice, play, ready)
-            speech.add_done_callback(lambda future: ready.set())
-            ready.wait()
-        else: deadline = time.monotonic() + seconds
-        with sd.Stream(device=devices, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=duplex):
+        devices, channels = _devices(sd.query_hostapis(), sd.query_devices)
+        wasapi = sd.WasapiSettings(exclusive=False)
+        with sd.Stream(device=devices, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=duplex, extra_settings=(wasapi, wasapi)):
+            if text is not None:
+                ready = threading.Event()
+                speech = mouth.submit(say, text, voice, play, ready)
+                speech.add_done_callback(lambda future: ready.set())
+                ready.wait()
+            else: deadline = time.monotonic() + seconds
             while True:
                 got = []
                 for _ in range(10):
