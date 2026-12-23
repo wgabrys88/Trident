@@ -249,12 +249,7 @@ def _serve(listener, respond, limit):
             box = queue.Queue(1)
             def run():
                 ctypes.windll.ole32.CoInitializeEx(None, 0)
-                try: box.put(respond(request))
-                except BaseException as failure:
-                    import traceback
-                    (ROOT / '.venv' / 'audio-error.txt').write_text(traceback.format_exc(), encoding='utf-8')
-                    box.put(dict(error=type(failure).__name__ + ': ' + str(failure)))
-                    if not isinstance(failure, Exception): raise
+                box.put(respond(request))
             worker = threading.Thread(target=run)
             worker.start()
             worker.join(bound)

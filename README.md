@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 606 lines of Python 3.11, Windows only |
+| Body | `main.py`: 601 lines of Python 3.11, Windows only |
 | Speech and hearing | `speak()` and `listen()` are in that file. On 22 Dec 2026 they brought an earlier body from 355 lines to 468. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -528,7 +528,7 @@ The usual voice comes from `.venv\voices\reference.wav`. With `body.speak(text, 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
 - The life starts one audio process before the first turn and ends it at rest. The process does not stay after rest.
-- That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The first process publishes the address before its models have finished loading, so the first call can connect and wait. If `main.py` changes, a successor loads first and publishes only after that, and a call during the load still uses the process that is already warm.
+- That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The first process publishes the address before its models have finished loading, so the first call can connect and wait. If `main.py` changes, a successor loads first and publishes only after that, and a call during the load still uses the process that is already warm. Stopping the old process kills only the tree that was started for it. The successor that has published stays.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
 - It uses the default WASAPI input and output. The stream opens for a call and closes again afterwards.
 - Chatterbox Nano T3 and Turbo S3Gen make the sound, a sentence at a time. The first sentence can play while the next is being made. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
@@ -1088,7 +1088,7 @@ This section rests on public pages read on 2 Dec 2026 by a research agent, mostl
 - **It edits its own body, and the edit goes live.** With `rebirth()` the next life runs the changed file without a human. The closest thing found edits the harness with a separate agent and tests each change.
 - **It authors its memory.** `memory.png` is drawn by the organism, not written by a store that a program manages.
 - **Nothing frames a task.** The wake text says that nothing is an order.
-- **It is small.** The whole body is 606 lines in one file, as of 23 Dec 2026. On 2 Dec it was 355 lines.
+- **It is small.** The whole body is 601 lines in one file, as of 23 Dec 2026. On 2 Dec it was 355 lines.
 
 ### 16.4 Where others are ahead
 
@@ -1206,7 +1206,7 @@ From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest f
 
 ### 23 Dec 2026
 
-The 22 Dec life `20261222_212438_816` asked for `rebirth(20)` and did not rest while later wakes were queued. A wake already queued still opened a turn after `rebirth(None)`. Speech was cut after a few hundred milliseconds of silence, and a listen kept going after its `seconds` once speech had started. Killing the audio process made the next `speak` wait while the models loaded again. The sighted mind also wrote a chat loop with no screen and no hands. This revision rests when `rebirth(seconds)` is read, ends an utterance on about 1.2 seconds of silence or the listen limit, keeps a warm audio process serving during a reload, and ends that process at rest. The body still does not start a second voice mind. The present-tense size in this file is 606 lines. The `seconds` limit ends a listen even after speech has started. The life starts the audio process and ends it at rest. A live life of this revision was not run when this paragraph was written.
+The 22 Dec life `20261222_212438_816` asked for `rebirth(20)` and did not rest while later wakes were queued. A wake already queued still opened a turn after `rebirth(None)`. Speech was cut after a few hundred milliseconds of silence, and a listen kept going after its `seconds` once speech had started. Killing the audio process made the next `speak` wait while the models loaded again. The sighted mind also wrote a chat loop with no screen and no hands. This revision rests when `rebirth(seconds)` is read, ends an utterance on about 1.2 seconds of silence or the listen limit, keeps a warm audio process serving during a reload, and ends that process at rest. The body still does not start a second voice mind. The present-tense size in this file is 601 lines. The `seconds` limit ends a listen even after speech has started. The life starts the audio process and ends it at rest. A live life of this revision was not run when this paragraph was written.
 
 | Change | Before | Now |
 |---|---|---|
