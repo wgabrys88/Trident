@@ -75,12 +75,12 @@ Each item is OBSERVED on 15 Nov 2026 unless it says otherwise.
 - **Act** with the real mouse and keyboard: click, double-click, drag, draw curved strokes with a human wobble, turn the wheel, press key chords, type text in any language.
 - **Find things** on the screen by describing them to Jev, and **judge** what it sees with typed questions.
 - **Manage windows**: list them, bring one to the front, move and size it.
-- **Speak** English aloud with `speak()`, and **hear** what someone says with `listen()`, even when the words interrupt its own (UNPROVEN, added 22 Dec 2026).
+- **Speak** English aloud with `speak()`, and **hear** one utterance with `listen()`. The sighted mind calls both. A few hundred milliseconds of silence does not end the utterance. About 1.2 seconds of silence after speech has started does, or about 20 seconds of speech, or the `seconds` limit if speech never starts. Hearing this revision in a live room is not claimed here.
 - **Ask for its own turns**, and name what each turn should see.
 - **Be several minds** at once, start subagents, or start a copy of itself with its own workspace. The body offers all three; no life has used them yet.
 - **Remember** across lives by drawing `memory.png`, and keep a journal and an evidence folder for every life.
 - **Change its own body**: on 15 Nov it wrote three helpers into `main.py`, and two of them appeared in the next life's wake text.
-- **Plan its own rebirth** with `rebirth()` (UNPROVEN, added 2 Dec).
+- **Plan its own rebirth** with `rebirth(seconds)`. On 22 Dec 2026 a life asked for `rebirth(20)` and did not rest while further wakes were queued. This body rests when that ask is read. A live wait of this revision was not run.
 - **Use whatever is installed.** The lives of 15 Nov painted in Paint, posted the picture on a social site, built animated scenes in Blender, played music at a set volume, and held a text chat, a video call and an audio call with the owner in a desktop chat app.
 
 ## 2. The idea: an organism, not a harness
@@ -121,7 +121,7 @@ Python is allowed three things: to give **turns**, to give **images of the scree
 **Why it is built this way.** From August to November 2026 every piece of control that was added became the disease it was meant to cure, and every removal made the organism more capable (OBSERVED in the git history; [section 19](#19-history)):
 
 - A required JSON reply killed lives when a provider error arrived as plain text (2 Nov and 11 Nov).
-- A retry loop around a file save hid a race instead of removing it (1 Nov).
+- A second attempt around a file save hid a race instead of removing it (1 Nov).
 - A fixed observer and actor made each life wait for a judge it did not need, and the observer invented bans the owner never wrote (1 Nov, 9 Nov).
 - Rules in the prompt, such as "the only assignment", made the next life wipe finished work and start again (11 Nov).
 - Docs were read as law, and three false sentences in them caused wrong behaviour (15 Nov).
@@ -292,7 +292,7 @@ sequenceDiagram
   Body->>Body: make the journal, the life folder and wakes.jsonl
   Body->>Agent: start in ACP mode
   Body->>Body: birth, the first wake line for the mind trident
-  Note over Body,Mind: Every wake line becomes one turn. Minds with different names work at once.
+  Note over Body,Mind: A wake line becomes a turn only while no rebirth is waiting. Minds with different names work at once.
   Body->>Agent: prompt with wake text, state, images and memory.png
   Agent->>Mind: a turn
   Mind->>Body: scripts use the hands and the eyes
@@ -300,7 +300,7 @@ sequenceDiagram
   Jev-->>Mind: probabilities, boxes, cost
   Mind->>Body: wake asks for more turns, rebirth asks to live again
   Mind-->>Body: a reply in plain words, kept in the journal
-  Note over Body,Mind: When no mind is working and none is asked for, the life rests.
+  Note over Body,Mind: The life rests when rebirth(seconds) is set, or when no mind is working and none is queued.
   Body->>Agent: end the process tree
   Body->>Body: write the rest record
   opt The life asked for rebirth and rested without an error
@@ -314,8 +314,8 @@ sequenceDiagram
 stateDiagram-v2
   [*] --> Waking: the owner launches, or a rebirth comes due
   Waking --> Living: the body writes the first wake line
-  Living --> Living: a wake line asks for a turn
-  Living --> Rest: no mind is working and none is asked for
+  Living --> Living: a wake line asks for a turn, and no rebirth is waiting
+  Living --> Rest: rebirth(seconds) is set, or no mind is working and none is queued
   Living --> Ended: an error, or the window is closed
   Rest --> Waking: the life asked for rebirth
   Rest --> [*]: it did not ask
@@ -327,11 +327,11 @@ stateDiagram-v2
 1. **Start.** The body makes `evidence\<life>\` (the life id is `YYYYMMDD_HHMMSS_<process number>`), the journal `life_<life>.md` in the workspace, and an empty `evidence\<life>\wakes.jsonl`. It puts that file's path in the environment variable `TRIDENT_WAKES` before it starts the agent.
 2. **Agent.** It prepares `<workspace>\agent\config` with empty permission lists, allowlist approval and the sandbox disabled, and starts Cursor's command-line agent in ACP mode with `--trust`.
 3. **Birth.** The body writes the first wake line itself: mind `trident`, see the screen.
-4. **Turns.** Every new line of `wakes.jsonl` is a turn. Each named mind has its own session and gets one prompt per wake. The same name continues that mind after its current turn; a new name is a new mind; different names work at once.
+4. **Turns.** A wake line is one prompt for that mind, unless a rebirth is already waiting. `rebirth(seconds)` rests the life on the next pass of the heartbeat, even if a prompt is still open and even if more wake lines or background notifications arrive. `rebirth(None)` clears the wait and drops a wake that was queued but had not started. A wake written after that cancel can still start a turn. The same name continues that mind; a new name is a new mind; different names work at once.
 5. **A prompt** carries the wake text (once per mind), a JSON state, the images that were asked for, and `memory.png` when it is new or has changed.
 6. **During a turn** the mind uses Cursor's own tools (shell, file reading and editing, search, subagents). To use the hands, the eyes or Jev, it runs a Python script that imports the body.
-7. **Rest.** When no mind is working and none is asked for, the life ends. The body ends the agent's process tree and writes the rest record.
-8. **Rebirth.** If the life asked for it and rested without an error, the body waits the seconds it was given and starts the next life ([section 8](#8-death-and-rebirth)).
+7. **Rest.** The life ends when `rebirth(seconds)` has been asked, or when no mind is working and none is queued. The body ends the agent's process tree, ends the audio process, and writes the rest record.
+8. **Rebirth.** If the life asked for a number of seconds and the rest was not an error, the body waits that many seconds and starts the next life ([section 8](#8-death-and-rebirth)). An error clears the ask.
 
 ### 4.5 What a mind is given
 
@@ -354,8 +354,7 @@ stateDiagram-v2
 }
 ```
 
-- A view that could not be made appears as `{"asked": ..., "failed": ...}`.
-- Every view is also attached as a real image. The body sends the file's bytes unresized. The size at which images reach the model after Cursor and the provider is NOT ESTABLISHED.
+- Every view is also attached as a real image. The body sends the file's bytes unresized. The size at which images reach the model after Cursor and the provider is NOT ESTABLISHED. A view that cannot be made ends the life, and that error is not reborn.
 
 ## 5. The body: reference
 
@@ -383,7 +382,7 @@ Every position is in physical screen pixels over the whole desktop, every monito
 | Helper | What it does |
 |---|---|
 | `wake(mind, note='', see=())` | Asks for a turn. `see` is `'screen'`, a region `(left, top, width, height)`, an image path, or a list of these. |
-| `rebirth(seconds=0)` | Asks to live again after this life rests. `rebirth(None)` takes it back. |
+| `rebirth(seconds=0)` | Asks to rest and live again after that many seconds. Further wakes do not postpone it. `rebirth(None)` clears it and drops a wake that has not started. |
 | `now()` | The local time with its offset. |
 | `screen()` | `(left, top, width, height)` of the whole desktop. |
 | `capture(path, region=None)` | Saves a PNG of the screen or of a region and returns its path. |
@@ -402,8 +401,12 @@ Every position is in physical screen pixels over the whole desktop, every monito
 | `write(text)` | Types text in any language; a line break presses Enter. |
 | `close(window)` | Asks a window to close and returns whether it was gone 0.15 s later. Written by the organism on 15 Nov 2026. |
 | `records(path=None)` | Reads the headings of its journals. Written by the organism on 15 Nov 2026. |
-| `speak(text, voice='')` | Speaks English aloud, a sentence at a time. `voice` is the path of a reference WAV, or empty for the usual voice. |
-| `listen(seconds=60)` | Returns the words of one English utterance, or an empty string if no speech begins in that many seconds. |
+| `speak(text, voice='')` | Speaks English on the default output. `voice` is a reference WAV, or empty for the usual voice. An interruption stops playback, and the next `listen()` returns those words. |
+| `listen(seconds=60)` | Returns one English utterance. About 1.2 seconds of silence after speech starts ends it, or about 20 seconds of speech. If speech never starts, the call returns when `seconds` elapse. A few hundred milliseconds of silence does not end it. |
+
+Speech and hearing belong to the sighted mind, the same mind that sees the screen and uses the hands. The body does not start a second mind for the voice. One audio process serves `speak` and `listen`. The life starts it and ends it at rest. If `main.py` changes during the life, a successor loads before it takes the pipe, and a call during that load still uses the process that is already warm. The microphone and the speakers are the default devices.
+
+On 22 Dec 2026 the sighted mind wrote its own chat loop. That loop called `listen` with no screen and no hands, and it held the one pipe. It is not part of the body. A live room with this revision was not run for this file.
 
 ### 5.3 A script inside a turn
 
@@ -610,30 +613,31 @@ Both kept helpers begin their docstring with "You wrote this yourself on 15 Nov 
 
 ## 8. Death and rebirth
 
-**Rest** is the end of a life. It comes when no mind is working and none is asked for, so the organism brings it about by not asking for another turn.
+**Rest** is the end of a life. It comes when `rebirth(seconds)` has been asked, or when no mind is working and none is queued.
 
 **Rebirth** is the next life, started by the body itself. A mind asks for it:
 
 ```python
-body.rebirth()       # live again as soon as this life rests
-body.rebirth(600)    # rest for ten minutes first
-body.rebirth(None)   # take the request back
+body.rebirth()       # rest, then live again at once
+body.rebirth(600)    # rest, wait ten minutes, then live again
+body.rebirth(None)   # clear the wait, and drop a wake that has not started
 ```
 
-- When the life rests, the body waits the seconds it was given and then starts the next life in a console window of its own.
+- `rebirth(seconds)` is read on the heartbeat. The open prompt does not keep the life up, and neither does a later wake line or a background notification. The body then waits that many seconds and starts the next life in a console window of its own.
+- `rebirth(None)` clears that wait. A wake already queued does not become a turn. A wake written after the cancel still can.
 - The next life runs the body file as it is by then, with the same model and the same workspace. It hears no sentence.
 - Each life asks for itself, and the latest call counts. A life that never asks rests until someone launches the body.
 - A life that ends by an error is not reborn, so an error cannot repeat itself.
 - The owner can stop a planned rebirth with Ctrl+C during the wait.
 - The rest record says what was planned: `"rebirth": 600`, or `null`.
 
+On 22 Dec 2026, life `20261222_212438_816` called `rebirth(20)` and kept writing wake lines. The life did not rest until those wakes had each had a turn, 6214 seconds after birth, and the rest record says `"rebirth": null`. A queued wake still opened a turn after `rebirth(None)`. A live wait of this revision was not run.
+
 Why it exists:
 
 1. **A changed body can go live without a human.** Before 2 Dec, only the owner could start the life that ran the organism's own edits.
 2. **The organism can pace itself.** It can rest for a while and come back.
 3. **A new life starts with empty sessions.** Long work can be cut into lives that carry only `memory.png` and files, which keeps each mind's conversation short. On 15 Nov the owner asked life 3 to restart every ten minutes for this reason, and the body had no way to do it.
-
-UNPROVEN: no life has called `rebirth()` yet.
 
 ## 9. Jev, the second mind
 
@@ -733,7 +737,7 @@ These rules are for anyone who works on Trident from outside a life: reading it,
 
 | Never add | What happened when it was there |
 |---|---|
-| Retries, fallbacks, guardrails, defensive code, tests, harnesses | On 1 Nov a retry around a file save hid the race that had ended five runs. |
+| A second attempt after a failure, guardrails, defensive code, tests, harnesses | On 1 Nov a second attempt around a file save hid the race that had ended five runs. |
 | Deadlines, budgets, token caps, image caps, hard stops | On 6 Nov a deadline cancelled the look that would have judged the work. On 11 Nov each turn was framed as the end of a job, and every life became one turn. |
 | Planners, routers, stage forcers, fixed roles | On 1 Nov a fixed observer invented two bans the owner never wrote. |
 | A required reply format | On 2 Nov and 11 Nov a provider error arrived as plain text, was parsed as the reply, and ended the life. |
@@ -741,8 +745,6 @@ These rules are for anyone who works on Trident from outside a life: reading it,
 | Perception workarounds | On 11 Nov, 58 of 97 scripts scanned pixels instead of looking. A UI Automation helper was removed on 9 Nov. |
 | A cheaper model as a fix | It hides a cause instead of removing it. |
 | Task-specific code | It freezes one task into a body that should meet any. |
-
-**One disclosed exception.** In `Life.waking`, a single `try/except` hands a mind `{asked, failed}` when a view it asked for cannot be made, for example a wrong image path. Without it the same mistake would end the whole life. It tells the mind the truth; it does not retry. It has never fired (15 Nov).
 
 ## 11. What the lives have shown
 
@@ -849,7 +851,7 @@ Facts from reading the code on 2 Dec 2026. They are not orders.
 
 | # | Weak point | Seen in a life? |
 |---|---|---|
-| 1 | A JSON-RPC error reply, an agent line that is not JSON, the agent closing while a mind works, or a wake line that starts with `{` and is not valid JSON with a `mind`, ends the life. There are no retries, by design. A provider error can so end a life with memory unwritten. | On 11 Nov, in the former body. Not since. |
+| 1 | A JSON-RPC error reply, an agent line that is not JSON, the agent closing while a mind works, a view that cannot be made, or a wake line that starts with `{` and is not valid JSON with a `mind`, ends the life. The body does not try the call again. A provider error can so end a life with memory unwritten. | On 11 Nov, in the former body. Not since. |
 | 2 | A wake line appended just after the body found nothing waiting gets no turn, and no later life reads that file. Words sent at the moment a life rests are lost. | No |
 | 3 | `hands()` waits forever and is voluntary. A holder that hangs blocks every mind and copy that asks for it. | No |
 | 4 | Windows calls run without declared argument types. A 64-bit handle could be cut short (INFERRED). | No failure recorded |
@@ -864,7 +866,7 @@ Facts from reading the code on 2 Dec 2026. They are not orders.
 | 13 | `keys()` given a character that the keyboard layout cannot type presses an undefined key. `write()` types any character. | Not exercised |
 | 14 | `records()` reads `life_*.md` only, and its times carry no date; the file name does. | Yes, 15 Nov |
 | 15 | This file and the untracked `history\` folder lie in the workspace, so a mind can read them. | Owner's choice, 2 Dec |
-| 16 | All minds and copies share one pending interruption. Another `speak()` before `listen()` replaces it (code of 22 Dec 2026). | UNPROVEN |
+| 16 | One audio process serves `speak` and `listen`. A call that does not return is released, so a second caller is not held without a bound. The life ends that process at rest. Another `speak()` before `listen()` can still replace a pending interruption. | The release and the rest teardown of this revision were not run in a life. |
 
 ## 13. Open questions and proof runs
 
@@ -1003,7 +1005,7 @@ Written on 2 Dec 2026 by the AI agent that made the changes of that day, from th
 
 **At risk**
 
-- **One protocol error ends everything** (weak point 1). A provider that fails for a moment can end a life with its work unremembered. The body already tells a mind the truth about a view that failed; the same could be done for a prompt that failed. That would be telling, not retrying. It is an owner decision.
+- **One protocol error ends everything** (weak point 1). A provider that fails for a moment can end a life with its work unremembered. Telling a mind that its prompt failed, instead of ending the life, would be an owner decision.
 - **Two lives in one workspace** (weak point 10) become more likely now that a life can start the next one while the owner can still launch by hand.
 - **The lost line at rest** (weak point 2) matters most for the owner: words appended at the wrong moment vanish without a sign.
 - **Journals grow by megabytes** because tool records echo whole files. Nothing is wrong with that until a mind reads an old journal whole.
@@ -1121,7 +1123,7 @@ None of these is decided. Each is an owner decision, and each would be one chang
 | # | Idea | Why | Cost and risk |
 |---|---|---|---|
 | 1 | Run the proof lives of [section 13.2](#132-lives-worth-running) | Nothing added on 2 Dec has been seen in a life | Time and plan usage only |
-| 2 | Tell a mind when its prompt failed, instead of ending the life | A provider error would no longer erase a life's work (F5) | A few lines; it must stay telling, never retrying |
+| 2 | Tell a mind when its prompt failed, instead of ending the life | A provider error would no longer erase a life's work (F5) | A few lines; it must stay telling, and must not try the call again |
 | 3 | Let `wake()` name a model for a new mind | The organism could mix fast minds with deep ones | One line; a model name the plan does not offer ends the life |
 | 4 | Keep a lineage: one local commit of the body per rebirth, on a branch that is never pushed | Evolution would have a readable history, generation by generation | Git writes by the body; the branch must stay private |
 | 5 | Give the organism the truth about spend: a small file of billing rows that the owner drops into the workspace | On 15 Nov it looked for cost data, found none, and said so | The owner's time; nothing in the body |
@@ -1200,6 +1202,18 @@ Older records stay in git:
 
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
 
+### 23 Dec 2026
+
+The 22 Dec life `20261222_212438_816` asked for `rebirth(20)` and did not rest while later wakes were queued. A wake already queued still opened a turn after `rebirth(None)`. Speech was cut after a few hundred milliseconds of silence, and a listen kept going after its `seconds` once speech had started. Killing the audio process made the next `speak` wait while the models loaded again. The sighted mind also wrote a chat loop with no screen and no hands. This revision rests when `rebirth(seconds)` is read, ends an utterance on about 1.2 seconds of silence or the listen limit, keeps a warm audio process serving during a reload, and ends that process at rest. The body still does not start a second voice mind. A live life of this revision was not run.
+
+| Change | Before | Now |
+|---|---|---|
+| `rebirth(seconds)` | Stored the number and waited until no wake was queued | Rests on the next heartbeat. Later wakes and background notifications do not open a turn |
+| `rebirth(None)` | Cleared the number and left a queued wake to become the next turn | Clears the number and drops that wake |
+| `listen` | Ended after about 300 ms of silence, and ignored `seconds` once speech had started | Ends after about 1.2 seconds of silence, about 20 seconds of speech, or the `seconds` limit |
+| Audio process | Left running after rest, and a reload blocked the caller while models loaded | The life ends it at rest. A successor loads before it takes the pipe |
+| Voice mind | Not in the body. A life wrote its own blind chat loop | Still not in the body. `speak` and `listen` stay with the sighted mind |
+
 ### 22 Dec 2026
 
 The clone can now make its own `.venv` on first launch ([section 3.3](#33-launch-a-life)). UNPROVEN on a fresh clone.
@@ -1243,7 +1257,7 @@ Three commits: `74b623a`, `251185c`, and the one that added this file.
 | Mind | A named Cursor session. A new name is a new mind. |
 | Subagent | A helper session that a mind's own tools start. The journal calls it `<mind>.worker`. |
 | Copy | A second organism started with `--work`, with its own workspace and memory. |
-| Rest | The end of a life: no mind is working and none is asked for. |
+| Rest | The end of a life: `rebirth(seconds)` was asked, or no mind is working and none is queued. |
 | Rebirth | The next life, started by the body itself because the life that rested asked for it. |
 | Wake text | What every new mind is told: the `WAKE` string plus the helper list. |
 | Helper | A function in the body with a docstring. A mind can call it from a script. |
