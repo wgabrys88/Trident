@@ -1216,6 +1216,8 @@ The 22 Dec life `20261222_212438_816` asked for `rebirth(20)` and did not rest w
 | Audio process | Left running after rest, and a reload blocked the caller while models loaded | The life ends it at rest. A successor loads before it takes the pipe |
 | Voice mind | Not in the body. A life wrote its own blind chat loop | Still not in the body. `speak` and `listen` stay with the sighted mind |
 
+The handover for the next session is the message of the commit that added this sentence. Read it with `git log -1 --format=%B`. It lists what is proven, what is not, and the one PowerShell line that starts a life. That life keeps the console on the left, opens Chrome on the right, and speaks with ChatGPT on the cheapest model. It may edit `main.py` only as far as that call needs.
+
 ### 22 Dec 2026
 
 The clone can now make its own `.venv` on first launch ([section 3.3](#33-launch-a-life)). UNPROVEN on a fresh clone.
