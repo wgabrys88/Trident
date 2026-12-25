@@ -9,12 +9,12 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 939 lines of Python 3.11, Windows only |
-| Speech and hearing | `speak()` and `listen()` are in that file. On 22 Dec 2026 they brought an earlier body from 355 lines to 468. |
+| Body | `main.py`: 429 lines of Python 3.11, Windows only, plus `helpers.py` (563 lines) with the voice stack |
+| Speech and hearing | `speak()` and `listen()` live in `helpers.py` since 25 Dec 2026 and are re-exported by `main.py`, so `from main import speak, listen` still works. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
 | Memory between lives | `memory.png`: one image the organism draws |
-| Tracked files | `main.py`, `README.md`, `.gitignore` |
+| Tracked files | `main.py`, `helpers.py`, `README.md`, `.gitignore` |
 | Living branch | `runner-h-self-evolve` (`main` is an older baseline) |
 | Written | 2026-12-02. Facts carry the date they were observed. |
 
@@ -373,7 +373,7 @@ stateDiagram-v2
 | Input structures | `Mouse`, `Key`, `Either`, `Input`: what Windows `SendInput` takes. |
 | Private helpers | Names that begin with `_`: sending input, fitting pictures, attaching images, laying out journal text. A mind is not shown them. |
 | Public helpers | Twenty functions with docstrings. The wake text lists them. |
-| Speech and hearing | Two more helpers on 22 Dec 2026, `speak()` and `listen()`. The wake text now lists twenty-two. |
+| Speech and hearing | Two more helpers on 22 Dec 2026, `speak()` and `listen()`. Since 25 Dec 2026 they live in `helpers.py` and `main.py` imports them, so the wake text still lists them. |
 | `WAKE` | The text every new mind receives. |
 | `ANSWERS` | What the body replies to the agent's own requests. |
 | `Journal` | Writes the life's journal and the console. |
@@ -409,7 +409,7 @@ Every position is in physical screen pixels over the whole desktop, every monito
 | `speak(text)` | Speaks English on the default output using `reference.wav` beside the Trident folder (raises `FileNotFoundError` if missing). An interruption stops playback, and the next `listen()` returns those words. |
 | `listen(seconds=60)` | Returns one English utterance. About 1.2 seconds of silence after speech starts ends it, or about 20 seconds of speech. The `seconds` limit ends the call even after speech has started. A few hundred milliseconds of silence does not end it. |
 
-Speech and hearing belong to the sighted mind, the same mind that sees the screen and uses the hands. The body does not start a second mind for the voice. One audio process serves `speak` and `listen`. The life starts it and ends it at rest. If `main.py` changes during the life, a successor loads before it takes the pipe, and a call during that load still uses the process that is already warm. The microphone and the speakers are the default devices.
+Speech and hearing belong to the sighted mind, the same mind that sees the screen and uses the hands. The body does not start a second mind for the voice. One audio process serves `speak` and `listen`. Since 25 Dec 2026 that process is a separate warm server: at start the life calls `ensure_voice()`, which attaches to the server already answering on `.venv\audio.pipe` or starts it detached, and rest does not stop it. The microphone and the speakers are the default devices.
 
 On 22 Dec 2026 the sighted mind wrote its own chat loop. That loop called `listen` with no screen and no hands, and it held the one pipe. It is not part of the body. A live room with this revision was not run for this file.
 
@@ -532,8 +532,8 @@ The voice always comes from `reference.wav` one folder above the Trident folder,
 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
-- The life starts one audio process before the first turn and ends it at rest. The process does not stay after rest.
-- That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The first process publishes the address before its models have finished loading, so the first call can connect and wait. If `main.py` changes, a successor loads first and publishes only after that, and a call during the load still uses the process that is already warm. Stopping the old process kills only the tree that was started for it. The successor that has published stays.
+- The voice stack lives in `helpers.py`. `python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]` runs the warm server on its own (`--heard` defaults to `heard.txt` beside `helpers.py`). Before the first turn the life calls `ensure_voice()`: if a server already answers on `.venv\audio.pipe` it attaches to it, otherwise it starts one detached. Rest does not stop the server, so the next life attaches to the warm one.
+- That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The first process publishes the address before its models have finished loading, so the first call can connect and wait.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
 - It uses the default WASAPI input and output. It resets PortAudio once when the audio process starts, and again only if opening the stream fails, so a device list that Windows changed is read again without tearing PortAudio down on every call. The stream opens for a call and closes again afterwards.
 - The audio process loads Chatterbox Nano T3 and Turbo S3Gen, sets the voice and makes one silent warm-up word before it reports ready, so the first `speak()` is already warm. Chatterbox makes the sound with 2 steps, a sentence or clause at a time: text longer than 80 characters is split at commas, semicolons, colons and spaced dashes. Chunks are resampled from 24 kHz to 48 kHz as one continuous stream, and playback starts once about 2 seconds of sound are queued or synthesis has finished, so a short first sentence is not followed by dead air. Microphone frames captured while the sound was being made are dropped before playback starts. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
@@ -1210,6 +1210,8 @@ Older records stay in git:
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
 
 ### 25 Dec 2026
+
+The voice stack (WASAPI, the audio pipe server, the mic valve hotkey, the always-on ear and the Jev gate) moved out of `main.py` into `helpers.py`, unchanged apart from the spawn importing `helpers` and `_EarGate` importing `decide` and `wake` from `main` only when they are not passed in. `main.py` imports `speak`, `listen`, `_EarGate` and `ensure_voice` from `helpers`. At start a life calls `ensure_voice()`, which attaches to a warm server already answering on `.venv\audio.pipe` or starts one detached; rest no longer stops it, and the old private voice child and its successor reload are gone. `helpers.py` can also run as the warm server on its own. Checked silently on EB-W: compile, import identity, a cold `ensure_voice` start, a second call attaching to the same process, and two mic valve cycles. UNPROVEN: a live life attaching to the warm server. `main.py` is 429 lines and `helpers.py` is 563 lines.
 
 Phase 2 of the voice work, checked silently on EB-W with no speaker playback. `reference.wav` is loaded with `wave`, mixed to mono, resampled to 24 kHz and cut to 10 seconds, then passed with `set_voice_samples()`, because the 48 kHz file made `set_voice()` fail. Chatterbox, the voice and a one-word warm-up now load before the audio process reports ready. Long text is split at sentence and clause boundaries, chunks are resampled continuously with the padding done once at the end, and playback waits for about 2 seconds of queued sound. PortAudio is reset at audio-process start and only again if a stream fails to open; microphone frames queued during synthesis are dropped after playback is ready. Each audio-pipe worker pairs `CoInitializeEx` with `CoUninitialize`, reports its own errors, and on timeout is asked to stop so its stream closes. UNPROVEN: live speaker playback, echo and barge-in. The present-tense size in this file is 665 lines.
 
