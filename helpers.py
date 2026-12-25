@@ -1,7 +1,7 @@
 """Trident's helpers: battle-tested plumbing a turn can use without caring how it works.
 For now this holds the voice stack (WASAPI, the audio pipe server, the mic valve hotkey, the always-on ear and the two-speed brain:
 Jev routes new heard.txt lines to ignore, fast or deep, and GPT-6 Luna answers fast ones as Trident).
-The voice stack was moved here from main.py. The brain never starts by itself and never wakes Trident unless a caller passes wake_fn. main.py re-exports speak() and listen(), so 'from main import speak, listen' still works.
+The voice stack was moved here from main.py. The brain never starts by itself; a turn runs it with reflex(). main.py re-exports speak(), listen(), ensure_voice() and reflex().
 Run it directly to keep a warm voice server alive on its own:
     python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]
 """
@@ -19,13 +19,8 @@ def _ended(started, quiet, length, clock, deadline):
     return False
 def _hold(request):
     if 'text' in request: return 120
-    if 'valve' in request: return 10
+    if 'valve' in request or 'config' in request: return 10
     return min(float(request.get('seconds') or 60) + 5, 90)
-def _follow(born, mtime, warm):
-    if mtime == born or not warm: return 'serve'
-    return 'switch'
-def _handoff(existing):
-    return 'after' if existing else 'before'
 def _devices(hostapis, query):
     api = next(host for host in hostapis if 'WASAPI' in host['name'])
     chosen = api['default_input_device'], api['default_output_device']
@@ -302,6 +297,27 @@ class _EarGate:
             self._log('[jev-deep] ' + ' '.join(unread.split()))
             if self.wake_fn: self.wake_fn('trident', note=f'New speech heard (full transcript in {self.heard}):\n{unread}')
         return choice
+
+def reflex(seconds=300, speak_fast=True, heard=None, work=None, *, poll=0.1, speak_fn=None, decide_fn=None, fast_fn=None, log_fn=None):
+    """Watch heard.txt with the fast voice reflex (Jev + GPT-6 Luna synced to workspace .md files). Answers fast turns aloud (unless speak_fast=False) and returns deep speech to your full mind, or '' on timeout."""
+    work_dir = Path(work) if work else Path.cwd()
+    heard_path = Path(heard) if heard else work_dir / 'heard.txt'
+    heard_path.parent.mkdir(parents=True, exist_ok=True)
+    heard_path.touch()
+    gate = _EarGate(heard_path, work=work_dir, decide_fn=decide_fn, fast_fn=fast_fn, wake_fn=None, log_fn=log_fn)
+    speaker = speak_fn or speak
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        route = gate.step()
+        if route == 'fast' and speak_fast:
+            answer = (gate.last or {}).get('answer')
+            if answer: speaker(answer)
+        elif route == 'deep':
+            return (gate.last or {}).get('new_speech', '')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: return ''
+        time.sleep(min(poll, remaining))
+
 def _publish(address, path=None):
     target = Path(path) if path else ROOT / '.venv' / 'audio.pipe'
     target.parent.mkdir(exist_ok=True)
@@ -309,24 +325,6 @@ def _publish(address, path=None):
 def _arm(load, publish):
     load()
     publish()
-def _child(code):
-    return subprocess.Popen([sys.executable, '-B', '-u', '-X', 'utf8', '-c', code], cwd=ROOT, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-def _silence(child):
-    if child is None: return
-    subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
-    if child.poll() is None: child.wait()
-def _spawn_voice(heir=False, heard=None, hotkey='', muted=False):
-    code = f'import helpers; helpers._voice(heir={bool(heir)!r}, heard={str(heard) if heard else None!r}, hotkey={str(hotkey)!r}, muted={bool(muted)!r})'
-    child = _child(code)
-    ready = threading.Event()
-    def watch():
-        for line in child.stdout:
-            if line.strip() == b'ready':
-                ready.set()
-                break
-    threading.Thread(target=watch, daemon=True).start()
-    return child, ready
 def _serve(listener, respond, limit):
     while True:
         with listener.accept() as pipe:
@@ -368,14 +366,13 @@ def _audio(**request):
         if 'error' in reply: raise RuntimeError(reply['error'])
         return reply['text']
 
-def _voice(heir=False, heard=None, hotkey='', muted=False):
+def _voice(heard=None, hotkey='', muted=False):
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing.connection import Listener
     address = rf'\\.\pipe\Trident-audio-{os.getpid()}'
     listener = Listener(address)
-    when = _handoff(bool(heir))
-    if when == 'before': _publish(address)
+    _publish(address)
     models = ROOT / '.venv' / 'models'
     os.environ['CRISPASR_CACHE_DIR'] = str(models)
     os.environ['CRISPASR_CHATTERBOX_FORCE_GPU'] = '1'
@@ -383,11 +380,14 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
     crispasr.set_gpu_backend('vulkan')
     vad = str(models / 'ggml-silero-v6.3.0.bin')
     asr = tts = None
+    tts_ready = False
     heard_path = Path(heard) if heard else None
     stop_all, valve, cut, speaking, play_ready = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
     if not muted: valve.set()
     play, barge_queue, cond = deque(), deque(), threading.Condition()
-    ear_seq, last_heard, barge_waiting = 0, '', False
+    ear_seq, last_heard, barge_waiting, speak_ended_at = 0, '', False, 0.0
+    barge_ttl = 15.0
+    hotkey_spec, hotkey_stop = '', None
 
     def set_valve(state):
         if state == 'toggle': state = 'off' if valve.is_set() else 'on'
@@ -397,6 +397,23 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
         sys.stderr.write(f'[mic] valve {status}\n')
         sys.stderr.flush()
         return status
+
+    def set_hotkey(spec):
+        nonlocal hotkey_spec, hotkey_stop
+        spec = (spec or '').strip()
+        if spec == hotkey_spec: return
+        if hotkey_stop is not None:
+            hotkey_stop.set()
+            hotkey_stop = None
+        hotkey_spec = spec
+        if spec:
+            hotkey_stop = threading.Event()
+            threading.Thread(target=_hotkey_loop, args=(spec, lambda: set_valve('toggle'), hotkey_stop), daemon=True).start()
+
+    def pop_fresh_barge():
+        cutoff = time.monotonic() - barge_ttl
+        while barge_queue and barge_queue[0][0] < cutoff: barge_queue.popleft()
+        return barge_queue.popleft()[1] if barge_queue else ''
 
     def say(text, queue_out, ready, abort):
         tail, last = np.zeros(0, np.float32), None
@@ -432,7 +449,7 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
         with cond:
             if is_barge:
                 barge_waiting = False
-                if words: barge_queue.append(words)
+                if words: barge_queue.append((time.monotonic(), words))
             if words:
                 ear_seq += 1
                 last_heard = words
@@ -490,15 +507,23 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
                         if not got: continue
                         mic, far = np.concatenate(got, axis=1).reshape(2, -1, 3).mean(axis=2)
                         speaker = np.concatenate((speaker[far.size:], far))
+                        playback_active = play_ready.is_set() and (speaking.is_set() or bool(play))
                         if speaker.any():
                             lag = np.abs(np.correlate(speaker, mic, 'valid')).argmax()
                             echo = speaker[lag:lag + mic.size]
                             gain = np.clip((mic @ echo) / max(echo @ echo, 1e-6), -1.5, 1.5)
                             clean = mic - gain * echo
-                            if clean @ clean < max(0.04 ** 2 * mic.size, 0.3 * (mic @ mic)): clean.fill(0)
+                            floor = 0.06 if playback_active else 0.04
+                            if clean @ clean < max(floor ** 2 * mic.size, 0.3 * (mic @ mic)): clean.fill(0)
                             mic = clean
-                        spans = crispasr.vad_segments(np.concatenate((*seg.recent, mic)), vad, sample_rate=16000, threshold=0.45, min_speech_ms=120, min_silence_ms=120)
-                        emitted = seg.feed(mic, bool(spans))
+                        in_tail = (not active_barge and not seg.utterance and (time.monotonic() - speak_ended_at) < 0.45)
+                        if in_tail:
+                            has_speech = False
+                        else:
+                            vad_thresh = 0.7 if playback_active else 0.45
+                            spans = crispasr.vad_segments(np.concatenate((*seg.recent, mic)), vad, sample_rate=16000, threshold=vad_thresh, min_speech_ms=120, min_silence_ms=120)
+                            has_speech = bool(spans)
+                        emitted = seg.feed(mic, has_speech)
                         if seg.barge_in:
                             seg.barge_in = False
                             if play_ready.is_set() and (speaking.is_set() or play):
@@ -558,26 +583,48 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
                     return transcribe_pcm(np.concatenate(seg.utterance)) if seg.utterance else ''
         return ''
 
+    def load_tts_voice():
+        nonlocal tts_ready
+        if tts_ready: return
+        if not (ROOT.parent / 'reference.wav').is_file():
+            raise FileNotFoundError(ROOT.parent / 'reference.wav')
+        tts.set_voice_samples(_reference(), 24000)
+        tts.synthesize_streaming('Ready.', lambda pcm, final: None)
+        tts_ready = True
     def load():
         nonlocal asr, tts
         asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=4)
         tts = crispasr.Session(str(models / 'chatterbox-nano-t3-q8_0.gguf'), backend='chatterbox-nano', use_gpu=True, n_threads=4)
         tts.set_codec_path(str(models / 'chatterbox-turbo-s3gen-q8_0.gguf'))
         tts.set_tts_steps(2)
-        tts.set_voice_samples(_reference(), 24000)
-        tts.synthesize_streaming('Ready.', lambda pcm, final: None)
+        if (ROOT.parent / 'reference.wav').is_file(): load_tts_voice()
+        else:
+            sys.stderr.write('[voice] reference.wav not found yet; ear ready, speak() requires reference.wav beside Trident\n')
+            sys.stderr.flush()
         sd._terminate()
         sd._initialize()
     def publish():
-        if when == 'after': _publish(address)
         print('ready', flush=True)
         sys.stdout = open(os.devnull, 'w', encoding='utf-8')
     def respond(request, stop=None):
+        nonlocal heard_path, barge_waiting, speak_ended_at
+        if 'config' in request:
+            cfg = request['config'] or {}
+            if 'heard' in cfg: heard_path = Path(cfg['heard']) if cfg['heard'] else None
+            if 'hotkey' in cfg and cfg['hotkey']: set_hotkey(cfg['hotkey'])
+            if 'muted' in cfg and cfg['muted'] is not None: set_valve('off' if cfg['muted'] else 'on')
+            elif 'valve' in cfg and cfg['valve']: set_valve(cfg['valve'])
+            return dict(text=json.dumps(dict(pid=os.getpid(), heard=str(heard_path) if heard_path else '', valve='on' if valve.is_set() else 'off')))
         if 'valve' in request:
             return dict(text=set_valve(request['valve']) if request['valve'] != 'status' else ('on' if valve.is_set() else 'off'))
         if 'text' in request:
+            load_tts_voice()
+            with cond:
+                barge_queue.clear()
+                barge_waiting = False
             if not valve.is_set():
                 speak_out_only(request['text'], stop)
+                speak_ended_at = time.monotonic()
                 return dict(text='')
             cut.clear()
             play.clear()
@@ -603,13 +650,16 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
             finally:
                 speaking.clear()
                 play_ready.clear()
+                speak_ended_at = time.monotonic()
             return dict(text='')
         seconds = float(request.get('seconds') or 60)
         with cond:
-            if barge_queue: return dict(text=barge_queue.popleft())
+            barge = pop_fresh_barge()
+            if barge: return dict(text=barge)
             if barge_waiting:
                 cond.wait_for(lambda: bool(barge_queue) or not barge_waiting or (stop is not None and stop.is_set()), timeout=min(seconds, 15))
-                if barge_queue: return dict(text=barge_queue.popleft())
+                barge = pop_fresh_barge()
+                if barge: return dict(text=barge)
             if valve.is_set():
                 start_seq, deadline = ear_seq, time.monotonic() + seconds
                 while ear_seq == start_seq and valve.is_set() and not (stop is not None and stop.is_set()):
@@ -623,28 +673,41 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
     _arm(load, publish)
     with listener, ThreadPoolExecutor(1) as mouth, ThreadPoolExecutor(1) as ear_asr:
         threading.Thread(target=ear_loop, args=(ear_asr,), daemon=True).start()
-        if hotkey: threading.Thread(target=_hotkey_loop, args=(hotkey, lambda: set_valve('toggle'), stop_all), daemon=True).start()
+        if hotkey: set_hotkey(hotkey)
         try: _serve(listener, respond, _hold)
-        finally: stop_all.set()
+        finally:
+            stop_all.set()
+            if hotkey_stop is not None: hotkey_stop.set()
 
-def ensure_voice(heard=None, hotkey='', muted=False):
-    """Attach to the warm voice server on .venv\audio.pipe if it answers, otherwise start it detached so it outlives the life that started it.
+def ensure_voice(heard=None, hotkey='', muted=None):
+    """Attach to the warm voice server on .venv\audio.pipe if it answers (updating its heard path, hotkey and mute state), otherwise start it detached so it outlives the life that started it.
     Returns True if this call started the server, False if it was already running."""
+    cfg = {}
+    if heard is not None: cfg['heard'] = str(heard)
+    if hotkey: cfg['hotkey'] = str(hotkey)
+    if muted is not None: cfg['muted'] = bool(muted)
     try:
-        _audio(valve='status')
+        _audio(config=cfg)
         return False
     except Exception:
         pass
     code = f'import helpers; helpers._voice(heard={str(heard) if heard else None!r}, hotkey={str(hotkey)!r}, muted={bool(muted)!r})'
-    child = subprocess.Popen([sys.executable, '-B', '-u', '-X', 'utf8', '-c', code], cwd=ROOT, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    err_log = ROOT / '.venv' / 'voice.err.log'
+    err_log.parent.mkdir(exist_ok=True)
+    with open(err_log, 'w', encoding='utf-8') as err_handle:
+        child = subprocess.Popen([sys.executable, '-B', '-u', '-X', 'utf8', '-c', code], cwd=ROOT, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=err_handle,
+                                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
     ready = threading.Event()
     def watch():
-        for line in child.stdout:
-            if line.strip() == b'ready':
-                ready.set()
-                break
+        try:
+            for line in child.stdout:
+                if line.strip() == b'ready':
+                    ready.set()
+                    break
+        finally:
+            try: child.stdout.close()
+            except Exception: pass
     threading.Thread(target=watch, daemon=True).start()
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
@@ -655,7 +718,11 @@ def ensure_voice(heard=None, hotkey='', muted=False):
             except Exception:
                 pass
         if child.poll() is not None and not ready.is_set():
-            raise RuntimeError(f'the voice server exited with code {child.returncode} before it was ready')
+            detail = ''
+            try: detail = err_log.read_text(encoding='utf-8', errors='replace').strip()[-1000:]
+            except OSError: pass
+            suffix = f': {detail}' if detail else ''
+            raise RuntimeError(f'the voice server exited with code {child.returncode} before it was ready{suffix}')
     raise TimeoutError('the voice server did not become ready within 180 s')
 
 def _serve_forever():
