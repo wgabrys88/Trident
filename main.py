@@ -312,6 +312,8 @@ def _voice(heir=False):
             if play and not utterance: out[:] = play.popleft()[:, None]
             else: out.fill(0)
             frames.put((mic.mean(axis=1), out[:, 0].copy()))
+        sd._terminate()
+        sd._initialize()
         devices, channels = _devices(sd.query_hostapis(), sd.query_devices)
         wasapi = sd.WasapiSettings(exclusive=False)
         with sd.Stream(device=devices, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=duplex, extra_settings=(wasapi, wasapi)):
