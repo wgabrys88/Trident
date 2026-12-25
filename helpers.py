@@ -255,10 +255,10 @@ class _EarGate:
                 criteria=dict(
                     ignore=dict(what='Not for Trident, or nothing new to answer.',
                                 examples=['background noise, TV, YouTube or video audio', 'people talking to each other, not to Trident',
-                                          'filler, fragments with no meaning', 'a question or turn already answered by Trident or in a [trident-fast] line']),
+                                          'filler, fragments with no meaning', 'an immediate mic echo or STT duplicate of a line Trident just answered (not someone asking again)']),
                     fast=dict(what='Meant for Trident, or part of the conversation or X Space Trident is in, and answerable now in one to three spoken sentences.',
                               needs='Only the transcript, the journal and the notes; no web search, tools, code, files or actions on the computer.',
-                              examples=['a greeting or small talk addressed to Trident', 'a question about what Trident just said, did or thinks',
+                              examples=['a greeting or small talk addressed to Trident', 'a question about what Trident just said, did or thinks, even if asked again for a recap',
                                         'a simple factual or opinion question', 'a remark in a Space that invites a short reply']),
                     deep=dict(what='Meant for Trident and needs its full mind.',
                               examples=['research or looking something up on the web', 'doing something on the computer, writing code or files',
