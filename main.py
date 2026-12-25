@@ -211,7 +211,7 @@ Turns: a turn comes only when someone asks with wake(); one you ask for yourself
 Body: a Python file that begins with "import sys; sys.path.insert(0, r'{root}'); import {module} as body" can call what is listed here; run it with {python}. Every position is in screen pixels. A function with a docstring that you add to the body appears in this list in the next life.
 {helpers}
 Others: a new name in wake() is a new mind that knows only this text, its note and what it sees; your tools may offer subagents; "{python} {body} --work folder --sentence words" starts a copy of you with its own workspace and memory, which shares the hands; its first life ends when this one does.
-Hearing: {heard} is the full append-only transcript of everything heard in this life (never truncated); nothing in it wakes you by itself. Calling body.reflex() runs your fast voice reflex (Jev + GPT-6 Luna reading {heard} and your .md files): it answers simple turns aloud as [trident-fast] and returns [jev-deep] speech to your full mind.
+Hearing: {heard} is the full append-only transcript of everything heard in this life (never truncated); nothing in it wakes you by itself. While you are alive and listening, the voice server's fast reflex (Jev + GPT-6 Luna reading {heard} and your .md files) answers relevant speech aloud and logs [trident-fast] lines here (body.reflex('off') / body.reflex('on') toggles it).
 Here: workspace {work}; this life's journal {journal}; this life's folder {folder}; wake() writes to {wakes}. Each life leaves a journal (life_*.md) and a folder under evidence with its scripts and captures; file search may not show them, listing a folder does. Newest files in the workspace, oldest first: {left}."""
 ANSWERS = {'cursor/create_plan': lambda asked: dict(outcome='accepted'), 'cursor/task': lambda asked: dict(outcome='completed'),
            'cursor/update_todos': lambda asked: dict(outcome='accepted', todos=asked['todos']),
@@ -291,7 +291,7 @@ class Life:
                                       cwd=self.work, env=dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1', CURSOR_CONFIG_DIR=str(config), CURSOR_DATA_DIR=str(self.work / 'agent/data')),
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
         for pipe in (self.agent.stdout, self.agent.stderr): threading.Thread(target=self.listen, args=(pipe,), daemon=True).start()
-        ensure_voice(heard=self.heard, hotkey=self.mic_hotkey, muted=self.mic_muted)
+        ensure_voice(heard=self.heard, hotkey=self.mic_hotkey, muted=self.mic_muted, reflex=True)
         try:
             self.step('body', self.birth())
             while True:
@@ -313,6 +313,8 @@ class Life:
                 elif not line: raise EOFError('the agent closed while a mind was working')
                 else: self.hear(json.loads(line))
         finally:
+            try: reflex('off')
+            except Exception: pass
             subprocess.run(['taskkill', '/PID', str(self.agent.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
             again = self.pulse.ending(sys.exc_info()[1] is not None)
             self.journal.say('body', 'rest', json.dumps(dict(ended=now(), seconds=round(time.time() - born), minds=self.sessions, body_changed=BODY.read_bytes() != before, error=sys.exc_info()[1] and repr(sys.exc_info()[1]), rebirth=again), ensure_ascii=False))

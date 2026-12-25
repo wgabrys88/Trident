@@ -1,7 +1,7 @@
 """Trident's helpers: battle-tested plumbing a turn can use without caring how it works.
-For now this holds the voice stack (WASAPI, the audio pipe server, the mic valve hotkey, the always-on ear and the two-speed brain:
-Jev routes new heard.txt lines to ignore, fast or deep, and GPT-6 Luna answers fast ones as Trident).
-The voice stack was moved here from main.py. The brain never starts by itself; a turn runs it with reflex(). main.py re-exports speak(), listen(), ensure_voice() and reflex().
+For now this holds the voice stack (WASAPI, the audio pipe server, the mic valve hotkey, the always-on ear and the fast voice reflex:
+Jev decides whether new heard.txt lines should be ignored or answered, and GPT-6 Luna answers aloud as Trident synced with workspace .md files).
+The voice stack was moved here from main.py. The reflex lives inside the warm voice server and is off when Trident rests. main.py re-exports speak(), listen(), ensure_voice() and reflex().
 Run it directly to keep a warm voice server alive on its own:
     python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]
 """
@@ -19,7 +19,7 @@ def _ended(started, quiet, length, clock, deadline):
     return False
 def _hold(request):
     if 'text' in request: return 120
-    if 'valve' in request or 'config' in request: return 10
+    if 'valve' in request or 'config' in request or 'reflex' in request: return 10
     return min(float(request.get('seconds') or 60) + 5, 90)
 def _devices(hostapis, query):
     api = next(host for host in hostapis if 'WASAPI' in host['name'])
@@ -137,14 +137,14 @@ class _EarSegmenter:
         self.quiet = 0
         self.barge_in = False
 
-OWN = re.compile(r'^\[\d\d:\d\d:\d\d\] \[(?:trident-fast|jev-deep)\]')
+OWN = re.compile(r'^\[\d\d:\d\d:\d\d\] \[trident-fast\]')
 FAST_SYSTEM = (
     'You are Trident, a living organism on the owner\'s Windows computer, answering by voice. '
     'You get the transcript of what was heard (heard.txt), the tail of your latest life journal (your own recent thoughts, replies and tool results) '
-    'and notes from your workspace. Answer as Trident in the first person, in one to three short, natural spoken sentences: plain words, no markdown, no lists, no emoji. '
+    'and notes from your workspace. Answer as Trident in the first person, in one to three concise, natural spoken sentences: plain words, no markdown, no lists, no emoji. '
     'Stay in sync with what you were thinking and doing according to the journal and notes, and with what you already answered in lines marked [trident-fast]. '
     'Use only what the transcript, journal and notes say; never invent facts, and never claim an action you did not take. '
-    'If the honest answer needs research, tools or actions on the computer, say briefly that you will look into it rather than guessing. '
+    'If a request needs research, tools, file edits or deeper work that you cannot do right now in a spoken reply, answer naturally and honestly in your own words: share what you already know or say you need a moment to check, without pretending you already did it. '
     'Speech transcripts contain recognition errors, so read for meaning.')
 
 def _key():
@@ -198,15 +198,14 @@ def _post_chat(payload):
     return _post('https://openrouter.ai/api/v1/chat/completions', payload)
 
 class _EarGate:
-    """Event-driven two-speed brain over append-only heard.txt: zero calls in silence.
-    Jev routes new speech lines to ignore, fast or deep (or holds an unfinished sentence as wait).
-    fast: GPT-6 Luna answers as Trident from heard.txt plus the workspace .md mind, and the answer is appended to heard.txt as [trident-fast].
-    deep: appended to heard.txt as [jev-deep]; Trident is woken only if a wake_fn is passed (never by default).
-    Nothing here plays sound. step() returns None, 'wait', 'own', 'ignore', 'fast' or 'deep'; self.last holds the details of the last decision."""
-    def __init__(self, heard, work=None, decide_fn=None, fast_fn=None, wake_fn=None, log_fn=None, debounce=4.5, settle=0.4, context_lines=25, clock=time.monotonic):
+    """Event-driven voice reflex over append-only heard.txt: zero API calls in silence.
+    Jev decides whether new speech lines should be ignored or answered right now (or holds a cut-off sentence as wait).
+    On answer, GPT-6 Luna replies as Trident from heard.txt plus the workspace .md mind, and appends [trident-fast] to heard.txt.
+    Nothing here plays sound directly. step() returns None, 'wait', 'own', 'ignore' or 'answer'; self.last holds the details of the last decision."""
+    def __init__(self, heard, work=None, decide_fn=None, fast_fn=None, log_fn=None, debounce=4.5, settle=0.4, context_lines=25, clock=time.monotonic):
         self.heard = Path(heard)
         self.work = Path(work) if work else self.heard.parent
-        self.decide_fn, self.fast_fn, self.wake_fn, self.log_fn = decide_fn or _jev, fast_fn, wake_fn, log_fn
+        self.decide_fn, self.fast_fn, self.log_fn = decide_fn or _jev, fast_fn, log_fn
         self.debounce, self.settle, self.context_lines, self.clock = debounce, settle, context_lines, clock
         initial = self.heard.stat().st_size if self.heard.is_file() else 0
         self.pending_offset = self.last_checked_size = self.last_size = initial
@@ -245,23 +244,23 @@ class _EarGate:
             route=dict(
                 type='choice',
                 instructions='Trident is a living organism that hears through a speech transcript; lines can be cut by pauses and contain recognition errors. '
-                             'Lines marked [trident-fast] are answers its fast voice already gave, lines marked [jev-deep] are speech left for its full mind. '
-                             'Decide how Trident should handle new_speech, using recent_transcript and its journal and notes for background.',
+                             'Lines marked [trident-fast] are spoken replies Trident already gave. '
+                             'Decide whether Trident should ignore new_speech or answer it out loud right now, using recent_transcript and its journal and notes for background.',
                 criteria=dict(
-                    ignore=dict(what='Not for Trident, or nothing new to answer.',
-                                examples=['background noise, TV, YouTube or video audio', 'people talking to each other, not to Trident',
-                                          'filler, fragments with no meaning', 'an immediate mic echo or STT duplicate of a line Trident just answered (not someone asking again)']),
-                    fast=dict(what='Meant for Trident, or part of the conversation or X Space Trident is in, and answerable now in one to three spoken sentences.',
-                              needs='Only the transcript, the journal and the notes; no web search, tools, code, files or actions on the computer.',
-                              examples=['a greeting or small talk addressed to Trident', 'a question about what Trident just said, did or thinks, even if asked again for a recap',
-                                        'a simple factual or opinion question', 'a remark in a Space that invites a short reply']),
-                    deep=dict(what='Meant for Trident and needs its full mind.',
-                              examples=['research or looking something up on the web', 'doing something on the computer, writing code or files',
-                                        'a task with several steps or planning', 'a careful answer that depends on facts not in the transcript, journal or notes']))),
+                    ignore=dict(what='Not meant for Trident, or nothing new to answer.',
+                                examples=['background noise, TV, YouTube, music, ads or video audio',
+                                          'people talking to each other, not to Trident (including talking about Trident in the third person)',
+                                          'stray filler, throat clearing or fragments with no meaning',
+                                          'an immediate mic echo or STT duplicate of a line Trident just answered (not someone asking again)']),
+                    answer=dict(what='Someone is talking to Trident (directly or continuing an active exchange with Trident) and expects a spoken reply right now, whether simple, tricky, a recap or a big task.',
+                                examples=['a greeting, question or remark addressed to Trident',
+                                          'a follow-up in an active conversation or X Space Trident is taking part in',
+                                          'a question about what Trident just said, did or thinks, even if asked again for a recap',
+                                          'a request for research, code, files or a bigger task — Trident still replies out loud right now']))),
             addressed=dict(
                 type='noul',
-                instructions='Is new_speech addressed to Trident, or a turn in the conversation or X Space Trident is taking part in?',
-                criteria={'true': 'Someone speaks to Trident, asks it something, or talks in the conversation or Space it is in.',
+                instructions='Is new_speech addressed to Trident, or a turn in an active conversation or X Space Trident is taking part in?',
+                criteria={'true': 'Someone speaks to Trident, asks it something, or continues a conversation or Space it is in.',
                           'false': 'Background audio, media playback, or people talking among themselves without Trident.'}),
             unfinished=dict(
                 type='noul',
@@ -271,16 +270,16 @@ class _EarGate:
         reply = self.decide_fn(state, questions)
         answers = reply.get('answers') or {}
         route, addressed, unfinished = answers.get('route') or {}, answers.get('addressed') or {}, answers.get('unfinished') or {}
-        choice = route.get('choice') if route.get('choice') in ('ignore', 'fast', 'deep') else 'deep'
-        if choice != 'ignore' and addressed.get('type') == 'noul' and addressed.get('noul', 1) < 0.3: choice = 'ignore'
+        choice = route.get('choice') if route.get('choice') in ('ignore', 'answer') else 'ignore'
+        if choice == 'answer' and addressed.get('type') == 'noul' and addressed.get('noul', 1) < 0.3: choice = 'ignore'
         self.last = dict(route=choice, probabilities=route.get('probabilities'), confidence=route.get('confidence'),
                          addressed=addressed.get('noul'), unfinished=unfinished.get('noul'), new_speech=unread, usage=reply.get('usage'))
         self.last_checked_size = end_pos
-        if choice != 'ignore' and unfinished.get('noul', 0) >= 0.7 and len(unread) < 1500:
+        if choice == 'answer' and unfinished.get('noul', 0) >= 0.7 and len(unread) < 1500:
             self.last['route'] = 'wait'
             return 'wait'
         self.pending_offset = end_pos
-        if choice == 'fast':
+        if choice == 'answer':
             try:
                 answer = _fast(unread, mind, self.fast_fn)
             except Exception as error:
@@ -290,33 +289,11 @@ class _EarGate:
                 _append_heard(self.heard, '[trident-fast] ' + answer)
                 self._log('[trident-fast] Q: ' + ' '.join(unread.split()) + ' | A: ' + answer)
                 self.last['answer'] = answer
-            else:
-                choice = self.last['route'] = 'deep'
-        if choice == 'deep':
-            _append_heard(self.heard, '[jev-deep] ' + ' '.join(unread.split()))
-            self._log('[jev-deep] ' + ' '.join(unread.split()))
-            if self.wake_fn: self.wake_fn('trident', note=f'New speech heard (full transcript in {self.heard}):\n{unread}')
         return choice
 
-def reflex(seconds=300, speak_fast=True, heard=None, work=None, *, poll=0.1, speak_fn=None, decide_fn=None, fast_fn=None, log_fn=None):
-    """Watch heard.txt with the fast voice reflex (Jev + GPT-6 Luna synced to workspace .md files). Answers fast turns aloud (unless speak_fast=False) and returns deep speech to your full mind, or '' on timeout."""
-    work_dir = Path(work) if work else Path.cwd()
-    heard_path = Path(heard) if heard else work_dir / 'heard.txt'
-    heard_path.parent.mkdir(parents=True, exist_ok=True)
-    heard_path.touch()
-    gate = _EarGate(heard_path, work=work_dir, decide_fn=decide_fn, fast_fn=fast_fn, wake_fn=None, log_fn=log_fn)
-    speaker = speak_fn or speak
-    deadline = time.monotonic() + max(0.0, float(seconds))
-    while True:
-        route = gate.step()
-        if route == 'fast' and speak_fast:
-            answer = (gate.last or {}).get('answer')
-            if answer: speaker(answer)
-        elif route == 'deep':
-            return (gate.last or {}).get('new_speech', '')
-        remaining = deadline - time.monotonic()
-        if remaining <= 0: return ''
-        time.sleep(min(poll, remaining))
+def reflex(state='status'):
+    """Toggle or query the voice server's live Jev + GPT-6 Luna reflex ('on', 'off', or 'status')."""
+    return _audio(reflex=state)
 
 def _publish(address, path=None):
     target = Path(path) if path else ROOT / '.venv' / 'audio.pipe'
@@ -366,7 +343,7 @@ def _audio(**request):
         if 'error' in reply: raise RuntimeError(reply['error'])
         return reply['text']
 
-def _voice(heard=None, hotkey='', muted=False):
+def _voice(heard=None, hotkey='', muted=False, reflex=False):
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing.connection import Listener
@@ -382,8 +359,10 @@ def _voice(heard=None, hotkey='', muted=False):
     asr = tts = None
     tts_ready = False
     heard_path = Path(heard) if heard else None
-    stop_all, valve, cut, speaking, play_ready = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
+    stop_all, valve, reflex_on, cut, speaking, play_ready = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
     if not muted: valve.set()
+    if reflex: reflex_on.set()
+    speak_lock = threading.Lock()
     play, barge_queue, cond = deque(), deque(), threading.Condition()
     ear_seq, last_heard, barge_waiting, speak_ended_at = 0, '', False, 0.0
     barge_ttl = 15.0
@@ -395,6 +374,15 @@ def _voice(heard=None, hotkey='', muted=False):
         elif state == 'off': valve.clear()
         status = 'on' if valve.is_set() else 'off'
         sys.stderr.write(f'[mic] valve {status}\n')
+        sys.stderr.flush()
+        return status
+
+    def set_reflex(state):
+        if state == 'toggle': state = 'off' if reflex_on.is_set() else 'on'
+        if state == 'on': reflex_on.set()
+        elif state == 'off': reflex_on.clear()
+        status = 'on' if reflex_on.is_set() else 'off'
+        sys.stderr.write(f'[reflex] {status}\n')
         sys.stderr.flush()
         return status
 
@@ -606,35 +594,26 @@ def _voice(heard=None, hotkey='', muted=False):
     def publish():
         print('ready', flush=True)
         sys.stdout = open(os.devnull, 'w', encoding='utf-8')
-    def respond(request, stop=None):
-        nonlocal heard_path, barge_waiting, speak_ended_at
-        if 'config' in request:
-            cfg = request['config'] or {}
-            if 'heard' in cfg: heard_path = Path(cfg['heard']) if cfg['heard'] else None
-            if 'hotkey' in cfg and cfg['hotkey']: set_hotkey(cfg['hotkey'])
-            if 'muted' in cfg and cfg['muted'] is not None: set_valve('off' if cfg['muted'] else 'on')
-            elif 'valve' in cfg and cfg['valve']: set_valve(cfg['valve'])
-            return dict(text=json.dumps(dict(pid=os.getpid(), heard=str(heard_path) if heard_path else '', valve='on' if valve.is_set() else 'off')))
-        if 'valve' in request:
-            return dict(text=set_valve(request['valve']) if request['valve'] != 'status' else ('on' if valve.is_set() else 'off'))
-        if 'text' in request:
+    def speak_now(text, stop=None):
+        nonlocal barge_waiting, speak_ended_at
+        with speak_lock:
             load_tts_voice()
             with cond:
                 barge_queue.clear()
                 barge_waiting = False
             if not valve.is_set():
-                speak_out_only(request['text'], stop)
+                speak_out_only(text, stop)
                 speak_ended_at = time.monotonic()
-                return dict(text='')
+                return
             cut.clear()
             play.clear()
             play_ready.clear()
             speaking.set()
-            speech = mouth.submit(say, request['text'], play, play_ready, cut)
+            speech = mouth.submit(say, text, play, play_ready, cut)
             speech.add_done_callback(lambda future: play_ready.set())
             try:
                 play_ready.wait()
-                while not (stop is not None and stop.is_set()):
+                while not (stop is not None and stop.is_set()) and not stop_all.is_set():
                     if cut.is_set(): break
                     if not valve.is_set():
                         cut.set()
@@ -644,13 +623,67 @@ def _voice(heard=None, hotkey='', muted=False):
                         speech.result()
                         break
                     time.sleep(0.05)
-                if stop is not None and stop.is_set():
+                if (stop is not None and stop.is_set()) or stop_all.is_set():
                     cut.set()
                     play.clear()
             finally:
                 speaking.clear()
                 play_ready.clear()
                 speak_ended_at = time.monotonic()
+
+    def reflex_loop():
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
+        gate, gate_path = None, None
+        try:
+            while not stop_all.is_set():
+                current = heard_path
+                if not reflex_on.is_set() or current is None:
+                    gate, gate_path = None, None
+                    stop_all.wait(0.1)
+                    continue
+                if gate is None or gate_path != current:
+                    gate, gate_path = _EarGate(current, work=current.parent), current
+                try:
+                    route = gate.step()
+                except Exception as error:
+                    sys.stderr.write(f'[reflex] step failed: {type(error).__name__}: {error}\n')
+                    sys.stderr.flush()
+                    stop_all.wait(0.5)
+                    continue
+                if route == 'answer':
+                    answer = (gate.last or {}).get('answer')
+                    if answer and reflex_on.is_set():
+                        try:
+                            speak_now(answer)
+                        except FileNotFoundError as error:
+                            sys.stderr.write(f'[reflex] skipped speech (missing {error})\n')
+                            sys.stderr.flush()
+                        except Exception as error:
+                            sys.stderr.write(f'[reflex] speak failed: {type(error).__name__}: {error}\n')
+                            sys.stderr.flush()
+                stop_all.wait(0.1)
+        finally:
+            ctypes.windll.ole32.CoUninitialize()
+
+    def respond(request, stop=None):
+        nonlocal heard_path
+        if 'config' in request:
+            cfg = request['config'] or {}
+            if 'heard' in cfg: heard_path = Path(cfg['heard']) if cfg['heard'] else None
+            if 'hotkey' in cfg and cfg['hotkey']: set_hotkey(cfg['hotkey'])
+            if 'muted' in cfg and cfg['muted'] is not None: set_valve('off' if cfg['muted'] else 'on')
+            elif 'valve' in cfg and cfg['valve']: set_valve(cfg['valve'])
+            if 'reflex' in cfg and cfg['reflex'] is not None:
+                val = cfg['reflex']
+                set_reflex(('on' if val else 'off') if isinstance(val, bool) else str(val))
+            return dict(text=json.dumps(dict(pid=os.getpid(), heard=str(heard_path) if heard_path else '',
+                                             valve='on' if valve.is_set() else 'off', reflex='on' if reflex_on.is_set() else 'off')))
+        if 'reflex' in request:
+            return dict(text=set_reflex(request['reflex']) if request['reflex'] != 'status' else ('on' if reflex_on.is_set() else 'off'))
+        if 'valve' in request:
+            return dict(text=set_valve(request['valve']) if request['valve'] != 'status' else ('on' if valve.is_set() else 'off'))
+        if 'text' in request:
+            speak_now(request['text'], stop)
             return dict(text='')
         seconds = float(request.get('seconds') or 60)
         with cond:
@@ -673,25 +706,27 @@ def _voice(heard=None, hotkey='', muted=False):
     _arm(load, publish)
     with listener, ThreadPoolExecutor(1) as mouth, ThreadPoolExecutor(1) as ear_asr:
         threading.Thread(target=ear_loop, args=(ear_asr,), daemon=True).start()
+        threading.Thread(target=reflex_loop, daemon=True).start()
         if hotkey: set_hotkey(hotkey)
         try: _serve(listener, respond, _hold)
         finally:
             stop_all.set()
             if hotkey_stop is not None: hotkey_stop.set()
 
-def ensure_voice(heard=None, hotkey='', muted=None):
-    """Attach to the warm voice server on .venv\audio.pipe if it answers (updating its heard path, hotkey and mute state), otherwise start it detached so it outlives the life that started it.
+def ensure_voice(heard=None, hotkey='', muted=False, reflex=True):
+    """Attach to the warm voice server on .venv\audio.pipe if it answers (updating its heard path, hotkey, mute and reflex state), otherwise start it detached so it outlives the life that started it.
     Returns True if this call started the server, False if it was already running."""
     cfg = {}
     if heard is not None: cfg['heard'] = str(heard)
     if hotkey: cfg['hotkey'] = str(hotkey)
     if muted is not None: cfg['muted'] = bool(muted)
+    if reflex is not None: cfg['reflex'] = bool(reflex)
     try:
         _audio(config=cfg)
         return False
     except Exception:
         pass
-    code = f'import helpers; helpers._voice(heard={str(heard) if heard else None!r}, hotkey={str(hotkey)!r}, muted={bool(muted)!r})'
+    code = f'import helpers; helpers._voice(heard={str(heard) if heard else None!r}, hotkey={str(hotkey)!r}, muted={bool(muted)!r}, reflex={bool(reflex)!r})'
     err_log = ROOT / '.venv' / 'voice.err.log'
     err_log.parent.mkdir(exist_ok=True)
     with open(err_log, 'w', encoding='utf-8') as err_handle:
@@ -731,6 +766,6 @@ def _serve_forever():
     parser.add_argument('--mic-muted', action='store_true', help='start with the mic valve closed until toggled open')
     parser.add_argument('--heard', default=str(ROOT / 'heard.txt'), help='append-only transcript file')
     chosen = parser.parse_args()
-    _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted)
+    _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted, reflex=False)
 
 if __name__ == '__main__': _serve_forever()

@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 422 lines of Python 3.11, Windows only, plus `helpers.py` (669 lines) with the voice stack and the two-speed brain |
+| Body | `main.py`: 424 lines of Python 3.11, Windows only, plus `helpers.py` (771 lines) with the voice stack and the fast voice reflex |
 | Speech and hearing | `speak()` and `listen()` live in `helpers.py` since 25 Dec 2026 and are re-exported by `main.py`, so `from main import speak, listen` still works. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -162,7 +162,7 @@ Jarvis\                  any folder
   reference.wav          the speaking voice                         never committed
   Trident\               the clone; also the default workspace
     main.py              the body
-    helpers.py           voice stack and two-speed voice reflex
+    helpers.py           voice stack and fast voice reflex
     README.md            this file
     .gitignore           ignores everything except the four tracked files
     .venv\               Python and its packages                    never committed
@@ -227,7 +227,7 @@ python -c "open(r'<workspace>\evidence\<life id>\wakes.jsonl','a',encoding='utf-
 
 - The path of `wakes.jsonl` is printed in the first `wakes` record of the journal.
 - Speaking into a life this way has never been tried (NOT-EXERCISED). On 15 Nov the owner spoke through apps on the screen instead.
-- Always-on hearing appends timestamped speech lines (`[HH:MM:SS] ...`) to `<workspace>\heard.txt` (full append-only transcript, never truncated), segmenting on ~1.2 s pauses or ~10-12 s dips during continuous speech. Since 25 Dec 2026 no life starts the Jev gate, so nothing in `heard.txt` wakes a life by itself. `helpers.py` holds a two-speed brain, `_EarGate`, that a caller runs itself (for example in offline simulations): it watches `heard.txt` (zero calls during silence), and Jev routes new lines to `ignore`, `fast` or `deep`, holding a sentence that is clearly cut off as `wait`. On `fast`, GPT-6 Luna answers as Trident from the transcript, the tail of the newest `life_*.md` journal and other `.md` notes in the workspace, and the answer is appended to `heard.txt` as `[HH:MM:SS] [trident-fast] ...`. On `deep`, the new lines are appended as `[HH:MM:SS] [jev-deep] ...`; Trident is woken only if the caller passed a `wake_fn`. `listen()` still returns the next spoken utterance (or immediate barge-in words) to scripts that call it.
+- Always-on hearing appends timestamped speech lines (`[HH:MM:SS] ...`) to `<workspace>\heard.txt` (full append-only transcript, never truncated), segmenting on ~1.2 s pauses or ~10-12 s dips during continuous speech. Nothing in `heard.txt` wakes a life by itself. While a life is alive, the warm voice server runs a non-blocking fast reflex (`_EarGate`, zero API calls when off, muted or silent): Jev makes a binary choice on new lines (`ignore` vs `answer`, holding a cut-off sentence as `wait`), and on `answer` GPT-6 Luna replies aloud as Trident from `heard.txt`, the tail of the newest `life_*.md` journal and workspace `.md` notes, logging `[HH:MM:SS] [trident-fast] ...` to `heard.txt` under the server's shared `speak_lock`. When a life rests, `main.py` calls `reflex('off')` so the server stays warm while the reflex goes dormant. `body.reflex('off')` / `body.reflex('on')` / `body.reflex('status')` toggles or queries it inside a turn, and `listen()` still returns the next spoken utterance (or immediate barge-in words) to scripts that call it.
 - **To stop a life**, press Ctrl+C in its console. By the code, the body then ends the agent's process tree and writes the rest record with the interrupt as its error. A life stopped this way is not reborn.
 
 ### 3.6 After it rests
@@ -409,6 +409,7 @@ Every position is in physical screen pixels over the whole desktop, every monito
 | `records(path=None)` | Reads the headings of its journals. Written by the organism on 15 Nov 2026. |
 | `speak(text)` | Speaks English on the default output using `reference.wav` beside the Trident folder (raises `FileNotFoundError` if missing). An interruption stops playback, and the next `listen()` returns those words. |
 | `listen(seconds=60)` | Returns one English utterance. About 1.2 seconds of silence after speech starts ends it, or about 20 seconds of speech. The `seconds` limit ends the call even after speech has started. A few hundred milliseconds of silence does not end it. |
+| `reflex(state='status')` | Toggles or queries the warm voice server's non-blocking Jev + GPT-6 Luna reflex (`'on'`, `'off'`, or `'status'`). |
 
 Speech and hearing belong to the sighted mind, the same mind that sees the screen and uses the hands. The body does not start a second mind for the voice. One audio process serves `speak` and `listen`. Since 25 Dec 2026 that process is a separate warm server: at start the life calls `ensure_voice()`, which attaches to the server already answering on `.venv\audio.pipe` or starts it detached, and rest does not stop it. The microphone and the speakers are the default devices.
 
@@ -533,8 +534,8 @@ The voice always comes from `reference.wav` one folder above the Trident folder,
 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
-- The voice stack lives in `helpers.py`. `python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]` runs the warm server on its own (`--heard` defaults to `heard.txt` beside `helpers.py`). Before the first turn the life calls `ensure_voice()`: if a server already answers on `.venv\audio.pipe` it attaches to it and sends a `config` update (switching `heard.txt`, hotkey and mute state for this life), otherwise it starts one detached and logs startup stderr to `.venv\voice.err.log`. Rest does not stop the server, so the next life attaches to the warm one. The server itself does not run the two-speed brain.
-- The two-speed voice reflex in `helpers.py` is exposed as `body.reflex(seconds=300, speak_fast=True, heard=None, work=None)` (backed by `_EarGate`, `_mind()` for `.md` sync and `_fast()` for GPT-6 Luna). Neither `main.py` nor the voice server starts it automatically; a turn calls `body.reflex()` when it wants live voice handling. While it runs, Jev routes new `heard.txt` lines (`ignore` / `fast` / `deep`), GPT-6 Luna answers `fast` turns aloud (unless `speak_fast=False`) grounded in `heard.txt` and workspace `.md` files and logs `[trident-fast]`, and `deep` logs `[jev-deep]` and returns the speech straight to the turn. Live Jev + Luna routing was verified silently on 25 Dec 2026 (16/16 offline stress test and live muted X Space simulation); live speaker/mic `reflex()` playback is UNPROVEN.
+- The voice stack lives in `helpers.py`. `python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]` runs the warm server on its own (`--heard` defaults to `heard.txt` beside `helpers.py`, with the reflex OFF until enabled). Before the first turn the life calls `ensure_voice(heard=self.heard, hotkey=..., muted=..., reflex=True)`: if a server already answers on `.venv\audio.pipe` it attaches and sends a `config` update (switching `heard.txt`, hotkey, mute and reflex state for this life), otherwise it starts one detached and logs startup stderr to `.venv\voice.err.log`. Rest calls `reflex('off')` and leaves the warm server running so the next life attaches immediately with zero API calls during rest.
+- The non-blocking fast voice reflex runs in a background `reflex_loop()` thread inside `_voice()` (backed by `_EarGate`, `_mind()` for `.md` sync and `_fast()` for GPT-6 Luna over OpenRouter REST). Jev makes a binary choice (`ignore` vs `answer`, plus `addressed` and `unfinished` hold) with no `deep` route and no wake hook. On `answer`, GPT-6 Luna speaks aloud through the server's shared `speak_now()` helper under `speak_lock` (so Luna and full Trident never collide on audio playback and barge-in works identically for both) and appends `[trident-fast]` to `heard.txt`. `body.reflex('on' | 'off' | 'status')` toggles or queries it from any turn. Live binary Jev + Luna routing (8/8) and silent warm-server `reflex` lifecycle were verified on 25 Dec 2026; live speaker/mic playback is UNPROVEN.
 - That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The process publishes the address before its models have finished loading, so the first call can connect and wait.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
 - It uses the default WASAPI input and output. It resets PortAudio once when the audio process starts, and again only if opening the stream fails, so a device list that Windows changed is read again without tearing PortAudio down on every call. When the mic valve is open, the always-on ear holds the duplex WASAPI stream continuously (and `speak()` plays through it with an echo guard and a 15 s barge-in TTL); when the valve is closed, `speak()` opens a short output-only stream and `listen()` opens a one-shot duplex stream.
@@ -875,7 +876,7 @@ Facts from reading the code on 2 Dec 2026. They are not orders.
 | 13 | `keys()` given a character that the keyboard layout cannot type presses an undefined key. `write()` types any character. | Not exercised |
 | 14 | `records()` reads `life_*.md` only, and its times carry no date; the file name does. | Yes, 15 Nov |
 | 15 | This file and the untracked `history\` folder lie in the workspace, so a mind can read them. | Owner's choice, 2 Dec |
-| 16 | One warm audio process serves `speak` and `listen` and outlives rest; `ensure_voice()` attaches and updates its `heard.txt`, hotkey and mute state. A call that does not return is released, and stale barge-in utterances expire after 15 s or on a new `speak()`. | Warm attach and `heard.txt` switching checked silently 25 Dec; live speaker/mic barge-in UNPROVEN. |
+| 16 | One warm audio process serves `speak`, `listen` and the non-blocking Jev + GPT-6 Luna `reflex` loop (sharing `speak_lock` and barge-in) and outlives rest; `ensure_voice()` updates `heard.txt`, hotkey, mute and reflex state, and rest calls `reflex('off')`. A call that does not return is released, and stale barge-in utterances expire after 15 s or on a new `speak()`. | Binary Jev + Luna routing (8/8) and warm-server `reflex` on/off + attach checked silently 25 Dec; live speaker/mic playback and barge-in UNPROVEN. |
 
 ## 13. Open questions and proof runs
 
@@ -1210,6 +1211,10 @@ Older records stay in git:
 ## 20. Change log
 
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
+
+### 25 Dec 2026
+
+Simplified the voice reflex to a binary Jev (`ignore` vs `answer`) + GPT-6 Luna loop living inside the warm voice server (`_voice()` in `helpers.py`), removing `deep`, `[jev-deep]` and `wake_fn` completely. `_EarGate` now asks Jev only whether to `ignore` or `answer` new `heard.txt` lines (with `addressed` < 0.3 demoting to `ignore` and `unfinished` >= 0.7 holding as `wait`), and GPT-6 Luna (`openai/gpt-6-luna` via OpenRouter REST) answers naturally and honestly as Trident grounded in `heard.txt`, the newest `life_*.md` tail and workspace `.md` notes, logging `[trident-fast]` without ever inventing actions. Inside `_voice()`, a `reflex_loop()` thread runs non-blockingly while `reflex_on` is set (zero API calls when off, muted or silent) and speaks through a shared `speak_now()` helper under `speak_lock` so Luna and full Trident never collide on playback and barge-in works identically for both. `body.reflex(state='status')` toggles or queries it (`'on'`, `'off'`, `'status'`), `ensure_voice(..., reflex=True)` enables it when a life starts, `Life.live()` calls `reflex('off')` in its `finally:` block on rest so the warm server goes dormant, and `WAKE` + `README.md` are synced. Verified silently on EB-W: syntax/imports, `Life.welcome()`, live 8/8 binary Jev + GPT-6 Luna OpenRouter REST test (0.24-0.45 s ignore/wait, 0.78-1.30 s answer including honest big-task reply), and warm-server `reflex` on/off + attach lifecycle with clean shutdown. UNPROVEN: live speaker/mic playback and acoustic barge-in. `main.py` is 424 lines and `helpers.py` is 771 lines.
 
 ### 25 Dec 2026
 
