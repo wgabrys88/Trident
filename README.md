@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 429 lines of Python 3.11, Windows only, plus `helpers.py` (563 lines) with the voice stack |
+| Body | `main.py`: 422 lines of Python 3.11, Windows only, plus `helpers.py` (669 lines) with the voice stack and the two-speed brain |
 | Speech and hearing | `speak()` and `listen()` live in `helpers.py` since 25 Dec 2026 and are re-exported by `main.py`, so `from main import speak, listen` still works. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -226,7 +226,7 @@ python -c "open(r'<workspace>\evidence\<life id>\wakes.jsonl','a',encoding='utf-
 
 - The path of `wakes.jsonl` is printed in the first `wakes` record of the journal.
 - Speaking into a life this way has never been tried (NOT-EXERCISED). On 15 Nov the owner spoke through apps on the screen instead.
-- Always-on hearing appends timestamped speech lines (`[HH:MM:SS] ...`) to `<workspace>\heard.txt` (full append-only transcript, never truncated), segmenting on ~1.2 s pauses or ~10-12 s dips during continuous speech. An event-driven Jev gate watches `heard.txt` (zero calls during silence) and calls `wake('trident', ...)` only when new speech is relevant and actionable. `listen()` still returns the next spoken utterance (or immediate barge-in words) to scripts that call it.
+- Always-on hearing appends timestamped speech lines (`[HH:MM:SS] ...`) to `<workspace>\heard.txt` (full append-only transcript, never truncated), segmenting on ~1.2 s pauses or ~10-12 s dips during continuous speech. Since 25 Dec 2026 no life starts the Jev gate, so nothing in `heard.txt` wakes a life by itself. `helpers.py` holds a two-speed brain, `_EarGate`, that a caller runs itself (for example in offline simulations): it watches `heard.txt` (zero calls during silence), and Jev routes new lines to `ignore`, `fast` or `deep`, holding a sentence that is clearly cut off as `wait`. On `fast`, GPT-6 Luna answers as Trident from the transcript, the tail of the newest `life_*.md` journal and other `.md` notes in the workspace, and the answer is appended to `heard.txt` as `[HH:MM:SS] [trident-fast] ...`. On `deep`, the new lines are appended as `[HH:MM:SS] [jev-deep] ...`; Trident is woken only if the caller passed a `wake_fn`. `listen()` still returns the next spoken utterance (or immediate barge-in words) to scripts that call it.
 - **To stop a life**, press Ctrl+C in its console. By the code, the body then ends the agent's process tree and writes the rest record with the interrupt as its error. A life stopped this way is not reborn.
 
 ### 3.6 After it rests
@@ -532,7 +532,8 @@ The voice always comes from `reference.wav` one folder above the Trident folder,
 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
-- The voice stack lives in `helpers.py`. `python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]` runs the warm server on its own (`--heard` defaults to `heard.txt` beside `helpers.py`). Before the first turn the life calls `ensure_voice()`: if a server already answers on `.venv\audio.pipe` it attaches to it, otherwise it starts one detached. Rest does not stop the server, so the next life attaches to the warm one.
+- The voice stack lives in `helpers.py`. `python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]` runs the warm server on its own (`--heard` defaults to `heard.txt` beside `helpers.py`). Before the first turn the life calls `ensure_voice()`: if a server already answers on `.venv\audio.pipe` it attaches to it, otherwise it starts one detached. Rest does not stop the server, so the next life attaches to the warm one. The server itself does not run the two-speed brain.
+- The two-speed brain in `helpers.py` (`_EarGate`, with `_mind()` for the `.md` context and `_fast()` for the Luna call) is not started by `main.py` or by the voice server. `_EarGate(heard, work=None, decide_fn=None, fast_fn=None, wake_fn=None, log_fn=None)`; call `step()` repeatedly. It reads the OpenRouter key from `.env` one folder above, like `decide()`, and never prints it. Its own `[trident-fast]` and `[jev-deep]` lines are skipped when they come back as new lines. UNPROVEN: live Jev and Luna routing quality.
 - That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The first process publishes the address before its models have finished loading, so the first call can connect and wait.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
 - It uses the default WASAPI input and output. It resets PortAudio once when the audio process starts, and again only if opening the stream fails, so a device list that Windows changed is read again without tearing PortAudio down on every call. The stream opens for a call and closes again afterwards.
@@ -1208,6 +1209,10 @@ Older records stay in git:
 ## 20. Change log
 
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
+
+### 25 Dec 2026
+
+The Jev wake hook is off and `helpers.py` gains a two-speed voice brain (Jev router plus GPT-6 Luna fast answers synced with Trident's `.md` files). `main.py` no longer imports `_EarGate`, no longer builds the gate in `Life.__init__`, and no longer starts `_ear_watch`; the wake text now says that nothing in `heard.txt` wakes a life by itself and explains the `[trident-fast]` and `[jev-deep]` lines. In `helpers.py`, `_EarGate` keeps its event-driven file watching (settle, debounce, unfinished lines stay pending) but asks Jev three questions in one call: a `choice` `route` with structured criteria for `ignore`, `fast` and `deep`, a `noul` `addressed` (below 0.3 turns `fast` or `deep` into `ignore`) and a `noul` `unfinished` (0.7 or more holds the lines as `wait`). The state is an object with the recent transcript, the new lines, the journal tail and the workspace notes. `fast` calls `openai/gpt-6-luna` through `POST https://openrouter.ai/api/v1/chat/completions` with `reasoning_effort: none`, and the answer is appended to `heard.txt` as `[trident-fast]`; `deep` appends `[jev-deep]` and wakes Trident only if a `wake_fn` was passed. Checked on the box with fake Jev and Luna functions: routing, write-back, skipping its own lines, and the .md context (README.md excluded). UNPROVEN: live Jev and Luna behaviour. `main.py` is 422 lines and `helpers.py` is 669 lines lines.
 
 ### 25 Dec 2026
 

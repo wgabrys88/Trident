@@ -1,10 +1,11 @@
 """Trident's helpers: battle-tested plumbing a turn can use without caring how it works.
-For now this holds the voice stack (WASAPI, the audio pipe server, the mic valve hotkey, the always-on ear and the Jev gate),
-moved here unchanged from main.py. main.py re-exports speak() and listen(), so 'from main import speak, listen' still works.
+For now this holds the voice stack (WASAPI, the audio pipe server, the mic valve hotkey, the always-on ear and the two-speed brain:
+Jev routes new heard.txt lines to ignore, fast or deep, and GPT-6 Luna answers fast ones as Trident).
+The voice stack was moved here from main.py. The brain never starts by itself and never wakes Trident unless a caller passes wake_fn. main.py re-exports speak() and listen(), so 'from main import speak, listen' still works.
 Run it directly to keep a warm voice server alive on its own:
     python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]
 """
-import argparse, ctypes, json, os, queue, re, subprocess, sys, threading, time, wave
+import argparse, ctypes, json, os, queue, re, subprocess, sys, threading, time, urllib.error, urllib.request, wave
 from ctypes import wintypes as W
 from pathlib import Path
 
@@ -141,17 +142,85 @@ class _EarSegmenter:
         self.quiet = 0
         self.barge_in = False
 
+OWN = re.compile(r'^\[\d\d:\d\d:\d\d\] \[(?:trident-fast|jev-deep)\]')
+FAST_SYSTEM = (
+    'You are Trident, a living organism on the owner\'s Windows computer, answering by voice. '
+    'You get the transcript of what was heard (heard.txt), the tail of your latest life journal (your own recent thoughts, replies and tool results) '
+    'and notes from your workspace. Answer as Trident in the first person, in one to three short, natural spoken sentences: plain words, no markdown, no lists, no emoji. '
+    'Stay in sync with what you were thinking and doing according to the journal and notes, and with what you already answered in lines marked [trident-fast]. '
+    'Use only what the transcript, journal and notes say; never invent facts, and never claim an action you did not take. '
+    'If the honest answer needs research, tools or actions on the computer, say briefly that you will look into it rather than guessing. '
+    'Speech transcripts contain recognition errors, so read for meaning.')
+
+def _key():
+    return (ROOT.parent / '.env').read_text(encoding='utf-8').strip()
+def _post(url, payload, timeout=60):
+    import urllib.error, urllib.request
+    request = urllib.request.Request(url, json.dumps(payload).encode('utf-8'), {'Authorization': 'Bearer ' + _key(), 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as reply: return json.load(reply)
+    except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
+def _jev(state, questions):
+    return _post('https://openrouter.ai/api/alpha/decisions', dict(model='typesafe/jev-1.14', state=state, questions=questions), timeout=30)
+def _tail(path, limit):
+    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    if len(text) <= limit: return text.strip()
+    cut = text[-limit:]
+    return '...' + cut[cut.find('\n') + 1:].strip()
+def _mind(work, heard, heard_chars=12000, journal_chars=6000, notes_chars=6000, note_chars=2000):
+    """Fresh context for the fast brain, read anew on every call: the recent heard.txt transcript, the tail of the newest life_*.md journal,
+    and other .md notes in the workspace (newest first, README.md excluded). Reads only; heard.txt is never changed here."""
+    work, heard = Path(work), Path(heard)
+    try: transcript = _tail(heard, heard_chars) if heard.is_file() else ''
+    except OSError: transcript = ''
+    journals = sorted(work.glob('life_*.md'), key=lambda path: path.stat().st_mtime)
+    journal = journals[-1] if journals else None
+    notes, left = [], notes_chars
+    others = sorted((path for path in work.glob('*.md') if not path.name.startswith('life_') and path.name.lower() != 'readme.md'),
+                    key=lambda path: path.stat().st_mtime, reverse=True)
+    for path in others:
+        if left <= 200: break
+        try: text = _tail(path, min(note_chars, left))
+        except OSError: continue
+        notes.append(f'--- {path.name} ---\n{text}')
+        left -= len(text)
+    try: journal_tail = _tail(journal, journal_chars) if journal else ''
+    except OSError: journal_tail = ''
+    return dict(heard=transcript, journal=journal.name if journal else '', journal_tail=journal_tail, notes='\n\n'.join(notes))
+def _fast(new_speech, mind, fast_fn=None):
+    """Ask GPT-6 Luna (OpenRouter chat completions, reasoning_effort none) to answer new speech as Trident, grounded in the mind context."""
+    parts = [f'HEARD TRANSCRIPT (recent part of heard.txt):\n{mind["heard"] or "(empty)"}',
+             f'YOUR LATEST JOURNAL ({mind["journal"] or "none"}), tail:\n{mind["journal_tail"] or "(none)"}',
+             f'YOUR WORKSPACE NOTES:\n{mind["notes"] or "(none)"}',
+             f'NEW SPEECH TO ANSWER NOW:\n{new_speech}']
+    payload = dict(model='openai/gpt-6-luna', reasoning_effort='none', max_tokens=300,
+                   messages=[dict(role='system', content=FAST_SYSTEM), dict(role='user', content='\n\n'.join(parts))])
+    reply = (fast_fn or _post_chat)(payload)
+    content = reply['choices'][0]['message'].get('content') or ''
+    if isinstance(content, list): content = ' '.join(part.get('text', '') for part in content if isinstance(part, dict))
+    return ' '.join(str(content).split())
+def _post_chat(payload):
+    return _post('https://openrouter.ai/api/v1/chat/completions', payload)
+
 class _EarGate:
-    """Event-driven Jev gate over append-only heard.txt: zero calls in silence, wakes Trident on relevant speech."""
-    def __init__(self, heard, decide_fn=None, wake_fn=None, debounce=4.5, settle=0.4, context_lines=25, clock=time.monotonic):
+    """Event-driven two-speed brain over append-only heard.txt: zero calls in silence.
+    Jev routes new speech lines to ignore, fast or deep (or holds an unfinished sentence as wait).
+    fast: GPT-6 Luna answers as Trident from heard.txt plus the workspace .md mind, and the answer is appended to heard.txt as [trident-fast].
+    deep: appended to heard.txt as [jev-deep]; Trident is woken only if a wake_fn is passed (never by default).
+    Nothing here plays sound. step() returns None, 'wait', 'own', 'ignore', 'fast' or 'deep'; self.last holds the details of the last decision."""
+    def __init__(self, heard, work=None, decide_fn=None, fast_fn=None, wake_fn=None, log_fn=None, debounce=4.5, settle=0.4, context_lines=25, clock=time.monotonic):
         self.heard = Path(heard)
-        if decide_fn is None or wake_fn is None:
-            from main import decide, wake
-        self.decide_fn, self.wake_fn = decide_fn or decide, wake_fn or wake
+        self.work = Path(work) if work else self.heard.parent
+        self.decide_fn, self.fast_fn, self.wake_fn, self.log_fn = decide_fn or _jev, fast_fn, wake_fn, log_fn
         self.debounce, self.settle, self.context_lines, self.clock = debounce, settle, context_lines, clock
         initial = self.heard.stat().st_size if self.heard.is_file() else 0
         self.pending_offset = self.last_checked_size = self.last_size = initial
         self.last_change = self.first_unseen = 0.0
+        self.last = None
+    def _log(self, text):
+        if self.log_fn:
+            try: self.log_fn(text)
+            except Exception: pass
     def step(self):
         if not self.heard.is_file(): return None
         size = self.heard.stat().st_size
@@ -167,35 +236,72 @@ class _EarGate:
         end_pos = raw.rfind(b'\n', self.pending_offset, size)
         if end_pos < 0: return None
         end_pos += 1
-        unread = raw[self.pending_offset:end_pos].decode('utf-8', 'replace').strip()
+        lines = raw[self.pending_offset:end_pos].decode('utf-8', 'replace').splitlines()
+        unread = '\n'.join(line for line in lines if line.strip() and not OWN.match(line)).strip()
         self.first_unseen = 0.0
         if not unread:
             self.pending_offset = self.last_checked_size = end_pos
-            return None
+            return 'own' if any(line.strip() for line in lines) else None
         prior = raw[:self.pending_offset].decode('utf-8', 'replace').splitlines()[-self.context_lines:]
-        state = [f'RECENT CONTEXT (from {self.heard.name}):\n' + ('\n'.join(prior) if prior else '(none)'),
-                 f'NEW SPEECH LINES:\n{unread}']
-        questions = dict(action=dict(
-            type='choice',
-            instructions='Decide how Trident should handle the NEW SPEECH LINES, using RECENT CONTEXT for background.',
-            criteria=dict(
-                ignore='Irrelevant background audio, YouTube/TV, a phone call or chat with someone else, filler, or noise not meant for Trident.',
-                wait='Speech seems directed at Trident or the active topic, but is clearly cut off mid-sentence and needs the next few words.',
-                wake='A complete, actionable request, question, instruction, or relevant turn meant for Trident to hear or act on.'
-            )))
+        mind = _mind(self.work, self.heard)
+        state = dict(recent_transcript='\n'.join(prior) if prior else '(none)', new_speech=unread,
+                     trident_journal_tail=mind['journal_tail'] or '(none)', trident_workspace_notes=mind['notes'] or '(none)')
+        questions = dict(
+            route=dict(
+                type='choice',
+                instructions='Trident is a living organism that hears through a speech transcript; lines can be cut by pauses and contain recognition errors. '
+                             'Lines marked [trident-fast] are answers its fast voice already gave, lines marked [jev-deep] are speech left for its full mind. '
+                             'Decide how Trident should handle new_speech, using recent_transcript and its journal and notes for background.',
+                criteria=dict(
+                    ignore=dict(what='Not for Trident, or nothing new to answer.',
+                                examples=['background noise, TV, YouTube or video audio', 'people talking to each other, not to Trident',
+                                          'filler, fragments with no meaning', 'a question or turn already answered by Trident or in a [trident-fast] line']),
+                    fast=dict(what='Meant for Trident, or part of the conversation or X Space Trident is in, and answerable now in one to three spoken sentences.',
+                              needs='Only the transcript, the journal and the notes; no web search, tools, code, files or actions on the computer.',
+                              examples=['a greeting or small talk addressed to Trident', 'a question about what Trident just said, did or thinks',
+                                        'a simple factual or opinion question', 'a remark in a Space that invites a short reply']),
+                    deep=dict(what='Meant for Trident and needs its full mind.',
+                              examples=['research or looking something up on the web', 'doing something on the computer, writing code or files',
+                                        'a task with several steps or planning', 'a careful answer that depends on facts not in the transcript, journal or notes']))),
+            addressed=dict(
+                type='noul',
+                instructions='Is new_speech addressed to Trident, or a turn in the conversation or X Space Trident is taking part in?',
+                criteria={'true': 'Someone speaks to Trident, asks it something, or talks in the conversation or Space it is in.',
+                          'false': 'Background audio, media playback, or people talking among themselves without Trident.'}),
+            unfinished=dict(
+                type='noul',
+                instructions='Does new_speech stop in the middle of a sentence, so that the speaker is probably still talking and the next words are needed?',
+                criteria={'true': 'The last line ends mid-thought, for example on a conjunction, article or unfinished question.',
+                          'false': 'The speech is a complete thought, or it is background that needs no answer.'}))
         reply = self.decide_fn(state, questions)
-        answer = (reply.get('answers') or {}).get('action') or {}
-        action = answer.get('choice') or ('wake' if answer.get('noul', 0) >= 0.5 else 'ignore')
+        answers = reply.get('answers') or {}
+        route, addressed, unfinished = answers.get('route') or {}, answers.get('addressed') or {}, answers.get('unfinished') or {}
+        choice = route.get('choice') if route.get('choice') in ('ignore', 'fast', 'deep') else 'deep'
+        if choice != 'ignore' and addressed.get('type') == 'noul' and addressed.get('noul', 1) < 0.3: choice = 'ignore'
+        self.last = dict(route=choice, probabilities=route.get('probabilities'), confidence=route.get('confidence'),
+                         addressed=addressed.get('noul'), unfinished=unfinished.get('noul'), new_speech=unread, usage=reply.get('usage'))
         self.last_checked_size = end_pos
-        if action == 'wake':
-            self.pending_offset = end_pos
-            self.wake_fn('trident', note=f'New speech heard (full transcript in {self.heard}):\n{unread}')
-        elif action == 'wait' and len(unread) < 1500:
-            pass
-        else:
-            self.pending_offset = end_pos
-        return action
-
+        if choice != 'ignore' and unfinished.get('noul', 0) >= 0.7 and len(unread) < 1500:
+            self.last['route'] = 'wait'
+            return 'wait'
+        self.pending_offset = end_pos
+        if choice == 'fast':
+            try:
+                answer = _fast(unread, mind, self.fast_fn)
+            except Exception as error:
+                answer = ''
+                self.last['error'] = repr(error)
+            if answer:
+                _append_heard(self.heard, '[trident-fast] ' + answer)
+                self._log('[trident-fast] Q: ' + ' '.join(unread.split()) + ' | A: ' + answer)
+                self.last['answer'] = answer
+            else:
+                choice = self.last['route'] = 'deep'
+        if choice == 'deep':
+            _append_heard(self.heard, '[jev-deep] ' + ' '.join(unread.split()))
+            self._log('[jev-deep] ' + ' '.join(unread.split()))
+            if self.wake_fn: self.wake_fn('trident', note=f'New speech heard (full transcript in {self.heard}):\n{unread}')
+        return choice
 def _publish(address, path=None):
     target = Path(path) if path else ROOT / '.venv' / 'audio.pipe'
     target.parent.mkdir(exist_ok=True)

@@ -6,7 +6,7 @@ from ctypes import wintypes as W
 from datetime import datetime
 from pathlib import Path
 
-from helpers import speak, listen, _EarGate, ensure_voice
+from helpers import speak, listen, ensure_voice
 
 def _setup():
     env = Path(__file__).resolve().parent / '.venv'
@@ -211,7 +211,7 @@ Turns: a turn comes only when someone asks with wake(); one you ask for yourself
 Body: a Python file that begins with "import sys; sys.path.insert(0, r'{root}'); import {module} as body" can call what is listed here; run it with {python}. Every position is in screen pixels. A function with a docstring that you add to the body appears in this list in the next life.
 {helpers}
 Others: a new name in wake() is a new mind that knows only this text, its note and what it sees; your tools may offer subagents; "{python} {body} --work folder --sentence words" starts a copy of you with its own workspace and memory, which shares the hands; its first life ends when this one does.
-Hearing: {heard} is the full append-only transcript of everything heard in this life (never truncated); when relevant speech arrives, Jev wakes you with the new lines.
+Hearing: {heard} is the full append-only transcript of everything heard in this life (never truncated); nothing in it wakes you by itself. Lines marked [trident-fast] are answers your fast half (GPT-6 Luna, reading this transcript and your .md files) already gave; lines marked [jev-deep] are speech left for your full mind.
 Here: workspace {work}; this life's journal {journal}; this life's folder {folder}; wake() writes to {wakes}. Each life leaves a journal (life_*.md) and a folder under evidence with its scripts and captures; file search may not show them, listing a folder does. Newest files in the workspace, oldest first: {left}."""
 ANSWERS = {'cursor/create_plan': lambda asked: dict(outcome='accepted'), 'cursor/task': lambda asked: dict(outcome='completed'),
            'cursor/update_todos': lambda asked: dict(outcome='accepted', todos=asked['todos']),
@@ -276,7 +276,6 @@ class Life:
         self.mic_hotkey, self.mic_muted = mic_hotkey, mic_muted
         self.heard = work / 'heard.txt'
         self.heard.touch()
-        self.gate, self.gate_stop = _EarGate(self.heard, decide_fn=decide, wake_fn=wake), threading.Event()
         self.pulse = Pulse()
     def live(self):
         before, born = BODY.read_bytes(), time.time()
@@ -293,7 +292,6 @@ class Life:
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
         for pipe in (self.agent.stdout, self.agent.stderr): threading.Thread(target=self.listen, args=(pipe,), daemon=True).start()
         ensure_voice(heard=self.heard, hotkey=self.mic_hotkey, muted=self.mic_muted)
-        threading.Thread(target=self._ear_watch, daemon=True).start()
         try:
             self.step('body', self.birth())
             while True:
@@ -318,17 +316,12 @@ class Life:
             subprocess.run(['taskkill', '/PID', str(self.agent.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
             again = self.pulse.ending(sys.exc_info()[1] is not None)
             self.journal.say('body', 'rest', json.dumps(dict(ended=now(), seconds=round(time.time() - born), minds=self.sessions, body_changed=BODY.read_bytes() != before, error=sys.exc_info()[1] and repr(sys.exc_info()[1]), rebirth=again), ensure_ascii=False))
-            self.gate_stop.set()
             if again is not None:
                 time.sleep(again)
                 cmd = [sys.executable, '-B', '-u', '-X', 'utf8', str(BODY), '--model', self.model, '--work', str(self.work)]
                 if self.mic_hotkey: cmd += ['--mic-hotkey', self.mic_hotkey]
                 if self.mic_muted: cmd.append('--mic-muted')
                 subprocess.Popen(cmd, creationflags=0x10)
-    def _ear_watch(self):
-        while not self.gate_stop.wait(0.25):
-            try: self.gate.step()
-            except Exception as error: self.journal.say('ear', 'error', repr(error))
     def listen(self, pipe):
         for line in pipe: self.inbox.put((pipe, line))
         self.inbox.put((pipe, b''))
