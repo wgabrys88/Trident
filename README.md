@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 665 lines of Python 3.11, Windows only |
+| Body | `main.py`: 939 lines of Python 3.11, Windows only |
 | Speech and hearing | `speak()` and `listen()` are in that file. On 22 Dec 2026 they brought an earlier body from 355 lines to 468. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -198,6 +198,8 @@ $body = "$env:USERPROFILE\Downloads\Jarvis\Trident\main.py"
 & $py -B -u -X utf8 $body --sentence '<words>'                   # a life that hears your words once
 & $py -B -u -X utf8 $body --model grok-4.7-high                  # another effort for every mind of this life
 & $py -B -u -X utf8 $body --work D:\second --sentence '<words>'  # a copy with its own workspace and memory
+& $py -B -u -X utf8 $body --mic-hotkey ctrl+alt+m                 # global hotkey toggles the mic valve on/off
+& $py -B -u -X utf8 $body --mic-hotkey ctrl+space --mic-muted     # start muted (mic stream closed) until toggled
 ```
 
 `-B` writes no bytecode, `-u` shows output at once, `-X utf8` makes Python use UTF-8.
@@ -208,7 +210,9 @@ $body = "$env:USERPROFILE\Downloads\Jarvis\Trident\main.py"
 |---|---|---|
 | `--sentence` | empty | Words from the owner. The first mind hears them once, as `owner_said`. A reborn life does not hear them again. |
 | `--model` | `grok-4.7-medium-fast` | `family-effort` or `family-effort-fast`. `grok-4.7-medium-fast` means model `grok-4.7`, reasoning effort `medium`, fast mode on. It holds for every mind of the life. |
-| `--work` | the body's folder | The workspace. Journals, `evidence\`, `memory.png` and `agent\` live there. Another folder is a copy with its own memory; the first time, the body copies the login from its own folder. |
+| `--work` | the body's folder | The workspace. Journals, `heard.txt`, `evidence\`, `memory.png` and `agent\` live there. Another folder is a copy with its own memory; the first time, the body copies the login from its own folder. |
+| `--mic-hotkey` | empty | Optional Win32 global hotkey (e.g. `ctrl+alt+m` or `ctrl+space`) to toggle the mic valve on/off. When off, the WASAPI input stream is closed completely and `speak()` uses an output-only stream. |
+| `--mic-muted` | off | Start with the mic valve closed (no mic capture) until toggled open via `--mic-hotkey`. |
 
 ### 3.5 While it lives
 
@@ -222,7 +226,7 @@ python -c "open(r'<workspace>\evidence\<life id>\wakes.jsonl','a',encoding='utf-
 
 - The path of `wakes.jsonl` is printed in the first `wakes` record of the journal.
 - Speaking into a life this way has never been tried (NOT-EXERCISED). On 15 Nov the owner spoke through apps on the screen instead.
-- Words heard by `listen()` go back to the script that asked for them. They do not write a wake line.
+- Always-on hearing appends timestamped speech lines (`[HH:MM:SS] ...`) to `<workspace>\heard.txt` (full append-only transcript, never truncated), segmenting on ~1.2 s pauses or ~10-12 s dips during continuous speech. An event-driven Jev gate watches `heard.txt` (zero calls during silence) and calls `wake('trident', ...)` only when new speech is relevant and actionable. `listen()` still returns the next spoken utterance (or immediate barge-in words) to scripts that call it.
 - **To stop a life**, press Ctrl+C in its console. By the code, the body then ends the agent's process tree and writes the rest record with the interrupt as its error. A life stopped this way is not reborn.
 
 ### 3.6 After it rests
