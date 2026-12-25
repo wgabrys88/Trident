@@ -1,6 +1,6 @@
 """Trident's body. The heartbeat at the bottom gives turns, images and memory; everything above it is what a turn can use.
 From a script: import sys; sys.path.insert(0, r'<this folder>'); import <this file's name> as body."""
-import argparse, base64, ctypes, inspect, io, json, math, mimetypes, os, queue, random, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
+import argparse, base64, ctypes, inspect, io, json, math, mimetypes, os, queue, random, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request, wave
 from contextlib import contextmanager
 from ctypes import wintypes as W
 from datetime import datetime
@@ -216,6 +216,35 @@ def _devices(hostapis, query):
     api = next(host for host in hostapis if 'WASAPI' in host['name'])
     chosen = api['default_input_device'], api['default_output_device']
     return chosen, (query(chosen[0])['max_input_channels'], 2)
+def _reference():
+    import numpy as np
+    with wave.open(str(ROOT.parent / 'reference.wav')) as clip:
+        channels, width, rate = clip.getnchannels(), clip.getsampwidth(), clip.getframerate()
+        pcm = np.frombuffer(clip.readframes(clip.getnframes()), '<i2').astype(np.float32) / 32768
+    if width != 2: raise ValueError(f'reference.wav must be 16-bit PCM, not {width * 8}-bit')
+    pcm = pcm.reshape(-1, channels).mean(axis=1)
+    if rate != 24000 and pcm.size > 1:
+        pcm = np.interp(np.arange(round(pcm.size * 24000 / rate)) * (rate / 24000), np.arange(pcm.size), pcm)
+    return np.ascontiguousarray(pcm[:240_000], dtype=np.float32)
+def _phrases(text, limit=80):
+    phrases = []
+    for sentence in re.split(r'(?<=[.!?])\s+', text.strip()):
+        if len(sentence) <= limit:
+            if sentence: phrases.append(sentence)
+            continue
+        piece = ''
+        for clause in re.split(r'(?<=[,;:])\s+|\s+(?:\u2014|-)\s+', sentence):
+            if piece and len(piece) + 1 + len(clause) > limit:
+                phrases.append(piece)
+                piece = clause
+            else: piece = f'{piece} {clause}'.strip()
+        if piece: phrases.append(piece)
+    merged = []
+    for phrase in phrases:
+        if merged and min(len(merged[-1]), len(phrase)) < 20 and len(merged[-1]) + 1 + len(phrase) <= limit + 20:
+            merged[-1] += ' ' + phrase
+        else: merged.append(phrase)
+    return merged
 def _publish(address, path=None):
     target = Path(path) if path else ROOT / '.venv' / 'audio.pipe'
     target.parent.mkdir(exist_ok=True)
@@ -245,13 +274,22 @@ def _serve(listener, respond, limit):
         with listener.accept() as pipe:
             request = json.loads(pipe.recv_bytes())
             bound = limit(request) if callable(limit) else limit
-            box = queue.Queue(1)
+            box, stop = queue.Queue(1), threading.Event()
             def run():
-                ctypes.windll.ole32.CoInitializeEx(None, 0)
-                box.put(respond(request))
-            worker = threading.Thread(target=run)
+                ole32 = ctypes.windll.ole32
+                ole32.CoInitializeEx(None, 0)
+                try:
+                    box.put(respond(request, stop))
+                except Exception as error:
+                    box.put(dict(error=f'{type(error).__name__}: {error}'))
+                finally:
+                    ole32.CoUninitialize()
+            worker = threading.Thread(target=run, daemon=True)
             worker.start()
             worker.join(bound)
+            if worker.is_alive():
+                stop.set()
+                worker.join(5)
             reply = box.get_nowait() if not worker.is_alive() and not box.empty() else dict(error='the audio pipe was released')
             pipe.send_bytes(json.dumps(reply).encode())
 
@@ -289,38 +327,58 @@ def _voice(heir=False):
     asr = tts = None
 
     def say(text, play, ready):
-        nonlocal tts
-        if tts is None:
-            tts = crispasr.Session(str(models / 'chatterbox-nano-t3-q8_0.gguf'), backend='chatterbox-nano', use_gpu=True, n_threads=4)
-            tts.set_codec_path(str(models / 'chatterbox-turbo-s3gen-q8_0.gguf'))
-            tts.set_tts_steps(2)
-            tts.set_voice(str(ROOT.parent / 'reference.wav'))
+        tail, last = np.zeros(0, np.float32), None
+        def emit(sound):
+            nonlocal tail
+            sound = np.concatenate((tail, sound))
+            whole = sound.size // 480 * 480
+            if whole:
+                play.extend(sound[:whole].reshape(-1, 480))
+                if len(play) >= 200: ready.set()
+            tail = sound[whole:]
         def chunk(pcm, final):
-            positions = np.linspace(0, pcm.size - 1, pcm.size * 2)
-            sound = np.interp(positions, np.arange(pcm.size), pcm).astype(np.float32)
-            play.extend(np.pad(sound, (0, -sound.size % 480)).reshape(-1, 480))
-            ready.set()
-        tts.synthesize_streaming(text, chunk)
+            nonlocal last
+            pcm = np.asarray(pcm, np.float32).reshape(-1)
+            if not pcm.size: return
+            if last is None:
+                source, start = pcm, 0.0
+            else:
+                source, start = np.concatenate(([last], pcm)), 0.5
+            positions = np.arange(start, source.size - 1 + 1e-9, 0.5)
+            emit(np.interp(positions, np.arange(source.size), source).astype(np.float32))
+            last = float(pcm[-1])
+        for phrase in _phrases(text):
+            tts.synthesize_streaming(phrase, chunk)
+        if tail.size: play.append(np.pad(tail, (0, 480 - tail.size)))
+        ready.set()
 
-    def stream(text=None, seconds=None):
+    def stream(text=None, seconds=None, stop=None):
         frames, play, recent, utterance = queue.Queue(), deque(), deque(maxlen=5), []
         speaker, quiet, deadline = np.zeros(4800, np.float32), 0, None
         def duplex(mic, out, count, timing, status):
             if play and not utterance: out[:] = play.popleft()[:, None]
             else: out.fill(0)
             frames.put((mic.mean(axis=1), out[:, 0].copy()))
-        sd._terminate()
-        sd._initialize()
-        devices, channels = _devices(sd.query_hostapis(), sd.query_devices)
-        wasapi = sd.WasapiSettings(exclusive=False)
-        with sd.Stream(device=devices, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=duplex, extra_settings=(wasapi, wasapi)):
+        def opened():
+            devices, channels = _devices(sd.query_hostapis(), sd.query_devices)
+            wasapi = sd.WasapiSettings(exclusive=False)
+            return sd.Stream(device=devices, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=duplex, extra_settings=(wasapi, wasapi))
+        try: audio = opened()
+        except sd.PortAudioError:
+            sd._terminate()
+            sd._initialize()
+            audio = opened()
+        with audio:
             if text is not None:
                 ready = threading.Event()
                 speech = mouth.submit(say, text, play, ready)
                 speech.add_done_callback(lambda future: ready.set())
                 ready.wait()
+                while True:
+                    try: frames.get_nowait()
+                    except queue.Empty: break
             else: deadline = time.monotonic() + seconds
-            while True:
+            while not (stop is not None and stop.is_set()):
                 got = []
                 for _ in range(10):
                     try: got.append(frames.get(timeout=0.5))
@@ -358,18 +416,25 @@ def _voice(heir=False):
 
     pending = None
     def load():
-        nonlocal asr
+        nonlocal asr, tts
         asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=4)
+        tts = crispasr.Session(str(models / 'chatterbox-nano-t3-q8_0.gguf'), backend='chatterbox-nano', use_gpu=True, n_threads=4)
+        tts.set_codec_path(str(models / 'chatterbox-turbo-s3gen-q8_0.gguf'))
+        tts.set_tts_steps(2)
+        tts.set_voice_samples(_reference(), 24000)
+        tts.synthesize_streaming('Ready.', lambda pcm, final: None)
+        sd._terminate()
+        sd._initialize()
     def publish():
         if when == 'after': _publish(address)
         print('ready', flush=True)
         sys.stdout = open(os.devnull, 'w', encoding='utf-8')
-    def respond(request):
+    def respond(request, stop=None):
         nonlocal pending
         words = ''
-        if 'text' in request: pending = stream(**request)
+        if 'text' in request: pending = stream(**request, stop=stop)
         else:
-            pcm = stream(**request) if pending is None else pending
+            pcm = stream(**request, stop=stop) if pending is None else pending
             pending = None
             if pcm is not None: words = ' '.join(part.text.strip() for part in asr.transcribe(pcm, sample_rate=16000, language='en')).strip()
         return dict(text=words)

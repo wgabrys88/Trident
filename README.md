@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 600 lines of Python 3.11, Windows only |
+| Body | `main.py`: 665 lines of Python 3.11, Windows only |
 | Speech and hearing | `speak()` and `listen()` are in that file. On 22 Dec 2026 they brought an earlier body from 355 lines to 468. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -524,15 +524,15 @@ words = body.listen()
 print(words)
 ```
 
-The voice always comes from `reference.wav` one folder above the Trident folder, beside `.env`. Replacing that file changes the voice on the next life; if it is missing, `speak()` raises `FileNotFoundError` immediately.
+The voice always comes from `reference.wav` one folder above the Trident folder, beside `.env`. Replacing that file changes the voice on the next life; if it is missing, `speak()` raises `FileNotFoundError` immediately. The audio process reads it as 16-bit PCM, mixes it to mono, resamples it to 24 kHz and uses at most its first 10 seconds, because Chatterbox rejects 48 kHz and gains nothing past 10 seconds.
 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
 - The life starts one audio process before the first turn and ends it at rest. The process does not stay after rest.
 - That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The first process publishes the address before its models have finished loading, so the first call can connect and wait. If `main.py` changes, a successor loads first and publishes only after that, and a call during the load still uses the process that is already warm. Stopping the old process kills only the tree that was started for it. The successor that has published stays.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
-- It uses the default WASAPI input and output. Before it opens them, it resets PortAudio, so a device list that Windows changed during the life is read again. The stream opens for a call and closes again afterwards.
-- Chatterbox Nano T3 and Turbo S3Gen make the sound, a sentence at a time. The first sentence can play while the next is being made. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
+- It uses the default WASAPI input and output. It resets PortAudio once when the audio process starts, and again only if opening the stream fails, so a device list that Windows changed is read again without tearing PortAudio down on every call. The stream opens for a call and closes again afterwards.
+- The audio process loads Chatterbox Nano T3 and Turbo S3Gen, sets the voice and makes one silent warm-up word before it reports ready, so the first `speak()` is already warm. Chatterbox makes the sound with 2 steps, a sentence or clause at a time: text longer than 80 characters is split at commas, semicolons, colons and spaced dashes. Chunks are resampled from 24 kHz to 48 kHz as one continuous stream, and playback starts once about 2 seconds of sound are queued or synthesis has finished, so a short first sentence is not followed by dead air. Microphone frames captured while the sound was being made are dropped before playback starts. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
 - Silero detects speech. If someone speaks over the organism, playback stops and the next `listen()` takes that utterance. About 1.2 seconds of silence after speech has started ends the utterance, or about 20 seconds of speech. The `seconds` limit ends the call even after speech has started. A few hundred milliseconds of silence does not. Parakeet TDT 0.6B v3 on the CPU turns the sound into English words.
 
 ## 6. Minds and topology
@@ -1206,6 +1206,16 @@ Older records stay in git:
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
 
 ### 25 Dec 2026
+
+Phase 2 of the voice work, checked silently on EB-W with no speaker playback. `reference.wav` is loaded with `wave`, mixed to mono, resampled to 24 kHz and cut to 10 seconds, then passed with `set_voice_samples()`, because the 48 kHz file made `set_voice()` fail. Chatterbox, the voice and a one-word warm-up now load before the audio process reports ready. Long text is split at sentence and clause boundaries, chunks are resampled continuously with the padding done once at the end, and playback waits for about 2 seconds of queued sound. PortAudio is reset at audio-process start and only again if a stream fails to open; microphone frames queued during synthesis are dropped after playback is ready. Each audio-pipe worker pairs `CoInitializeEx` with `CoUninitialize`, reports its own errors, and on timeout is asked to stop so its stream closes. UNPROVEN: live speaker playback, echo and barge-in. The present-tense size in this file is 665 lines.
+
+| Change | Before | Now |
+|---|---|---|
+| Reference voice | `set_voice()` on the 48 kHz `reference.wav`, which failed | 24 kHz mono, first 10 seconds, through `set_voice_samples()` |
+| Chatterbox load | On the first `speak()` | At audio-process start, with a silent warm-up, before ready |
+| Speech chunks | One chunk per sentence, padded to 480 samples per chunk | Sentence and clause pieces, continuous resampling, playback starts after about 2 seconds queued |
+| Audio devices | Reset PortAudio before every call | Reset at start and only again if opening the stream fails |
+| `main.py` size | 600 lines | 665 lines |
 
 Hardcoded the speaking voice to `reference.wav` one folder above the Trident folder (beside `.env`, matching how `decide()` reads `.env`). Removed the `voice` argument on `speak()`, the `.venv\voices` directory creation in `_setup()`, and per-call voice switching in `_voice()`; `speak()` now raises `FileNotFoundError` immediately if `reference.wav` is missing. Earlier the same day, added the 2-line PortAudio reset (`sd._terminate()`, `sd._initialize()`) before opening default WASAPI devices (dropping the task-specific VB-Cable override from life `20261223_125916_14664`). UNPROVEN: a live voice run on the normal speakers and Microphone Array using `ROOT.parent / 'reference.wav'`. The present-tense size in this file is 600 lines.
 
