@@ -542,6 +542,7 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
 
     def ear_loop(ear_asr):
         nonlocal barge_waiting
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
         seg = _EarSegmenter()
         while not stop_all.is_set():
             if not valve.is_set():
@@ -558,36 +559,43 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
             except Exception:
                 stop_all.wait(0.5)
                 continue
-            with audio:
-                while not stop_all.is_set() and valve.is_set():
-                    got = []
-                    for _ in range(10):
-                        if not valve.is_set() or stop_all.is_set(): break
-                        try: got.append(frames.get(timeout=0.2))
-                        except queue.Empty: got = None; break
-                    if not got: continue
-                    mic, far = np.concatenate(got, axis=1).reshape(2, -1, 3).mean(axis=2)
-                    speaker = np.concatenate((speaker[far.size:], far))
-                    if speaker.any():
-                        lag = np.abs(np.correlate(speaker, mic, 'valid')).argmax()
-                        echo = speaker[lag:lag + mic.size]
-                        gain = np.clip((mic @ echo) / max(echo @ echo, 1e-6), -1.5, 1.5)
-                        clean = mic - gain * echo
-                        if clean @ clean < max(0.04 ** 2 * mic.size, 0.3 * (mic @ mic)): clean.fill(0)
-                        mic = clean
-                    spans = crispasr.vad_segments(np.concatenate((*seg.recent, mic)), vad, sample_rate=16000, threshold=0.45, min_speech_ms=120, min_silence_ms=120)
-                    emitted = seg.feed(mic, bool(spans))
-                    if seg.barge_in:
-                        seg.barge_in = False
-                        if speaking.is_set() or play:
-                            cut.set()
-                            play.clear()
-                            active_barge = True
-                            with cond: barge_waiting = True
-                    if emitted is not None:
-                        pcm, _ = emitted
-                        ear_asr.submit(transcribe_pcm, pcm, active_barge)
-                        active_barge = False
+            try:
+                with audio:
+                    while not stop_all.is_set() and valve.is_set():
+                        got = []
+                        for _ in range(10):
+                            if not valve.is_set() or stop_all.is_set(): break
+                            try: got.append(frames.get(timeout=0.2))
+                            except queue.Empty: got = None; break
+                        if not got: continue
+                        mic, far = np.concatenate(got, axis=1).reshape(2, -1, 3).mean(axis=2)
+                        speaker = np.concatenate((speaker[far.size:], far))
+                        if speaker.any():
+                            lag = np.abs(np.correlate(speaker, mic, 'valid')).argmax()
+                            echo = speaker[lag:lag + mic.size]
+                            gain = np.clip((mic @ echo) / max(echo @ echo, 1e-6), -1.5, 1.5)
+                            clean = mic - gain * echo
+                            if clean @ clean < max(0.04 ** 2 * mic.size, 0.3 * (mic @ mic)): clean.fill(0)
+                            mic = clean
+                        spans = crispasr.vad_segments(np.concatenate((*seg.recent, mic)), vad, sample_rate=16000, threshold=0.45, min_speech_ms=120, min_silence_ms=120)
+                        emitted = seg.feed(mic, bool(spans))
+                        if seg.barge_in:
+                            seg.barge_in = False
+                            if speaking.is_set() or play:
+                                cut.set()
+                                play.clear()
+                                active_barge = True
+                                with cond: barge_waiting = True
+                        if emitted is not None:
+                            pcm, _ = emitted
+                            ear_asr.submit(transcribe_pcm, pcm, active_barge)
+                            active_barge = False
+            except Exception as error:
+                sys.stderr.write(f'[mic] ear stream failed: {type(error).__name__}: {error}\n')
+                sys.stderr.flush()
+                try: audio.close()
+                except Exception: pass
+                stop_all.wait(0.5)
             seg.reset()
 
     def speak_out_only(text, stop):
