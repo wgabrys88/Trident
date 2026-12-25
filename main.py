@@ -326,10 +326,11 @@ def _voice(heir=False):
     vad = str(models / 'ggml-silero-v6.3.0.bin')
     asr = tts = None
 
-    def say(text, play, ready):
+    def say(text, play, ready, cut):
         tail, last = np.zeros(0, np.float32), None
         def emit(sound):
             nonlocal tail
+            if cut.is_set(): return
             sound = np.concatenate((tail, sound))
             whole = sound.size // 480 * 480
             if whole:
@@ -338,6 +339,7 @@ def _voice(heir=False):
             tail = sound[whole:]
         def chunk(pcm, final):
             nonlocal last
+            if cut.is_set(): return
             pcm = np.asarray(pcm, np.float32).reshape(-1)
             if not pcm.size: return
             if last is None:
@@ -348,8 +350,9 @@ def _voice(heir=False):
             emit(np.interp(positions, np.arange(source.size), source).astype(np.float32))
             last = float(pcm[-1])
         for phrase in _phrases(text):
+            if cut.is_set(): break
             tts.synthesize_streaming(phrase, chunk)
-        if tail.size: play.append(np.pad(tail, (0, 480 - tail.size)))
+        if tail.size and not cut.is_set(): play.append(np.pad(tail, (0, 480 - tail.size)))
         ready.set()
 
     def stream(text=None, seconds=None, stop=None):
@@ -369,9 +372,10 @@ def _voice(heir=False):
             sd._initialize()
             audio = opened()
         with audio:
+            cut = threading.Event()
             if text is not None:
                 ready = threading.Event()
-                speech = mouth.submit(say, text, play, ready)
+                speech = mouth.submit(say, text, play, ready, cut)
                 speech.add_done_callback(lambda future: ready.set())
                 ready.wait()
                 while True:
@@ -406,13 +410,19 @@ def _voice(heir=False):
                     utterance.append(mic)
                     quiet = 0 if spans else quiet + 1
                 elif spans:
+                    cut.set()
+                    play.clear()
                     utterance.extend(recent)
                     quiet = 0
                 if _ended(bool(utterance), quiet * 0.1, len(utterance) * 0.1, time.monotonic(), deadline):
+                    cut.set()
+                    play.clear()
                     return np.concatenate(utterance) if utterance else None
                 if text is not None and speech.done() and not play and not utterance:
                     speech.result()
                     return
+            cut.set()
+            play.clear()
 
     pending = None
     def load():
