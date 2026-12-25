@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 603 lines of Python 3.11, Windows only |
+| Body | `main.py`: 600 lines of Python 3.11, Windows only |
 | Speech and hearing | `speak()` and `listen()` are in that file. On 22 Dec 2026 they brought an earlier body from 355 lines to 468. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -145,6 +145,7 @@ A clone alone does not run. Checked on 16 Nov 2026:
 | A Cursor login in `agent\config` | The body points the agent at `<workspace>\agent\config` and `<workspace>\agent\data`. |
 | A Cursor plan that offers the model | The default is `grok-4.7-medium-fast`. |
 | An OpenRouter key | Alone in the file `.env`, one folder above the Trident folder. `decide()` sends the whole file as the key, so write no `NAME=` in it. |
+| A reference voice | `reference.wav`, one folder above the Trident folder beside `.env`. `speak()` always clones this file and raises `FileNotFoundError` if it is missing. |
 | Speech and hearing (checked 22 Dec 2026) | The Python 3.11 in `.venv` has Pillow, CrispASR `0.8.61+vulkan`, NumPy and sounddevice. The sound devices use WASAPI at 48 kHz. Chatterbox uses Vulkan. |
 
 How the first login was placed in `agent\config` is not recorded (NOT ESTABLISHED). INFERRED from the code: start Cursor's agent once with the environment variable `CURSOR_CONFIG_DIR` set to `<Trident folder>\agent\config` and sign in.
@@ -158,13 +159,13 @@ git clone -b runner-h-self-evolve <repository URL> "$env:USERPROFILE\Downloads\J
 ```text
 Jarvis\                  any folder
   .env                   the OpenRouter key, alone in the file      never committed
+  reference.wav          the speaking voice                         never committed
   Trident\               the clone; also the default workspace
     main.py              the body
     README.md            this file
     .gitignore           ignores everything except the three tracked files
     .venv\               Python and its packages                    never committed
       models\            Parakeet, Silero and Chatterbox            never committed
-      voices\reference.wav   the usual speaking voice               never committed
     agent\               Cursor login and data                      never committed
     memory.png           appears when the organism draws it         never committed
     life_<id>.md         one journal per life                       never committed
@@ -179,7 +180,7 @@ From the Trident folder, with 64-bit Python 3.11, the same command serves for th
 python -B -u -X utf8 .\main.py
 ```
 
-If `.venv` is absent, the body makes it beside `main.py`, installs Pillow and the sound packages and downloads the four models. An existing `.venv` is used as it stands. The owner supplies the voice as `.venv\voices\reference.wav` or gives `speak()` a WAV path.
+If `.venv` is absent, the body makes it beside `main.py`, installs Pillow and the sound packages and downloads the four models. An existing `.venv` is used as it stands. The owner supplies the voice as `reference.wav` one folder above the Trident folder, beside `.env`.
 
 For speech and hearing, the Python that starts the life needs the sound packages too. On the machine of 22 Dec 2026 this is how a life starts from the Trident folder.
 
@@ -401,7 +402,7 @@ Every position is in physical screen pixels over the whole desktop, every monito
 | `write(text)` | Types text in any language; a line break presses Enter. |
 | `close(window)` | Asks a window to close and returns whether it was gone 0.15 s later. Written by the organism on 15 Nov 2026. |
 | `records(path=None)` | Reads the headings of its journals. Written by the organism on 15 Nov 2026. |
-| `speak(text, voice='')` | Speaks English on the default output. `voice` is a reference WAV, or empty for the usual voice. An interruption stops playback, and the next `listen()` returns those words. |
+| `speak(text)` | Speaks English on the default output using `reference.wav` beside the Trident folder (raises `FileNotFoundError` if missing). An interruption stops playback, and the next `listen()` returns those words. |
 | `listen(seconds=60)` | Returns one English utterance. About 1.2 seconds of silence after speech starts ends it, or about 20 seconds of speech. The `seconds` limit ends the call even after speech has started. A few hundred milliseconds of silence does not end it. |
 
 Speech and hearing belong to the sighted mind, the same mind that sees the screen and uses the hands. The body does not start a second mind for the voice. One audio process serves `speak` and `listen`. The life starts it and ends it at rest. If `main.py` changes during the life, a successor loads before it takes the pipe, and a call during that load still uses the process that is already warm. The microphone and the speakers are the default devices.
@@ -523,7 +524,7 @@ words = body.listen()
 print(words)
 ```
 
-The usual voice comes from `.venv\voices\reference.wav`. With `body.speak(text, voice=path)` the voice is cloned from the WAV at `path` for that call. The next `body.speak(text)` uses the usual voice again.
+The voice always comes from `reference.wav` one folder above the Trident folder, beside `.env`. Replacing that file changes the voice on the next life; if it is missing, `speak()` raises `FileNotFoundError` immediately.
 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
@@ -1206,12 +1207,13 @@ From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest f
 
 ### 25 Dec 2026
 
-Before the audio process opens the default WASAPI input and output, it resets PortAudio, so a device list that Windows changed during the life is read again. In life `20261223_125916_14664` on 23 Dec 2026, the Windows audio routing changed during the life and PortAudio kept the old device list. The same uncommitted edit also picked VB-Cable by name. That part was tied to one task and stopped normal speaker and microphone use, so it was not kept. UNPROVEN: a live two-way voice run on the normal speakers and the Microphone Array. The present-tense size in this file is 603 lines.
+Hardcoded the speaking voice to `reference.wav` one folder above the Trident folder (beside `.env`, matching how `decide()` reads `.env`). Removed the `voice` argument on `speak()`, the `.venv\voices` directory creation in `_setup()`, and per-call voice switching in `_voice()`; `speak()` now raises `FileNotFoundError` immediately if `reference.wav` is missing. Earlier the same day, added the 2-line PortAudio reset (`sd._terminate()`, `sd._initialize()`) before opening default WASAPI devices (dropping the task-specific VB-Cable override from life `20261223_125916_14664`). UNPROVEN: a live voice run on the normal speakers and Microphone Array using `ROOT.parent / 'reference.wav'`. The present-tense size in this file is 600 lines.
 
 | Change | Before | Now |
 |---|---|---|
+| Reference voice | `.venv\voices\reference.wav` or optional `voice` argument to `speak()` | Always `ROOT.parent / 'reference.wav'` beside `.env`; fail-fast `FileNotFoundError` if missing |
 | Audio devices | Opened the default WASAPI devices with the device list PortAudio already had | Resets PortAudio, then opens the default WASAPI devices |
-| `main.py` size | 601 lines | 603 lines |
+| `main.py` size | 603 lines | 600 lines |
 
 ### 23 Dec 2026
 

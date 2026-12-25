@@ -24,7 +24,6 @@ def _setup():
             ('ggml-org/whisper-vad', 'c37ea01db919723597240467db0bae632603c373', 'ggml-silero-v6.3.0.bin'),
         ):
             urllib.request.urlretrieve(f'https://huggingface.co/{repo}/resolve/{revision}/{name}', models / name)
-        (env / 'voices').mkdir()
     raise SystemExit(subprocess.call([python, *sys.orig_argv[1:]]))
 
 if __name__ == '__main__': _setup()
@@ -256,10 +255,10 @@ def _serve(listener, respond, limit):
             reply = box.get_nowait() if not worker.is_alive() and not box.empty() else dict(error='the audio pipe was released')
             pipe.send_bytes(json.dumps(reply).encode())
 
-def speak(text, voice=''):
-    """Stream English speech using the default reference WAV or a WAV path in voice. An interruption stops playback and the next listen() returns the words."""
-    reference = Path(voice).resolve() if voice else ROOT / '.venv' / 'voices' / 'reference.wav'
-    _audio(text=text, voice=str(reference))
+def speak(text):
+    """Stream English speech using reference.wav beside the Trident folder. An interruption stops playback and the next listen() returns the words."""
+    if not (ROOT.parent / 'reference.wav').is_file(): raise FileNotFoundError(ROOT.parent / 'reference.wav')
+    _audio(text=text)
 def listen(seconds=60):
     """Return one spoken English utterance, or an empty string if no speech starts within that many seconds."""
     return _audio(seconds=seconds)
@@ -287,17 +286,15 @@ def _voice(heir=False):
     import crispasr, numpy as np, sounddevice as sd
     crispasr.set_gpu_backend('vulkan')
     vad = str(models / 'ggml-silero-v6.3.0.bin')
-    asr = tts = reference = None
+    asr = tts = None
 
-    def say(text, voice, play, ready):
-        nonlocal tts, reference
+    def say(text, play, ready):
+        nonlocal tts
         if tts is None:
             tts = crispasr.Session(str(models / 'chatterbox-nano-t3-q8_0.gguf'), backend='chatterbox-nano', use_gpu=True, n_threads=4)
             tts.set_codec_path(str(models / 'chatterbox-turbo-s3gen-q8_0.gguf'))
             tts.set_tts_steps(2)
-        if voice != reference:
-            tts.set_voice(voice)
-            reference = voice
+            tts.set_voice(str(ROOT.parent / 'reference.wav'))
         def chunk(pcm, final):
             positions = np.linspace(0, pcm.size - 1, pcm.size * 2)
             sound = np.interp(positions, np.arange(pcm.size), pcm).astype(np.float32)
@@ -305,7 +302,7 @@ def _voice(heir=False):
             ready.set()
         tts.synthesize_streaming(text, chunk)
 
-    def stream(text=None, voice=None, seconds=None):
+    def stream(text=None, seconds=None):
         frames, play, recent, utterance = queue.Queue(), deque(), deque(maxlen=5), []
         speaker, quiet, deadline = np.zeros(4800, np.float32), 0, None
         def duplex(mic, out, count, timing, status):
@@ -319,7 +316,7 @@ def _voice(heir=False):
         with sd.Stream(device=devices, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=duplex, extra_settings=(wasapi, wasapi)):
             if text is not None:
                 ready = threading.Event()
-                speech = mouth.submit(say, text, voice, play, ready)
+                speech = mouth.submit(say, text, play, ready)
                 speech.add_done_callback(lambda future: ready.set())
                 ready.wait()
             else: deadline = time.monotonic() + seconds
