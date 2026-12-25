@@ -581,7 +581,7 @@ def _voice(heir=False, heard=None, hotkey='', muted=False):
                         emitted = seg.feed(mic, bool(spans))
                         if seg.barge_in:
                             seg.barge_in = False
-                            if speaking.is_set() or play:
+                            if play_ready.is_set() and (speaking.is_set() or play):
                                 cut.set()
                                 play.clear()
                                 active_barge = True
