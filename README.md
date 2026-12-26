@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 426 lines of Python 3.11, Windows only, plus `helpers.py` (771 lines) with the voice stack and the fast voice reflex |
+| Body | `main.py`: 428 lines of Python 3.11, Windows only, plus `helpers.py` (805 lines) with the voice stack and the fast voice reflex |
 | Speech and hearing | `speak()` and `listen()` live in `helpers.py` since 25 Dec 2026 and are re-exported by `main.py`, so `from main import speak, listen` still works. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -539,8 +539,8 @@ Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of
 - That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The process publishes the address before its models have finished loading, so the first call can connect and wait.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
 - It uses the default WASAPI input and output. It resets PortAudio once when the audio process starts, and again only if opening the stream fails, so a device list that Windows changed is read again without tearing PortAudio down on every call. When the mic valve is open, the always-on ear holds the duplex WASAPI stream continuously (and `speak()` plays through it with an echo guard and a 15 s barge-in TTL); when the valve is closed, `speak()` opens a short output-only stream and `listen()` opens a one-shot duplex stream.
-- The audio process loads Parakeet and Chatterbox Nano T3 + Turbo S3Gen at startup. If `reference.wav` exists beside the Trident folder, it warms the voice eagerly before reporting ready; if `reference.wav` is missing on a fresh clone, the server stays alive for the ear and loads the voice lazily on the first `speak()` (which still raises `FileNotFoundError` if `reference.wav` is missing). Chatterbox makes the sound with 2 steps, a sentence or clause at a time: text longer than 80 characters is split at commas, semicolons, colons and spaced dashes. Chunks are resampled from 24 kHz to 48 kHz as one continuous stream, and playback starts once about 2 seconds of sound are queued or synthesis has finished, so a short first sentence is not followed by dead air. Microphone frames captured while the sound was being made are dropped before playback starts. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
-- Silero detects speech. If someone speaks over the organism, playback stops and the next `listen()` takes that utterance. About 1.2 seconds of silence after speech has started ends the utterance, or about 20 seconds of speech. The `seconds` limit ends the call even after speech has started. A few hundred milliseconds of silence does not. Parakeet TDT 0.6B v3 on the CPU turns the sound into English words.
+- The audio process loads Parakeet and Chatterbox Nano T3 + Turbo S3Gen at startup. If `reference.wav` exists beside the Trident folder, it warms the voice eagerly before reporting ready; if `reference.wav` is missing on a fresh clone, the server stays alive for the ear and loads the voice lazily on the first `speak()` (which still raises `FileNotFoundError` if `reference.wav` is missing). Chatterbox makes the sound with 2 steps, a sentence or clause at a time: text longer than 80 characters is split at commas, semicolons, colons and spaced dashes. Chunks are resampled from 24 kHz to 48 kHz through a stateful `soxr` HQ stream (`reference.wav` is also resampled with `soxr` HQ), and playback starts once about 0.7 seconds (70 blocks) of sound are queued or synthesis has finished, so a short first sentence is not followed by dead air. Microphone frames captured while the sound was being made are dropped before playback starts. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
+- Silero detects speech (pre-warmed once and cached in memory via `crispasr.vad_slices`). If someone speaks over the organism, playback stops and the next `listen()` takes that utterance. Continuous utterances longer than 10 seconds are assembled across chunk boundaries until a pause or timeout rather than truncating at the first chunk. About 1.2 seconds of silence after speech has started ends the utterance, or the `seconds` limit. The `seconds` limit ends the call even after speech has started. A few hundred milliseconds of silence does not. Parakeet TDT 0.6B v3 on the CPU turns the sound into English words.
 
 ## 6. Minds and topology
 
@@ -1211,6 +1211,10 @@ Older records stay in git:
 ## 20. Change log
 
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
+
+### 26 Dec 2026
+
+Fixed the model-independent voice bottlenecks found during the 26 Dec morning (~09:25–10:05 CET) 7-minute live Trident ↔ ChatGPT Android voice run (27 spoken phrases, 10 ChatGPT replies, 0 self-echo, working barge-in, webcam shutter diagnosis, intentional `reflex('off')`, and live self-repair + apology, which ran right after `ee14dc0`). Replaced per-frame `crispasr.vad_segments` with pre-warmed cached `crispasr.vad_slices` (eliminating 4,882 Silero VAD reloads/session), added multi-chunk `listen()` assembly (`_ChunkAssembler`) so >10 s utterances no longer truncate at the first chunk, upgraded both 48→24 kHz reference loading and stateful 24→48 kHz streaming playback from `np.interp` to `soxr==1.2.0` HQ (added to `_setup()` in `main.py`), lowered playback prebuffer from 200 blocks (2.0 s) to 70 blocks (0.7 s), removed `CRISPASR_CHATTERBOX_FORCE_GPU=1` (using CrispASR's safe hybrid default), split CPU threads 2/3 (`parakeet` 2, `chatterbox-nano` 3), and restored the `try/except` crash guard in `Life.waking()`. Verified silently on EB-W with zero live speaker/mic audio; live speaker/mic re-test is pending. `main.py` is 428 lines and `helpers.py` is 805 lines.
 
 ### 26 Dec 2026
 

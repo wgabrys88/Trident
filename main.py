@@ -15,7 +15,7 @@ def _setup():
     if not env.exists():
         import venv
         venv.create(env, with_pip=True)
-        subprocess.check_call([python, '-m', 'pip', 'install', 'Pillow==13.0.0', 'numpy==2.4.6', 'sounddevice==0.5.6',
+        subprocess.check_call([python, '-m', 'pip', 'install', 'Pillow==13.0.0', 'numpy==2.4.6', 'sounddevice==0.5.6', 'soxr==1.2.0',
                                'https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-0.8.61%2Bvulkan-py3-none-win_amd64.whl'])
         models = env / 'models'
         models.mkdir()
@@ -362,12 +362,14 @@ class Life:
     def waking(self, name, asked):
         views, images, memory, new = [], [], self.work / 'memory.png', name not in self.shown
         for item in asked.get('see') or ():
-            if isinstance(item, str) and item != 'screen': view = dict(image=str(self.work / item))
-            else:
-                self.looks += 1
-                region = screen() if item == 'screen' else tuple(item)
-                view = dict(image=capture(self.folder / f'{self.looks}.png', region), **dict(zip(('left', 'top', 'width', 'height'), region)))
-            images += _attach(view['image'])
+            try:
+                if isinstance(item, str) and item != 'screen': view = dict(image=str(self.work / item))
+                else:
+                    self.looks += 1
+                    region = screen() if item == 'screen' else tuple(item)
+                    view = dict(image=capture(self.folder / f'{self.looks}.png', region), **dict(zip(('left', 'top', 'width', 'height'), region)))
+                images += _attach(view['image'])
+            except Exception as failure: view = dict(asked=item, failed=repr(failure))
             views.append(view)
         if memory.is_file() and memory.stat().st_mtime > self.shown.get(name, 0):
             self.shown[name] = memory.stat().st_mtime

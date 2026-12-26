@@ -28,14 +28,14 @@ def _devices(hostapis, query):
 def _out_device(hostapis):
     return next(host for host in hostapis if 'WASAPI' in host['name'])['default_output_device']
 def _reference():
-    import numpy as np
+    import numpy as np, soxr
     with wave.open(str(ROOT.parent / 'reference.wav')) as clip:
         channels, width, rate = clip.getnchannels(), clip.getsampwidth(), clip.getframerate()
         pcm = np.frombuffer(clip.readframes(clip.getnframes()), '<i2').astype(np.float32) / 32768
     if width != 2: raise ValueError(f'reference.wav must be 16-bit PCM, not {width * 8}-bit')
     pcm = pcm.reshape(-1, channels).mean(axis=1)
     if rate != 24000 and pcm.size > 1:
-        pcm = np.interp(np.arange(round(pcm.size * 24000 / rate)) * (rate / 24000), np.arange(pcm.size), pcm)
+        pcm = soxr.resample(pcm, rate, 24000, quality='HQ')
     return np.ascontiguousarray(pcm[:240_000], dtype=np.float32)
 def _phrases(text, limit=80):
     phrases = []
@@ -136,6 +136,23 @@ class _EarSegmenter:
         self.utterance.clear()
         self.quiet = 0
         self.barge_in = False
+
+class _ChunkAssembler:
+    """Joins multi-chunk utterances from _EarSegmenter until a 'pause' (or flush)."""
+    def __init__(self):
+        self.parts = []
+    def push(self, words, kind):
+        text = ' '.join(str(words or '').split()).strip()
+        if text: self.parts.append(text)
+        if kind == 'pause':
+            full = ' '.join(self.parts).strip()
+            self.parts.clear()
+            return full, True
+        return '', False
+    def flush(self):
+        full = ' '.join(self.parts).strip()
+        self.parts.clear()
+        return full
 
 OWN = re.compile(r'^\[\d\d:\d\d:\d\d\] \[trident-fast\]')
 FAST_SYSTEM = (
@@ -352,8 +369,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     _publish(address)
     models = ROOT / '.venv' / 'models'
     os.environ['CRISPASR_CACHE_DIR'] = str(models)
-    os.environ['CRISPASR_CHATTERBOX_FORCE_GPU'] = '1'
-    import crispasr, numpy as np, sounddevice as sd
+    import crispasr, numpy as np, sounddevice as sd, soxr
     crispasr.set_gpu_backend('vulkan')
     vad = str(models / 'ggml-silero-v6.3.0.bin')
     asr = tts = None
@@ -365,6 +381,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     speak_lock = threading.Lock()
     play, barge_queue, cond = deque(), deque(), threading.Condition()
     ear_seq, last_heard, barge_waiting, speak_ended_at = 0, '', False, 0.0
+    ear_chunks = _ChunkAssembler()
     barge_ttl = 15.0
     hotkey_spec, hotkey_stop = '', None
 
@@ -403,46 +420,57 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         while barge_queue and barge_queue[0][0] < cutoff: barge_queue.popleft()
         return barge_queue.popleft()[1] if barge_queue else ''
 
+    def has_vad_speech(pcm, threshold):
+        return bool(crispasr.vad_slices(pcm, vad, sample_rate=16000, threshold=threshold, min_speech_ms=120, min_silence_ms=120, speech_pad_ms=0, n_threads=1))
+
     def say(text, queue_out, ready, abort):
-        tail, last = np.zeros(0, np.float32), None
+        tail = np.zeros(0, np.float32)
+        resampler = soxr.ResampleStream(24000, 48000, 1, dtype='float32', quality='HQ')
         def emit(sound):
             nonlocal tail
             if abort.is_set(): return
+            sound = np.asarray(sound, np.float32).reshape(-1)
+            if not sound.size: return
             sound = np.concatenate((tail, sound))
             whole = sound.size // 480 * 480
             if whole:
                 queue_out.extend(sound[:whole].reshape(-1, 480))
-                if len(queue_out) >= 200: ready.set()
+                if len(queue_out) >= 70: ready.set()
             tail = sound[whole:]
         def chunk(pcm, final):
-            nonlocal last
             if abort.is_set(): return
             pcm = np.asarray(pcm, np.float32).reshape(-1)
             if not pcm.size: return
-            if last is None: source, start = pcm, 0.0
-            else: source, start = np.concatenate(([last], pcm)), 0.5
-            positions = np.arange(start, source.size - 1 + 1e-9, 0.5)
-            emit(np.interp(positions, np.arange(source.size), source).astype(np.float32))
-            last = float(pcm[-1])
+            emit(resampler.resample_chunk(pcm, last=False))
         for phrase in _phrases(text):
             if abort.is_set(): break
             tts.synthesize_streaming(phrase, chunk)
+        if not abort.is_set():
+            emit(resampler.resample_chunk(np.zeros(0, np.float32), last=True))
         if tail.size and not abort.is_set(): queue_out.append(np.pad(tail, (0, 480 - tail.size)))
         ready.set()
 
-    def transcribe_pcm(pcm, is_barge=False):
-        nonlocal ear_seq, last_heard, barge_waiting
+    def transcribe_once(pcm):
         words = ' '.join(part.text.strip() for part in asr.transcribe(pcm, sample_rate=16000, language='en')).strip()
         if words and heard_path is not None: _append_heard(heard_path, words)
+        return words
+
+    def transcribe_pcm(pcm, is_barge=False, kind='pause'):
+        nonlocal ear_seq, last_heard, barge_waiting
+        words = transcribe_once(pcm)
         with cond:
+            full, done = ear_chunks.push(words, kind)
+            if not done:
+                cond.notify_all()
+                return ''
             if is_barge:
                 barge_waiting = False
-                if words: barge_queue.append((time.monotonic(), words))
-            if words:
+                if full: barge_queue.append((time.monotonic(), full))
+            if full:
                 ear_seq += 1
-                last_heard = words
+                last_heard = full
             cond.notify_all()
-        return words
+        return full
 
     def open_duplex(callback):
         def opened():
@@ -509,8 +537,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                             has_speech = False
                         else:
                             vad_thresh = 0.7 if playback_active else 0.45
-                            spans = crispasr.vad_segments(np.concatenate((*seg.recent, mic)), vad, sample_rate=16000, threshold=vad_thresh, min_speech_ms=120, min_silence_ms=120)
-                            has_speech = bool(spans)
+                            has_speech = has_vad_speech(np.concatenate((*seg.recent, mic)), vad_thresh)
                         emitted = seg.feed(mic, has_speech)
                         if seg.barge_in:
                             seg.barge_in = False
@@ -520,9 +547,9 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                                 active_barge = True
                                 with cond: barge_waiting = True
                         if emitted is not None:
-                            pcm, _ = emitted
-                            ear_asr.submit(transcribe_pcm, pcm, active_barge)
-                            active_barge = False
+                            pcm, kind = emitted
+                            ear_asr.submit(transcribe_pcm, pcm, active_barge, kind)
+                            if kind == 'pause': active_barge = False
             except Exception as error:
                 sys.stderr.write(f'[mic] ear stream failed: {type(error).__name__}: {error}\n')
                 sys.stderr.flush()
@@ -549,7 +576,10 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             local_play.clear()
 
     def one_shot_listen(seconds, stop):
-        frames, seg, deadline = queue.Queue(), _EarSegmenter(), time.monotonic() + seconds
+        frames, seg, chunks, deadline = queue.Queue(), _EarSegmenter(), _ChunkAssembler(), time.monotonic() + seconds
+        def finish():
+            if seg.utterance: chunks.push(transcribe_once(np.concatenate(seg.utterance)), 'chunk')
+            return chunks.flush()
         def duplex(mic, out, count, timing, status):
             out.fill(0)
             frames.put(mic.mean(axis=1))
@@ -561,15 +591,18 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                     except queue.Empty: got = None; break
                 if got is None:
                     if _ended(bool(seg.utterance), (seg.quiet + 5) * 0.1, len(seg.utterance) * 0.1, time.monotonic(), deadline):
-                        return transcribe_pcm(np.concatenate(seg.utterance)) if seg.utterance else ''
+                        return finish()
                     continue
                 mic = np.concatenate(got).reshape(-1, 3).mean(axis=1)
-                spans = crispasr.vad_segments(np.concatenate((*seg.recent, mic)), vad, sample_rate=16000, threshold=0.45, min_speech_ms=120, min_silence_ms=120)
-                emitted = seg.feed(mic, bool(spans))
-                if emitted is not None: return transcribe_pcm(emitted[0])
+                has_speech = has_vad_speech(np.concatenate((*seg.recent, mic)), 0.45)
+                emitted = seg.feed(mic, has_speech)
+                if emitted is not None:
+                    pcm, kind = emitted
+                    full, done = chunks.push(transcribe_once(pcm), kind)
+                    if done: return full
                 if time.monotonic() >= deadline:
-                    return transcribe_pcm(np.concatenate(seg.utterance)) if seg.utterance else ''
-        return ''
+                    return finish()
+        return finish()
 
     def load_tts_voice():
         nonlocal tts_ready
@@ -581,8 +614,9 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         tts_ready = True
     def load():
         nonlocal asr, tts
-        asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=4)
-        tts = crispasr.Session(str(models / 'chatterbox-nano-t3-q8_0.gguf'), backend='chatterbox-nano', use_gpu=True, n_threads=4)
+        has_vad_speech(np.zeros(1600, np.float32), 0.45)
+        asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=2)
+        tts = crispasr.Session(str(models / 'chatterbox-nano-t3-q8_0.gguf'), backend='chatterbox-nano', use_gpu=True, n_threads=3)
         tts.set_codec_path(str(models / 'chatterbox-turbo-s3gen-q8_0.gguf'))
         tts.set_tts_steps(2)
         if (ROOT.parent / 'reference.wav').is_file(): load_tts_voice()
@@ -690,17 +724,17 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             barge = pop_fresh_barge()
             if barge: return dict(text=barge)
             if barge_waiting:
-                cond.wait_for(lambda: bool(barge_queue) or not barge_waiting or (stop is not None and stop.is_set()), timeout=min(seconds, 15))
+                cond.wait_for(lambda: bool(barge_queue) or not barge_waiting or (stop is not None and stop.is_set()), timeout=min(seconds, 30))
                 barge = pop_fresh_barge()
                 if barge: return dict(text=barge)
             if valve.is_set():
                 start_seq, deadline = ear_seq, time.monotonic() + seconds
                 while ear_seq == start_seq and valve.is_set() and not (stop is not None and stop.is_set()):
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0: return dict(text='')
+                    if remaining <= 0: return dict(text=ear_chunks.flush())
                     cond.wait(timeout=min(0.2, remaining))
                 if ear_seq > start_seq: return dict(text=last_heard)
-                return dict(text='')
+                return dict(text=ear_chunks.flush())
         return dict(text=one_shot_listen(seconds, stop))
 
     _arm(load, publish)
