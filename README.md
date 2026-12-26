@@ -164,7 +164,7 @@ Jarvis\                          any parent folder
   reference.wav                  the speaking voice (16-bit PCM WAV)     never committed
   Trident\                       the clone; also the default workspace
     main.py                      the body (427 lines)
-    helpers.py                   warm voice server & fast reflex (1009 lines)
+    helpers.py                   warm voice server & fast reflex (1,009 lines)
     README.md                    this file
     .gitignore                   ignores everything except the four tracked files
     .venv\                       Python 3.11 and its packages            never committed
@@ -287,8 +287,8 @@ flowchart TB
   heartbeat --> journal
   pipe --- ear
   pipe --- mouth
-  ear -->|"append + heard_event"| heard
-  ear -->|"0 ms wake"| reflex
+  ear -->|"append"| heard
+  ear -->|"0 ms heard_event wake"| reflex
   heard -.->|"read context"| reflex
   reflex -->|"stream phrases"| mouth
   ear <-->|"WASAPI duplex + echo cancel"| sound
@@ -370,8 +370,8 @@ stateDiagram-v2
   "mind": "trident",
   "note": "words from whoever asked for this turn",
   "views": [
-    {"image": "<workspace>\evidence\<life>\1.png", "left": 0, "top": 0, "width": 1920, "height": 1080},
-    {"image": "<workspace>\memory.png", "memory": true, "kept": "<workspace>\evidence\<life>\memory_230111.png"}
+    {"image": "<workspace>\\evidence\\<life>\\1.png", "left": 0, "top": 0, "width": 1920, "height": 1080},
+    {"image": "<workspace>\\memory.png", "memory": true, "kept": "<workspace>\\evidence\\<life>\\memory_230111.png"}
   ],
   "minds": {"trident": "working"},
   "owner_said": "the owner's sentence, in the first prompt of the life only"
@@ -567,7 +567,7 @@ Verified against `helpers.py` and proven live on open speakers on 26 Dec 2026 ([
 - **Reference voice:** `..\reference.wav` beside `..\.env`. Loaded as 16-bit PCM, mixed to mono, resampled to 24 kHz with `soxr` HQ, truncated to at most 10 s (240,000 samples), and passed to Pocket-TTS via `set_voice_samples()`. If present at startup, the warm server loads and warms it eagerly (silent `Ready.`) before reporting ready; if absent on a fresh clone, the ear still starts and `speak()` raises `FileNotFoundError`. Because `load_tts_voice()` caches `tts_ready` under `voice_lock`, replacing `reference.wav` takes effect when the warm voice server is restarted.
 - **Warm server lifecycle:** `helpers.py` runs as a detached warm server on `\\.\pipe\Trident-audio-<pid>` and atomically writes that address to `.venv\audio.pipe` before models finish loading. Before the first turn, `Life.live()` calls `ensure_voice(heard=self.heard, hotkey=..., muted=..., reflex=True)`, prints `Voice ready. Starting Trident.`, and speaks those words if `..\reference.wav` exists. On rest, `Life.live()` calls `reflex('off')` and leaves the warm server running so the next life attaches immediately with zero API calls during rest.
 - **Multi-workspace (`--work`) sharing:** `ensure_voice()` serializes cold starts with an OS byte-range lock on `.venv\voice.start.lock`, and `_voice()` holds `.venv\voice.server.lock` for its lifetime so a second server exits immediately without publishing. `_serve()` accepts every pipe client at once on its own thread (preventing Windows' 20 s pipe connect timeout) and executes requests one at a time behind a lock with per-call bounds (120 s for `speak`, 10 s for `config`/`reflex`/`valve`, up to 90 s for `listen`). Broken, empty or malformed clients are dropped without stopping the server. Shared server state (`heard_path`, hotkey, valve, reflex) is guarded by `state_lock`; the server keeps one `heard_path` (the life that last sent `config`).
-- **Models & CPU/GPU split:** `load()` sets `crispasr.set_gpu_backend('vulkan')`, pre-warms Silero VAD v6.3.0 (`ggml-silero-v6.3.0.bin` via `crispasr.vad_slices`, CPU, `n_threads=1`), loads Parakeet TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-q8_0.gguf`, CPU, `n_threads=2`) with `set_hotwords('Trident, Grok, Parakeet')`, and loads Pocket-TTS English (`pocket-tts-english-f16.gguf`, Vulkan GPU, `n_threads=3`).
+- **Models & CPU/GPU split:** `_voice()` sets `crispasr.set_gpu_backend('vulkan')`; `load()` pre-warms Silero VAD v6.3.0 (`ggml-silero-v6.3.0.bin` via `crispasr.vad_slices`, CPU, `n_threads=1`), loads Parakeet TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-q8_0.gguf`, CPU, `n_threads=2`) with `set_hotwords('Trident, Grok, Parakeet')`, and loads Pocket-TTS English (`pocket-tts-english-f16.gguf`, Vulkan GPU, `n_threads=3`).
 - **WASAPI, echo cancellation & barge-in:** Uses default WASAPI input and output at 48 kHz (480-sample / 10 ms blocks). Resets PortAudio once on server startup and again only if opening a stream fails. When the mic valve is open, `ear_loop()` holds a continuous duplex stream; during playback it cancels speaker echo via cross-correlation (`mic - gain * echo`), raises the energy floor (`0.06` vs `0.04`) and Silero VAD threshold (`0.7` vs `0.45`), and enforces a `0.45 s` post-speech tail guard (`speak_ended_at`). If outside speech crosses VAD during playback, `cut.set()` stops both playback and active SSE streaming, clears the play queue, and buffers the barge-in utterance for `listen()` (15 s TTL, cleared on a new `speak()`). When the mic valve is closed, `speak()` opens an output-only stream and `listen()` opens a one-shot duplex stream.
 - **Segmentation & ASR:** `_EarSegmenter` processes 0.1 s 16 kHz frames with a **0.6 s** end-of-speech pause (`pause_frames=6`) and splits continuous speech at 10–12 s dips (`soft_frames=100`, `hard_frames=120`, 0.3 s overlap), which `_ChunkAssembler` joins until a pause or flush.
 - **Speech normalization & streaming playback:** `_normalize_speech()` strips markdown, turns links into site names, expands `%` ("percent"), `&` ("and") and version numbers (`v0.8.61` -> "version 0 point 8 point 61"). `_phrases()` keeps the opening clause snappy (up to 80 chars) and later clauses up to 140 chars. Pocket-TTS streams 24 kHz PCM through a stateful `soxr` HQ resampler to 48 kHz; playback begins once 70 blocks (~0.7 s) are queued or synthesis completes.
@@ -875,7 +875,7 @@ Measured across the six lives: 6 prompts, 0 subagents, 0 Jev calls, 387 tool cal
 | F4 | Memory came back wrong and in mixed frames: misread digits, window pixels against screen pixels. | One frame now. No confusion found (INFERRED, not searched exhaustively). |
 | F5 | Two lives died on a provider error and left nothing. | NOT-EXERCISED. The body still ends a life on a JSON-RPC error. |
 | F6 | Nothing accumulated except a coordinate map and two helpers. | Three helpers and a memory manual (15 Nov); emergent behavioral self-regulation without code edits (26 Dec). |
-| F7 | The prompt was 9.7 KB, about 7.8 KB of it rules. | About 6 KB, with the task rules gone. |
+| F7 | The prompt was 9.7 KB, about 7.8 KB of it rules. | About 6 KB on 15 Nov (~8.4 KB now with 24 helper docstrings and the hearing paragraph), with the task rules gone. |
 
 ### 11.4 What documents did to the organism
 
@@ -900,7 +900,7 @@ Three live runs on 26 Dec 2026 on a single Windows laptop (open speakers and bui
 
 - **Autonomous cognitive self-regulation (`23:01:40`–`23:03:08`):** After inspecting `helpers.py` and `heard.txt`, the slow brain recognized that two speakers inside its own body (itself and the fast reflex) could collide on the floor. It deliberately executed `body.reflex('off')` to claim sole floor control, detected that an already-streaming Luna reply (`23:01:58`, about migrating birds) had beaten the switch under `speak_lock`, and gracefully adopted Luna's bird topic instead of fighting it.
 - **Unscripted silence-to-vision initiative (`23:08:36`–`23:08:47`):** After 50 seconds of dead silence when `body.listen(50)` returned empty (`''`), with zero code telling it what to do on silence, Trident treated silence as an information signal, pivoted from hearing to vision (`capture()`), read an asynchronous reply from another AI assistant on the desktop, wrote `talk_so_far.md`, and broke the room's silence with a pointed question.
-- **Cross-agent desktop collaboration & conversational courtesy (`23:06:33`–`23:12:46`):** Restored a minimized desktop chat window, located its input box with `locate()` (`present: 0.8`, `confidence: 0.43`), messaged another AI assistant, read its mission off the screen, and held back its planned one-line report-back twice rather than talking over a cut-off human sentence — then immediately obeyed the owner's stop order, wrote `won.md`, spoke goodbye, and rested cleanly.
+- **Cross-agent desktop collaboration & conversational courtesy (`23:06:33`–`23:12:46`):** Restored a minimized desktop chat window, located its input box with `locate()` (`present: 0.8`, `confidence: 0.43`), messaged another AI assistant, read its mission off the screen, and planned its one-line report-back three times (first waiting for room answers, then twice holding back to let a cut-off human sentence finish) before immediately obeying the owner's stop order, writing `won.md`, speaking goodbye, and resting cleanly.
 - **Brain-only pacing felt natural in a 3-way room:** Turning off the fast reflex was self-regulation, not a bug. In a 3-way room where another voice fills airtime and pauses correspond to real screen/file work, brain-only pacing felt natural; in a quiet 1:1 call or rapid X Space, the fast reflex remains valuable — pointing toward an adaptive gearshift owned by the organism ([section 17](#17-ideas-for-what-comes-next)).
 
 ## 12. Known weak points
@@ -1235,8 +1235,8 @@ timeline
   15 Nov : Five error-free desktop lives
   2 Dec : Docs removed, rebirth added, README written
   22 Dec : Body gains speech and hearing
-  25 Dec : Voice stack moves to helpers.py; warm server + Jev/Luna reflex
-  26 Dec : Pocket-TTS Vulkan, SSE streaming, live 2-party & 3-way organism wins
+  25 Dec : Voice stack moves to helpers.py, warm server and Jev/Luna reflex
+  26 Dec : Pocket-TTS Vulkan, SSE streaming, live 2-party and 3-way organism wins
 ```
 
 | When | What happened |
