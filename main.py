@@ -292,6 +292,8 @@ class Life:
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
         for pipe in (self.agent.stdout, self.agent.stderr): threading.Thread(target=self.listen, args=(pipe,), daemon=True).start()
         ensure_voice(heard=self.heard, hotkey=self.mic_hotkey, muted=self.mic_muted, reflex=True)
+        print('Voice ready. Starting Trident.', flush=True)
+        if (ROOT.parent / 'reference.wav').exists(): speak('Voice ready. Starting Trident.')
         try:
             self.step('body', self.birth())
             while True:

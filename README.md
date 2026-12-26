@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 424 lines of Python 3.11, Windows only, plus `helpers.py` (771 lines) with the voice stack and the fast voice reflex |
+| Body | `main.py`: 426 lines of Python 3.11, Windows only, plus `helpers.py` (771 lines) with the voice stack and the fast voice reflex |
 | Speech and hearing | `speak()` and `listen()` live in `helpers.py` since 25 Dec 2026 and are re-exported by `main.py`, so `from main import speak, listen` still works. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -534,7 +534,7 @@ The voice always comes from `reference.wav` one folder above the Trident folder,
 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
-- The voice stack lives in `helpers.py`. `python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]` runs the warm server on its own (`--heard` defaults to `heard.txt` beside `helpers.py`, with the reflex OFF until enabled). Before the first turn the life calls `ensure_voice(heard=self.heard, hotkey=..., muted=..., reflex=True)`: if a server already answers on `.venv\audio.pipe` it attaches and sends a `config` update (switching `heard.txt`, hotkey, mute and reflex state for this life), otherwise it starts one detached and logs startup stderr to `.venv\voice.err.log`. Rest calls `reflex('off')` and leaves the warm server running so the next life attaches immediately with zero API calls during rest.
+- The voice stack lives in `helpers.py`. `python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]` runs the warm server on its own (`--heard` defaults to `heard.txt` beside `helpers.py`, with the reflex OFF until enabled). Before the first turn the life calls `ensure_voice(heard=self.heard, hotkey=..., muted=..., reflex=True)`: if a server already answers on `.venv\audio.pipe` it attaches and sends a `config` update (switching `heard.txt`, hotkey, mute and reflex state for this life), otherwise it starts one detached and logs startup stderr to `.venv\voice.err.log`. As soon as the voice server is ready, and before the first turn, the life prints `Voice ready. Starting Trident.` and, if `reference.wav` exists beside the Trident folder, says the same words aloud with `speak()` (skipped on a fresh clone without `reference.wav`), so the owner hears that the voice is ready without reading the console. Rest calls `reflex('off')` and leaves the warm server running so the next life attaches immediately with zero API calls during rest.
 - The non-blocking fast voice reflex runs in a background `reflex_loop()` thread inside `_voice()` (backed by `_EarGate`, `_mind()` for `.md` sync and `_fast()` for GPT-6 Luna over OpenRouter REST). Jev makes a binary choice (`ignore` vs `answer`, plus `addressed` and `unfinished` hold) with no `deep` route and no wake hook. On `answer`, GPT-6 Luna speaks aloud through the server's shared `speak_now()` helper under `speak_lock` (so Luna and full Trident never collide on audio playback and barge-in works identically for both) and appends `[trident-fast]` to `heard.txt`. `body.reflex('on' | 'off' | 'status')` toggles or queries it from any turn. Live binary Jev + Luna routing (8/8) and silent warm-server `reflex` lifecycle were verified on 25 Dec 2026; live speaker/mic playback is UNPROVEN.
 - That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The process publishes the address before its models have finished loading, so the first call can connect and wait.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
@@ -1211,6 +1211,10 @@ Older records stay in git:
 ## 20. Change log
 
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
+
+### 26 Dec 2026
+
+Added a startup cue right after `ensure_voice(heard=self.heard, hotkey=self.mic_hotkey, muted=self.mic_muted, reflex=True)` in `Life.live()`: the life prints `Voice ready. Starting Trident.` with `flush=True` and, when `reference.wav` exists one folder above the Trident folder, speaks the same words with `speak()` before `self.birth()`. A fresh clone without `reference.wav` skips the spoken cue and starts as before. `speak()` does not write to `heard.txt`, and with `--mic-muted` the mic valve is closed, so the cue is not transcribed; it plays through the output-only stream while muted. UNPROVEN: the spoken cue heard live. `main.py` is 426 lines and `helpers.py` is 771 lines.
 
 ### 25 Dec 2026
 
