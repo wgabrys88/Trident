@@ -423,33 +423,71 @@ def reflex(state='status'):
 def _publish(address, path=None):
     target = Path(path) if path else ROOT / '.venv' / 'audio.pipe'
     target.parent.mkdir(exist_ok=True)
-    target.write_text(address, encoding='utf-8')
+    temp = target.with_name(target.name + '.tmp')
+    temp.write_text(address, encoding='utf-8')
+    os.replace(temp, target)
+def _lock_file(name, wait):
+    """Take an OS byte-range lock on .venv/<name> (released by Windows if the holder dies). Returns the open handle, or None if busy and not wait."""
+    import msvcrt
+    path = ROOT / '.venv' / name
+    path.parent.mkdir(exist_ok=True)
+    handle = open(path, 'a+b')
+    while True:
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return handle
+        except OSError:
+            if not wait:
+                handle.close()
+                return None
+            time.sleep(0.05)
+def _unlock_file(handle):
+    import msvcrt
+    try:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        handle.close()
 def _arm(load, publish):
     load()
     publish()
 def _serve(listener, respond, limit):
+    """Accept every client at once (a Windows pipe client gives up connecting after 20 s) and answer requests one at a time."""
+    one_at_a_time = threading.Lock()
+    def answer(pipe):
+        try:
+            with pipe:
+                try: request = json.loads(pipe.recv_bytes())
+                except (EOFError, OSError, ValueError): return
+                bound = limit(request) if callable(limit) else limit
+                box, stop = queue.Queue(1), threading.Event()
+                def run():
+                    ole32 = ctypes.windll.ole32
+                    ole32.CoInitializeEx(None, 0)
+                    try:
+                        box.put(respond(request, stop))
+                    except Exception as error:
+                        box.put(dict(error=f'{type(error).__name__}: {error}'))
+                    finally:
+                        ole32.CoUninitialize()
+                with one_at_a_time:
+                    worker = threading.Thread(target=run, daemon=True)
+                    worker.start()
+                    worker.join(bound)
+                    if worker.is_alive():
+                        stop.set()
+                        worker.join(5)
+                    reply = box.get_nowait() if not worker.is_alive() and not box.empty() else dict(error='the audio pipe was released')
+                try: pipe.send_bytes(json.dumps(reply).encode())
+                except (EOFError, OSError): pass
+        except Exception as error:
+            sys.stderr.write(f'[voice] client connection failed: {type(error).__name__}: {error}\n')
+            sys.stderr.flush()
     while True:
-        with listener.accept() as pipe:
-            request = json.loads(pipe.recv_bytes())
-            bound = limit(request) if callable(limit) else limit
-            box, stop = queue.Queue(1), threading.Event()
-            def run():
-                ole32 = ctypes.windll.ole32
-                ole32.CoInitializeEx(None, 0)
-                try:
-                    box.put(respond(request, stop))
-                except Exception as error:
-                    box.put(dict(error=f'{type(error).__name__}: {error}'))
-                finally:
-                    ole32.CoUninitialize()
-            worker = threading.Thread(target=run, daemon=True)
-            worker.start()
-            worker.join(bound)
-            if worker.is_alive():
-                stop.set()
-                worker.join(5)
-            reply = box.get_nowait() if not worker.is_alive() and not box.empty() else dict(error='the audio pipe was released')
-            pipe.send_bytes(json.dumps(reply).encode())
+        try: pipe = listener.accept()
+        except OSError: continue
+        threading.Thread(target=answer, args=(pipe,), daemon=True).start()
 
 def speak(text):
     """Stream English speech using reference.wav beside the Trident folder. An interruption stops playback and the next listen() returns the words."""
@@ -468,7 +506,13 @@ def _audio(**request):
         if 'error' in reply: raise RuntimeError(reply['error'])
         return reply['text']
 
+_server_lock = None
 def _voice(heard=None, hotkey='', muted=False, reflex=False):
+    """Run the one warm voice server. If another warm server already holds .venv/voice.server.lock, return at once without publishing."""
+    global _server_lock
+    if _server_lock is None:
+        _server_lock = _lock_file('voice.server.lock', wait=False)
+        if _server_lock is None: return
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing.connection import Listener
@@ -486,7 +530,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     stop_all, valve, reflex_on, cut, speaking, play_ready, heard_event = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
     if not muted: valve.set()
     if reflex: reflex_on.set()
-    speak_lock = threading.Lock()
+    speak_lock, voice_lock, state_lock = threading.Lock(), threading.Lock(), threading.Lock()
     play, barge_queue, cond = deque(), deque(), threading.Condition()
     ear_seq, last_heard, barge_waiting, speak_ended_at = 0, '', False, 0.0
     ear_chunks = _ChunkAssembler()
@@ -512,6 +556,8 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         return status
 
     def set_hotkey(spec):
+        with state_lock: _set_hotkey(spec)
+    def _set_hotkey(spec):
         nonlocal hotkey_spec, hotkey_stop
         spec = (spec or '').strip()
         if spec == hotkey_spec: return
@@ -570,7 +616,8 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
 
     def transcribe_once(pcm):
         words = ' '.join(part.text.strip() for part in asr.transcribe(pcm, sample_rate=16000, language='en')).strip()
-        if words and heard_path is not None: _append_heard(heard_path, words)
+        with state_lock: target = heard_path
+        if words and target is not None: _append_heard(target, words)
         return words
 
     def transcribe_pcm(pcm, is_barge=False, kind='pause'):
@@ -727,6 +774,11 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     def load_tts_voice():
         nonlocal tts_ready
         if tts_ready: return
+        with voice_lock:
+            if tts_ready: return
+            _load_tts_voice()
+    def _load_tts_voice():
+        nonlocal tts_ready
         if not (ROOT.parent / 'reference.wav').is_file():
             raise FileNotFoundError(ROOT.parent / 'reference.wav')
         tts.set_voice_samples(_reference(), 24000)
@@ -805,7 +857,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                 raise
         try:
             while not stop_all.is_set():
-                current = heard_path
+                with state_lock: current = heard_path
                 if not reflex_on.is_set() or current is None:
                     gate, gate_path = None, None
                     stop_all.wait(0.1)
@@ -830,19 +882,23 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         nonlocal heard_path
         if 'config' in request:
             cfg = request['config'] or {}
-            if 'heard' in cfg: heard_path = Path(cfg['heard']) if cfg['heard'] else None
-            if 'hotkey' in cfg and cfg['hotkey']: set_hotkey(cfg['hotkey'])
-            if 'muted' in cfg and cfg['muted'] is not None: set_valve('off' if cfg['muted'] else 'on')
-            elif 'valve' in cfg and cfg['valve']: set_valve(cfg['valve'])
-            if 'reflex' in cfg and cfg['reflex'] is not None:
-                val = cfg['reflex']
-                set_reflex(('on' if val else 'off') if isinstance(val, bool) else str(val))
-            return dict(text=json.dumps(dict(pid=os.getpid(), heard=str(heard_path) if heard_path else '',
-                                             valve='on' if valve.is_set() else 'off', reflex='on' if reflex_on.is_set() else 'off')))
+            with state_lock:
+                if 'heard' in cfg: heard_path = Path(cfg['heard']) if cfg['heard'] else None
+                if 'hotkey' in cfg and cfg['hotkey']: _set_hotkey(cfg['hotkey'])
+                if 'muted' in cfg and cfg['muted'] is not None: set_valve('off' if cfg['muted'] else 'on')
+                elif 'valve' in cfg and cfg['valve']: set_valve(cfg['valve'])
+                if 'reflex' in cfg and cfg['reflex'] is not None:
+                    val = cfg['reflex']
+                    set_reflex(('on' if val else 'off') if isinstance(val, bool) else str(val))
+                state = dict(pid=os.getpid(), heard=str(heard_path) if heard_path else '',
+                             valve='on' if valve.is_set() else 'off', reflex='on' if reflex_on.is_set() else 'off')
+            return dict(text=json.dumps(state))
         if 'reflex' in request:
-            return dict(text=set_reflex(request['reflex']) if request['reflex'] != 'status' else ('on' if reflex_on.is_set() else 'off'))
+            with state_lock:
+                return dict(text=set_reflex(request['reflex']) if request['reflex'] != 'status' else ('on' if reflex_on.is_set() else 'off'))
         if 'valve' in request:
-            return dict(text=set_valve(request['valve']) if request['valve'] != 'status' else ('on' if valve.is_set() else 'off'))
+            with state_lock:
+                return dict(text=set_valve(request['valve']) if request['valve'] != 'status' else ('on' if valve.is_set() else 'off'))
         if 'text' in request:
             speak_now(request['text'], stop)
             return dict(text='')
@@ -888,6 +944,18 @@ def ensure_voice(heard=None, hotkey='', muted=False, reflex=True):
         return False
     except Exception:
         pass
+    start_lock = _lock_file('voice.start.lock', wait=True)
+    try:
+        return _start_voice(heard, hotkey, muted, reflex, cfg)
+    finally:
+        _unlock_file(start_lock)
+
+def _start_voice(heard, hotkey, muted, reflex, cfg):
+    try:
+        _audio(config=cfg)
+        return False
+    except Exception:
+        pass
     code = f'import helpers; helpers._voice(heard={str(heard) if heard else None!r}, hotkey={str(hotkey)!r}, muted={bool(muted)!r}, reflex={bool(reflex)!r})'
     err_log = ROOT / '.venv' / 'voice.err.log'
     err_log.parent.mkdir(exist_ok=True)
@@ -915,6 +983,14 @@ def ensure_voice(heard=None, hotkey='', muted=False, reflex=True):
             except Exception:
                 pass
         if child.poll() is not None and not ready.is_set():
+            if child.returncode == 0:
+                while time.monotonic() < deadline:
+                    try:
+                        _audio(config=cfg)
+                        return False
+                    except Exception:
+                        time.sleep(0.2)
+                raise TimeoutError('the voice server did not become ready within 180 s')
             detail = ''
             try: detail = err_log.read_text(encoding='utf-8', errors='replace').strip()[-1000:]
             except OSError: pass
