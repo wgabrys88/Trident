@@ -21,8 +21,7 @@ def _setup():
         models.mkdir()
         for repo, revision, name in (
             ('cstr/parakeet-tdt-0.6b-v3-GGUF', 'dff69b0e675921ffd5a6133f5fbe2aac690d3ec3', 'parakeet-tdt-0.6b-v3-q8_0.gguf'),
-            ('cstr/chatterbox-nano-GGUF', 'e974b29a5aa94ddf1ea8653e79e1601fecb8ba16', 'chatterbox-nano-t3-q8_0.gguf'),
-            ('cstr/chatterbox-turbo-GGUF', 'b544cf8b49504d880640864a757b3ff3e4421a42', 'chatterbox-turbo-s3gen-q8_0.gguf'),
+            ('cstr/pocket-tts-GGUF', 'd10681033bba2211a03e65a741a7951462b04252', 'pocket-tts-english-f16.gguf'),
             ('ggml-org/whisper-vad', 'c37ea01db919723597240467db0bae632603c373', 'ggml-silero-v6.3.0.bin'),
         ):
             urllib.request.urlretrieve(f'https://huggingface.co/{repo}/resolve/{revision}/{name}', models / name)

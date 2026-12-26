@@ -9,7 +9,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 
 | | |
 |---|---|
-| Body | `main.py`: 428 lines of Python 3.11, Windows only, plus `helpers.py` (805 lines) with the voice stack and the fast voice reflex |
+| Body | `main.py`: 427 lines of Python 3.11, Windows only, plus `helpers.py` (816 lines) with the voice stack and the fast voice reflex |
 | Speech and hearing | `speak()` and `listen()` live in `helpers.py` since 25 Dec 2026 and are re-exported by `main.py`, so `from main import speak, listen` still works. |
 | Minds | Cursor agent sessions, driven by the body over ACP |
 | Second mind | Jev (`typesafe/jev-1.14` on OpenRouter): typed decisions in about 0.1 s |
@@ -146,7 +146,7 @@ A clone alone does not run. Checked on 16 Nov 2026:
 | A Cursor plan that offers the model | The default is `grok-4.7-medium-fast`. |
 | An OpenRouter key | Alone in the file `.env`, one folder above the Trident folder. `decide()` sends the whole file as the key, so write no `NAME=` in it. |
 | A reference voice | `reference.wav`, one folder above the Trident folder beside `.env`. `speak()` always clones this file and raises `FileNotFoundError` if it is missing. |
-| Speech and hearing (checked 22 Dec 2026) | The Python 3.11 in `.venv` has Pillow, CrispASR `0.8.61+vulkan`, NumPy and sounddevice. The sound devices use WASAPI at 48 kHz. Chatterbox uses Vulkan. |
+| Speech and hearing (checked 22 Dec 2026) | The Python 3.11 in `.venv` has Pillow, CrispASR `0.8.61+vulkan`, NumPy and sounddevice. The sound devices use WASAPI at 48 kHz. Pocket-TTS uses Vulkan. |
 
 How the first login was placed in `agent\config` is not recorded (NOT ESTABLISHED). INFERRED from the code: start Cursor's agent once with the environment variable `CURSOR_CONFIG_DIR` set to `<Trident folder>\agent\config` and sign in.
 
@@ -166,7 +166,7 @@ Jarvis\                  any folder
     README.md            this file
     .gitignore           ignores everything except the four tracked files
     .venv\               Python and its packages                    never committed
-      models\            Parakeet, Silero and Chatterbox            never committed
+      models\            Parakeet, Silero and Pocket-TTS            never committed
     agent\               Cursor login and data                      never committed
     memory.png           appears when the organism draws it         never committed
     life_<id>.md         one journal per life                       never committed
@@ -181,7 +181,7 @@ From the Trident folder, with 64-bit Python 3.11, the same command serves for th
 python -B -u -X utf8 .\main.py
 ```
 
-If `.venv` is absent, the body makes it beside `main.py`, installs Pillow and the sound packages and downloads the four models. An existing `.venv` is used as it stands. The owner supplies the voice as `reference.wav` one folder above the Trident folder, beside `.env`.
+If `.venv` is absent, the body makes it beside `main.py`, installs Pillow and the sound packages and downloads the three models. An existing `.venv` is used as it stands. The owner supplies the voice as `reference.wav` one folder above the Trident folder, beside `.env`.
 
 For speech and hearing, the Python that starts the life needs the sound packages too. On the machine of 22 Dec 2026 this is how a life starts from the Trident folder.
 
@@ -530,7 +530,7 @@ words = body.listen()
 print(words)
 ```
 
-The voice always comes from `reference.wav` one folder above the Trident folder, beside `.env`. Replacing that file changes the voice on the next life; if it is missing, `speak()` raises `FileNotFoundError` immediately. The audio process reads it as 16-bit PCM, mixes it to mono, resamples it to 24 kHz and uses at most its first 10 seconds, because Chatterbox rejects 48 kHz and gains nothing past 10 seconds.
+The voice always comes from `reference.wav` one folder above the Trident folder, beside `.env`. Replacing that file changes the voice on the next life; if it is missing, `speak()` raises `FileNotFoundError` immediately. The audio process reads it as 16-bit PCM, mixes it to mono, resamples it to 24 kHz and uses at most its first 10 seconds, because Pocket-TTS takes the voice as 24 kHz samples and the first 10 seconds are enough to clone it.
 
 Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of this revision is not claimed here.
 
@@ -539,7 +539,7 @@ Read from the code on 23 Dec 2026 ([change log](#20-change-log)). A live call of
 - That process listens on `\\.\pipe\Trident-audio-<its process id>` and writes the address in `.venv\audio.pipe`. Scripts reach it through that file. The process publishes the address before its models have finished loading, so the first call can connect and wait.
 - It takes one call at a time. A call that does not return is released, so the next caller is not held without a bound.
 - It uses the default WASAPI input and output. It resets PortAudio once when the audio process starts, and again only if opening the stream fails, so a device list that Windows changed is read again without tearing PortAudio down on every call. When the mic valve is open, the always-on ear holds the duplex WASAPI stream continuously (and `speak()` plays through it with an echo guard and a 15 s barge-in TTL); when the valve is closed, `speak()` opens a short output-only stream and `listen()` opens a one-shot duplex stream.
-- The audio process loads Parakeet and Chatterbox Nano T3 + Turbo S3Gen at startup. If `reference.wav` exists beside the Trident folder, it warms the voice eagerly before reporting ready; if `reference.wav` is missing on a fresh clone, the server stays alive for the ear and loads the voice lazily on the first `speak()` (which still raises `FileNotFoundError` if `reference.wav` is missing). Chatterbox makes the sound with 2 steps, a sentence or clause at a time: text longer than 80 characters is split at commas, semicolons, colons and spaced dashes. Chunks are resampled from 24 kHz to 48 kHz through a stateful `soxr` HQ stream (`reference.wav` is also resampled with `soxr` HQ), and playback starts once about 0.7 seconds (70 blocks) of sound are queued or synthesis has finished, so a short first sentence is not followed by dead air. Microphone frames captured while the sound was being made are dropped before playback starts. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
+- The audio process loads Parakeet, Silero and Pocket-TTS (on Vulkan) at startup. If `reference.wav` exists beside the Trident folder, it warms the voice eagerly before reporting ready; if `reference.wav` is missing on a fresh clone, the server stays alive for the ear and loads the voice lazily on the first `speak()` (which still raises `FileNotFoundError` if `reference.wav` is missing). Before synthesis, `_normalize_speech()` turns the text into plain spoken English: it removes markdown marks, headings and bullet prefixes, reads a link as its site name, says `%` as "percent" and `&` as "and", and reads a version such as `v0.8.61` as "version 0 point 8 point 61". Pocket-TTS makes the sound a sentence or clause at a time: text longer than 80 characters is split at commas, semicolons, colons and spaced dashes. Chunks are resampled from 24 kHz to 48 kHz through a stateful `soxr` HQ stream (`reference.wav` is also resampled with `soxr` HQ), and playback starts once about 0.7 seconds (70 blocks) of sound are queued or synthesis has finished, so a short first sentence is not followed by dead air. Microphone frames captured while the sound was being made are dropped before playback starts. The body uses the sound it sent to the speakers to reduce the echo in the microphone.
 - Silero detects speech (pre-warmed once and cached in memory via `crispasr.vad_slices`). If someone speaks over the organism, playback stops and the next `listen()` takes that utterance. Continuous utterances longer than 10 seconds are assembled across chunk boundaries until a pause or timeout rather than truncating at the first chunk. About 1.2 seconds of silence after speech has started ends the utterance, or the `seconds` limit. The `seconds` limit ends the call even after speech has started. A few hundred milliseconds of silence does not. Parakeet TDT 0.6B v3 on the CPU turns the sound into English words.
 
 ## 6. Minds and topology
@@ -1211,6 +1211,10 @@ Older records stay in git:
 ## 20. Change log
 
 From 2 Dec 2026 on, a commit that changes the body adds its entry here, newest first. Every entry is UNPROVEN until a life shows it.
+
+### 26 Dec 2026
+
+Wojciech listened to the Phase 2 samples of Pocket-TTS, Chatterbox Nano and Qwen3-TTS 0.6B (made silently on EB-W outside the Trident folder) and decided that Pocket-TTS on Vulkan is the voice from now on: it sounded clearly best to him, and it is smaller and faster to start than Chatterbox Nano. He also decided to stop evaluating other voice models, and that all logic, downloads and references made specifically for Chatterbox must be stripped from the codebase. This commit switches the voice to Pocket-TTS and does that cleanup. In `_setup()`, the two Chatterbox downloads (`chatterbox-nano-t3-q8_0.gguf` and `chatterbox-turbo-s3gen-q8_0.gguf`) are replaced by one pinned download of `pocket-tts-english-f16.gguf` from `cstr/pocket-tts-GGUF`, so a fresh clone now downloads three models: Parakeet, Pocket-TTS and Silero. In `helpers.py`, `load()` opens `pocket-tts-english-f16.gguf` with `backend='pocket-tts'` on Vulkan and 3 CPU threads, and the Chatterbox `set_codec_path()` and `set_tts_steps(2)` calls are gone. The voice contract is unchanged: `reference.wav` beside the Trident folder is still required, still loaded as 24 kHz mono samples through `set_voice_samples()`, and still followed by the silent `Ready.` warm-up. A new `_normalize_speech()` runs in `say()` before the text is split into phrases: it removes markdown marks, headings and bullet or numbered prefixes, reads a markdown link as its text and a bare link as its site name, says `%` as "percent" and `&` as "and", reads versions such as `v0.8.61` as "version 0 point 8 point 61", and collapses whitespace. Luna's system prompt now asks for plain spoken English with no markdown, bullet lists, code blocks or raw URLs, and with numbers and symbols written the way they are spoken. On EB-W the Pocket-TTS model file (219,234,528 bytes) was copied into `.venv\models`, and the two legacy Chatterbox model files were deleted from it. Checked silently on EB-W with zero speaker playback, zero microphone recording and no ASR: `main.py` and `helpers.py` parse and compile; `main.py` and `helpers.py` contain no `chatterbox`, `s3gen`, `set_codec_path` or `set_tts_steps`; `main.speak is helpers.speak` and `main.listen is helpers.listen`; six `_normalize_speech()` cases (markdown, headings and bullets, a link, `%` and `&`, a version, a plain sentence) gave the expected text. A cold Pocket-TTS load on Vulkan took 0.106 s, `set_voice_samples()` took 1.861 s, the `Ready.` warm-up gave 0.48 s of finite audio, and a normalized three-phrase reply of 12.88 s was synthesized in 8.546 s (RTF 0.664, first audio after 2.393 s) as float32 PCM at 24 kHz with 0 NaN/Inf, then resampled to 48 kHz with the stateful `soxr` HQ stream, all finite. UNPROVEN: Pocket-TTS heard live through the speakers, echo and barge-in with the new voice. `main.py` is 427 lines and `helpers.py` is 816 lines.
 
 ### 26 Dec 2026
 

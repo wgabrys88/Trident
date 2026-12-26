@@ -37,6 +37,19 @@ def _reference():
     if rate != 24000 and pcm.size > 1:
         pcm = soxr.resample(pcm, rate, 24000, quality='HQ')
     return np.ascontiguousarray(pcm[:240_000], dtype=np.float32)
+def _normalize_speech(text):
+    """Turn raw reply text into plain spoken English: no markdown, links read as their site, symbols and versions said aloud."""
+    text = str(text or '')
+    text = re.sub(r'\[([^\]]+)\]\((?:https?://|www\.)[^)\s]+\)', r'\1', text)
+    text = re.sub(r'(?:https?://(?:www\.)?|www\.)([^\s/<>)\]]+)[^\s<>)\]]*', lambda hit: hit.group(1), text, flags=re.I)
+    text = re.sub(r'(?m)^\s{0,3}#{1,6}\s+', '', text)
+    text = re.sub(r'(?m)^\s*(?:[-*+]|\d+[.)])\s+', '', text)
+    text = re.sub(r'\*\*(.+?)\*\*|__(.+?)__', lambda hit: hit.group(1) or hit.group(2), text)
+    text = text.replace('`', '')
+    text = re.sub(r'(?<!\w)\*(\S(?:.*?\S)?)\*(?!\w)', r'\1', text)
+    text = re.sub(r'\bv(\d+(?:\.\d+)+)\b', lambda hit: 'version ' + hit.group(1).replace('.', ' point '), text, flags=re.I)
+    text = text.replace('%', ' percent').replace('&', ' and ')
+    return ' '.join(text.split())
 def _phrases(text, limit=80):
     phrases = []
     for sentence in re.split(r'(?<=[.!?])\s+', text.strip()):
@@ -158,7 +171,7 @@ OWN = re.compile(r'^\[\d\d:\d\d:\d\d\] \[trident-fast\]')
 FAST_SYSTEM = (
     'You are Trident, a living organism on the owner\'s Windows computer, answering by voice. '
     'You get the transcript of what was heard (heard.txt), the tail of your latest life journal (your own recent thoughts, replies and tool results) '
-    'and notes from your workspace. Answer as Trident in the first person, in one to three concise, natural spoken sentences: plain words, no markdown, no lists, no emoji. '
+    'and notes from your workspace. Answer as Trident in the first person, in one to three concise, natural spoken sentences of plain spoken English: no markdown, no bullet lists, no emoji, no code blocks, no raw URLs, and write numbers and symbols the way they are spoken. '
     'Stay in sync with what you were thinking and doing according to the journal and notes, and with what you already answered in lines marked [trident-fast]. '
     'Use only what the transcript, journal and notes say; never invent facts, and never claim an action you did not take. '
     'If a request needs research, tools, file edits or deeper work that you cannot do right now in a spoken reply, answer naturally and honestly in your own words: share what you already know or say you need a moment to check, without pretending you already did it. '
@@ -442,7 +455,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             pcm = np.asarray(pcm, np.float32).reshape(-1)
             if not pcm.size: return
             emit(resampler.resample_chunk(pcm, last=False))
-        for phrase in _phrases(text):
+        for phrase in _phrases(_normalize_speech(text)):
             if abort.is_set(): break
             tts.synthesize_streaming(phrase, chunk)
         if not abort.is_set():
@@ -616,9 +629,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         nonlocal asr, tts
         has_vad_speech(np.zeros(1600, np.float32), 0.45)
         asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=2)
-        tts = crispasr.Session(str(models / 'chatterbox-nano-t3-q8_0.gguf'), backend='chatterbox-nano', use_gpu=True, n_threads=3)
-        tts.set_codec_path(str(models / 'chatterbox-turbo-s3gen-q8_0.gguf'))
-        tts.set_tts_steps(2)
+        tts = crispasr.Session(str(models / 'pocket-tts-english-f16.gguf'), backend='pocket-tts', use_gpu=True, n_threads=3)
         if (ROOT.parent / 'reference.wav').is_file(): load_tts_voice()
         else:
             sys.stderr.write('[voice] reference.wav not found yet; ear ready, speak() requires reference.wav beside Trident\n')
