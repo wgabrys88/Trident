@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parent
 KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
             pageup=0x21, pagedown=0x22, left=0x25, up=0x26, right=0x27, down=0x28, **{f'f{number}': 0x6F + number for number in range(1, 13)})
 
+HOTWORDS = 'Trident, Grok, Parakeet'
+
 def _ended(started, quiet, length, clock, deadline):
     if deadline is not None and clock >= deadline: return True
-    if started: return quiet >= 1.2 or length >= 20
+    if started: return quiet >= 0.6 or length >= 20
     return False
 def _hold(request):
     if 'text' in request: return 120
@@ -50,22 +52,27 @@ def _normalize_speech(text):
     text = re.sub(r'\bv(\d+(?:\.\d+)+)\b', lambda hit: 'version ' + hit.group(1).replace('.', ' point '), text, flags=re.I)
     text = text.replace('%', ' percent').replace('&', ' and ')
     return ' '.join(text.split())
-def _phrases(text, limit=80):
+def _phrases(text, limit=140, first_limit=80):
+    """Split spoken text into phrases: a snappy opening clause (~80 chars) for fast first audio, wider (~140 chars) after."""
+    first = min(first_limit, limit)
     phrases = []
     for sentence in re.split(r'(?<=[.!?])\s+', text.strip()):
-        if len(sentence) <= limit:
+        bound = first if not phrases else limit
+        if len(sentence) <= bound:
             if sentence: phrases.append(sentence)
             continue
         piece = ''
         for clause in re.split(r'(?<=[,;:])\s+|\s+(?:\u2014|-)\s+', sentence):
-            if piece and len(piece) + 1 + len(clause) > limit:
+            bound = first if not phrases else limit
+            if piece and len(piece) + 1 + len(clause) > bound:
                 phrases.append(piece)
                 piece = clause
             else: piece = f'{piece} {clause}'.strip()
         if piece: phrases.append(piece)
     merged = []
     for phrase in phrases:
-        if merged and min(len(merged[-1]), len(phrase)) < 20 and len(merged[-1]) + 1 + len(phrase) <= limit + 20:
+        bound = first if len(merged) == 1 else limit + 20
+        if merged and min(len(merged[-1]), len(phrase)) < 20 and len(merged[-1]) + 1 + len(phrase) <= bound:
             merged[-1] += ' ' + phrase
         else: merged.append(phrase)
     return merged
@@ -109,8 +116,8 @@ def _hotkey_loop(spec, on_toggle, stop, u32=None):
     return True
 
 class _EarSegmenter:
-    """Segments 0.1 s 16 kHz frames on a 1.2 s pause or 10-12 s dip during continuous speech."""
-    def __init__(self, pause_frames=12, soft_frames=100, hard_frames=120, overlap_frames=3, preroll=5):
+    """Segments 0.1 s 16 kHz frames on a 0.6 s pause or 10-12 s dip during continuous speech."""
+    def __init__(self, pause_frames=6, soft_frames=100, hard_frames=120, overlap_frames=3, preroll=5):
         from collections import deque
         self.pause_frames, self.soft_frames, self.hard_frames, self.overlap_frames = pause_frames, soft_frames, hard_frames, overlap_frames
         self.recent, self.utterance, self.quiet, self.barge_in = deque(maxlen=preroll), [], 0, False
@@ -212,30 +219,104 @@ def _mind(work, heard, heard_chars=12000, journal_chars=6000, notes_chars=6000, 
     try: journal_tail = _tail(journal, journal_chars) if journal else ''
     except OSError: journal_tail = ''
     return dict(heard=transcript, journal=journal.name if journal else '', journal_tail=journal_tail, notes='\n\n'.join(notes))
-def _fast(new_speech, mind, fast_fn=None):
-    """Ask GPT-6 Luna (OpenRouter chat completions, reasoning_effort none) to answer new speech as Trident, grounded in the mind context."""
+def _fast_payload(new_speech, mind):
     parts = [f'HEARD TRANSCRIPT (recent part of heard.txt):\n{mind["heard"] or "(empty)"}',
              f'YOUR LATEST JOURNAL ({mind["journal"] or "none"}), tail:\n{mind["journal_tail"] or "(none)"}',
              f'YOUR WORKSPACE NOTES:\n{mind["notes"] or "(none)"}',
              f'NEW SPEECH TO ANSWER NOW:\n{new_speech}']
-    payload = dict(model='openai/gpt-6-luna', reasoning_effort='none', max_tokens=300,
-                   messages=[dict(role='system', content=FAST_SYSTEM), dict(role='user', content='\n\n'.join(parts))])
-    reply = (fast_fn or _post_chat)(payload)
+    return dict(model='openai/gpt-6-luna', reasoning_effort='none', max_tokens=300,
+                messages=[dict(role='system', content=FAST_SYSTEM), dict(role='user', content='\n\n'.join(parts))])
+def _fast(new_speech, mind, fast_fn=None):
+    """Ask GPT-6 Luna (OpenRouter chat completions, reasoning_effort none) to answer new speech as Trident, grounded in the mind context."""
+    reply = (fast_fn or _post_chat)(_fast_payload(new_speech, mind))
     content = reply['choices'][0]['message'].get('content') or ''
     if isinstance(content, list): content = ' '.join(part.get('text', '') for part in content if isinstance(part, dict))
     return ' '.join(str(content).split())
 def _post_chat(payload):
     return _post('https://openrouter.ai/api/v1/chat/completions', payload)
+def _iter_sse_deltas(lines, abort=None):
+    """Yield text delta chunks from OpenRouter/OpenAI SSE lines until [DONE] or abort."""
+    for raw in lines:
+        if abort is not None and abort.is_set(): break
+        line = (raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+        if not line or not line.startswith('data:'): continue
+        data = line[5:].strip()
+        if data == '[DONE]': break
+        try: event = json.loads(data)
+        except json.JSONDecodeError: continue
+        choices = event.get('choices') or []
+        if not choices: continue
+        delta = choices[0].get('delta') or {}
+        content = delta.get('content')
+        if isinstance(content, list):
+            content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
+        if content: yield str(content)
+def _post_chat_stream(payload, timeout=60, abort=None):
+    import urllib.error, urllib.request
+    body = dict(payload, stream=True)
+    request = urllib.request.Request(
+        'https://openrouter.ai/api/v1/chat/completions',
+        json.dumps(body).encode('utf-8'),
+        {'Authorization': 'Bearer ' + _key(), 'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
+            yield from _iter_sse_deltas(reply, abort=abort)
+    except urllib.error.HTTPError as refusal:
+        raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
+def _stream_phrases(deltas, first_limit=80, limit=140, abort=None):
+    """Buffer streamed text deltas and yield normalized spoken phrases at sentence or clause boundaries."""
+    buf, yielded = '', 0
+    sent_re = re.compile(r'^(.*?[.!?])\s+(.*)$', re.S)
+    clause_re = re.compile(r'(?<=[,;:])\s+|\s+(?:\u2014|-)\s+')
+    def emit(text):
+        nonlocal yielded
+        for phrase in _phrases(_normalize_speech(text), limit=limit, first_limit=first_limit if yielded == 0 else limit):
+            if phrase:
+                yielded += 1
+                yield phrase
+    for delta in deltas:
+        if abort is not None and abort.is_set(): break
+        if not delta: continue
+        buf += str(delta)
+        while True:
+            hit = sent_re.match(buf)
+            if hit:
+                head, buf = hit.group(1).strip(), hit.group(2)
+                if head: yield from emit(head)
+                continue
+            bound = first_limit if yielded == 0 else limit
+            if len(buf) >= bound:
+                splits = [m for m in clause_re.finditer(buf) if m.start() >= 25]
+                if splits:
+                    cut_at = splits[0] if yielded == 0 else splits[-1]
+                    head, buf = buf[:cut_at.start()].strip(), buf[cut_at.end():]
+                    if head:
+                        yield from emit(head)
+                        continue
+                if len(buf) >= bound + 40:
+                    ws = buf.rfind(' ', 25, bound)
+                    if ws > 0:
+                        head, buf = buf[:ws].strip(), buf[ws + 1:]
+                        if head:
+                            yield from emit(head)
+                            continue
+            break
+    if buf.strip() and not (abort is not None and abort.is_set()):
+        yield from emit(buf.strip())
+def _fast_stream(new_speech, mind, stream_fn=None, abort=None):
+    """Stream GPT-6 Luna text deltas via OpenRouter SSE."""
+    return (stream_fn or _post_chat_stream)(_fast_payload(new_speech, mind), abort=abort)
 
 class _EarGate:
     """Event-driven voice reflex over append-only heard.txt: zero API calls in silence.
     Jev decides whether new speech lines should be ignored or answered right now (or holds a cut-off sentence as wait).
     On answer, GPT-6 Luna replies as Trident from heard.txt plus the workspace .md mind, and appends [trident-fast] to heard.txt.
     Nothing here plays sound directly. step() returns None, 'wait', 'own', 'ignore' or 'answer'; self.last holds the details of the last decision."""
-    def __init__(self, heard, work=None, decide_fn=None, fast_fn=None, log_fn=None, debounce=4.5, settle=0.4, context_lines=25, clock=time.monotonic):
+    def __init__(self, heard, work=None, decide_fn=None, fast_fn=None, log_fn=None, debounce=4.5, settle=0.4, context_lines=25, clock=time.monotonic, stream_fn=None, speak_stream_fn=None):
         self.heard = Path(heard)
         self.work = Path(work) if work else self.heard.parent
         self.decide_fn, self.fast_fn, self.log_fn = decide_fn or _jev, fast_fn, log_fn
+        self.stream_fn, self.speak_stream_fn = stream_fn, speak_stream_fn
         self.debounce, self.settle, self.context_lines, self.clock = debounce, settle, context_lines, clock
         initial = self.heard.stat().st_size if self.heard.is_file() else 0
         self.pending_offset = self.last_checked_size = self.last_size = initial
@@ -245,7 +326,7 @@ class _EarGate:
         if self.log_fn:
             try: self.log_fn(text)
             except Exception: pass
-    def step(self):
+    def step(self, immediate=False):
         if not self.heard.is_file(): return None
         size = self.heard.stat().st_size
         if size <= self.last_checked_size: return None
@@ -253,7 +334,7 @@ class _EarGate:
         if size != self.last_size:
             if not self.first_unseen: self.first_unseen = now_t
             self.last_size, self.last_change = size, now_t
-        quiet_enough = (now_t - self.last_change) >= self.settle
+        quiet_enough = immediate or (now_t - self.last_change) >= self.settle
         debounced = bool(self.first_unseen) and (now_t - self.first_unseen) >= self.debounce
         if not (quiet_enough or debounced): return None
         raw = self.heard.read_bytes()
@@ -310,11 +391,25 @@ class _EarGate:
             return 'wait'
         self.pending_offset = end_pos
         if choice == 'answer':
-            try:
-                answer = _fast(unread, mind, self.fast_fn)
-            except Exception as error:
-                answer = ''
-                self.last['error'] = repr(error)
+            if self.speak_stream_fn is not None:
+                collected = []
+                def make_phrases(abort):
+                    def tee():
+                        for delta in _fast_stream(unread, mind, self.stream_fn, abort=abort):
+                            collected.append(delta)
+                            yield delta
+                    return _stream_phrases(tee(), abort=abort)
+                try:
+                    self.speak_stream_fn(make_phrases)
+                except Exception as error:
+                    self.last['error'] = repr(error)
+                answer = ' '.join(''.join(collected).split())
+            else:
+                try:
+                    answer = _fast(unread, mind, self.fast_fn)
+                except Exception as error:
+                    answer = ''
+                    self.last['error'] = repr(error)
             if answer:
                 _append_heard(self.heard, '[trident-fast] ' + answer)
                 self._log('[trident-fast] Q: ' + ' '.join(unread.split()) + ' | A: ' + answer)
@@ -388,7 +483,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     asr = tts = None
     tts_ready = False
     heard_path = Path(heard) if heard else None
-    stop_all, valve, reflex_on, cut, speaking, play_ready = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
+    stop_all, valve, reflex_on, cut, speaking, play_ready, heard_event = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
     if not muted: valve.set()
     if reflex: reflex_on.set()
     speak_lock = threading.Lock()
@@ -436,7 +531,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     def has_vad_speech(pcm, threshold):
         return bool(crispasr.vad_slices(pcm, vad, sample_rate=16000, threshold=threshold, min_speech_ms=120, min_silence_ms=120, speech_pad_ms=0, n_threads=1))
 
-    def say(text, queue_out, ready, abort):
+    def say_stream(phrases, queue_out, ready, abort):
         tail = np.zeros(0, np.float32)
         resampler = soxr.ResampleStream(24000, 48000, 1, dtype='float32', quality='HQ')
         def emit(sound):
@@ -455,13 +550,23 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             pcm = np.asarray(pcm, np.float32).reshape(-1)
             if not pcm.size: return
             emit(resampler.resample_chunk(pcm, last=False))
-        for phrase in _phrases(_normalize_speech(text)):
-            if abort.is_set(): break
-            tts.synthesize_streaming(phrase, chunk)
+        try:
+            for phrase in phrases:
+                if abort.is_set(): break
+                if not phrase: continue
+                tts.synthesize_streaming(phrase, chunk)
+        finally:
+            close = getattr(phrases, 'close', None)
+            if callable(close):
+                try: close()
+                except Exception: pass
         if not abort.is_set():
             emit(resampler.resample_chunk(np.zeros(0, np.float32), last=True))
         if tail.size and not abort.is_set(): queue_out.append(np.pad(tail, (0, 480 - tail.size)))
         ready.set()
+
+    def say(text, queue_out, ready, abort):
+        say_stream(_phrases(_normalize_speech(text)), queue_out, ready, abort)
 
     def transcribe_once(pcm):
         words = ' '.join(part.text.strip() for part in asr.transcribe(pcm, sample_rate=16000, language='en')).strip()
@@ -482,6 +587,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             if full:
                 ear_seq += 1
                 last_heard = full
+                heard_event.set()
             cond.notify_all()
         return full
 
@@ -571,12 +677,13 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                 stop_all.wait(0.5)
             seg.reset()
 
-    def speak_out_only(text, stop):
+    def speak_out_only(source, stop):
         local_play, ready, local_cut = deque(), threading.Event(), threading.Event()
         def out_cb(out, count, timing, status):
             if ready.is_set() and local_play: out[:] = local_play.popleft()[:, None]
             else: out.fill(0)
-        speech = mouth.submit(say, text, local_play, ready, local_cut)
+        task = (lambda: say_stream(source(local_cut), local_play, ready, local_cut)) if callable(source) else (lambda: say(source, local_play, ready, local_cut))
+        speech = mouth.submit(task)
         speech.add_done_callback(lambda future: ready.set())
         with open_output(out_cb):
             ready.wait()
@@ -629,6 +736,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         nonlocal asr, tts
         has_vad_speech(np.zeros(1600, np.float32), 0.45)
         asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=2)
+        asr.set_hotwords(HOTWORDS)
         tts = crispasr.Session(str(models / 'pocket-tts-english-f16.gguf'), backend='pocket-tts', use_gpu=True, n_threads=3)
         if (ROOT.parent / 'reference.wav').is_file(): load_tts_voice()
         else:
@@ -639,7 +747,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     def publish():
         print('ready', flush=True)
         sys.stdout = open(os.devnull, 'w', encoding='utf-8')
-    def speak_now(text, stop=None):
+    def speak_now(source, stop=None):
         nonlocal barge_waiting, speak_ended_at
         with speak_lock:
             load_tts_voice()
@@ -647,14 +755,15 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                 barge_queue.clear()
                 barge_waiting = False
             if not valve.is_set():
-                speak_out_only(text, stop)
+                speak_out_only(source, stop)
                 speak_ended_at = time.monotonic()
                 return
             cut.clear()
             play.clear()
             play_ready.clear()
             speaking.set()
-            speech = mouth.submit(say, text, play, play_ready, cut)
+            task = (lambda: say_stream(source(cut), play, play_ready, cut)) if callable(source) else (lambda: say(source, play, play_ready, cut))
+            speech = mouth.submit(task)
             speech.add_done_callback(lambda future: play_ready.set())
             try:
                 play_ready.wait()
@@ -675,10 +784,25 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                 speaking.clear()
                 play_ready.clear()
                 speak_ended_at = time.monotonic()
+                if cut.is_set():
+                    try: speech.result(timeout=2.0)
+                    except Exception: pass
 
     def reflex_loop():
         ctypes.windll.ole32.CoInitializeEx(None, 0)
         gate, gate_path = None, None
+        def speak_stream(make_phrases):
+            if not reflex_on.is_set(): return
+            try:
+                speak_now(make_phrases)
+            except FileNotFoundError as error:
+                sys.stderr.write(f'[reflex] skipped speech (missing {error})\n')
+                sys.stderr.flush()
+                raise
+            except Exception as error:
+                sys.stderr.write(f'[reflex] speak failed: {type(error).__name__}: {error}\n')
+                sys.stderr.flush()
+                raise
         try:
             while not stop_all.is_set():
                 current = heard_path
@@ -687,26 +811,18 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                     stop_all.wait(0.1)
                     continue
                 if gate is None or gate_path != current:
-                    gate, gate_path = _EarGate(current, work=current.parent), current
+                    gate, gate_path = _EarGate(current, work=current.parent, speak_stream_fn=speak_stream), current
+                immediate = heard_event.is_set()
+                heard_event.clear()
                 try:
-                    route = gate.step()
+                    gate.step(immediate=immediate)
                 except Exception as error:
                     sys.stderr.write(f'[reflex] step failed: {type(error).__name__}: {error}\n')
                     sys.stderr.flush()
                     stop_all.wait(0.5)
                     continue
-                if route == 'answer':
-                    answer = (gate.last or {}).get('answer')
-                    if answer and reflex_on.is_set():
-                        try:
-                            speak_now(answer)
-                        except FileNotFoundError as error:
-                            sys.stderr.write(f'[reflex] skipped speech (missing {error})\n')
-                            sys.stderr.flush()
-                        except Exception as error:
-                            sys.stderr.write(f'[reflex] speak failed: {type(error).__name__}: {error}\n')
-                            sys.stderr.flush()
-                stop_all.wait(0.1)
+                if not heard_event.is_set():
+                    heard_event.wait(0.1)
         finally:
             ctypes.windll.ole32.CoUninitialize()
 
@@ -756,6 +872,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         try: _serve(listener, respond, _hold)
         finally:
             stop_all.set()
+            heard_event.set()
             if hotkey_stop is not None: hotkey_stop.set()
 
 def ensure_voice(heard=None, hotkey='', muted=False, reflex=True):
