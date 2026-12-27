@@ -661,12 +661,13 @@ def _resolve_avatar_target(host=None, port=None, caption_url=None):
         target_cap = caption_url
     return target_host, target_port, target_cap
 
-def _init_pokka(ref_path=None):
+def _init_pokka(ref_path=None, max_ref_seconds=5.0):
     ref = Path(ref_path) if ref_path else (ROOT.parent / 'reference.wav')
     if not ref.is_file(): raise FileNotFoundError(ref)
     from pokka.inference.tts import PokkaTTS
     tts = PokkaTTS.from_pretrained()
-    voice = tts.encode_voice(str(ref))
+    cap = None if (max_ref_seconds is None or float(max_ref_seconds) <= 0) else float(max_ref_seconds)
+    voice = tts.encode_voice(str(ref), max_seconds=cap)
     return tts, voice
 
 AVATAR_STREAM_GAIN = float(10 ** (3.0 / 20.0))
@@ -743,7 +744,7 @@ def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None
         pending.clear()
     return emitted
 
-def stream_text(items, host=None, port=None, caption_url=None, ref_path=None):
+def stream_text(items, host=None, port=None, caption_url=None, ref_path=None, max_ref_seconds=5.0):
     """Stream arbitrary text live mid-sentence through Pokka Q8 directly to the Avatar TCP server without starting Trident."""
     if isinstance(items, str):
         pairs = [(_normalize_speech(items), 0.5)]
@@ -759,7 +760,7 @@ def stream_text(items, host=None, port=None, caption_url=None, ref_path=None):
     pairs = [(txt, pause_s) for txt, pause_s in pairs if txt]
     if not pairs: return
     target_host, target_port, target_cap = _resolve_avatar_target(host, port, caption_url)
-    tts, voice = _init_pokka(ref_path)
+    tts, voice = _init_pokka(ref_path, max_ref_seconds=max_ref_seconds)
     chunk_queue = collections.deque()
     captions = _CaptionClient(target_cap)
     pacer = _AvatarTcpPacer(target_host, target_port, chunk_queue, captions=captions)
@@ -781,7 +782,7 @@ def stream_text(items, host=None, port=None, caption_url=None, ref_path=None):
         captions.stop()
 
 _server_lock = None
-def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, avatar_port=None, caption_url=None):
+def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, avatar_port=None, caption_url=None, max_ref_seconds=5.0):
     """Run the one warm voice server (mic ear + Jev/Luna reflex + Pokka Q8 direct TCP stream to Avatar server, zero local speakers)."""
     global _server_lock
     if _server_lock is None:
@@ -992,7 +993,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, a
             _load_tts_voice()
     def _load_tts_voice():
         nonlocal tts, tts_voice, tts_ready
-        tts, tts_voice = _init_pokka()
+        tts, tts_voice = _init_pokka(max_ref_seconds=max_ref_seconds)
         tts_ready = True
     def load():
         nonlocal asr
@@ -1213,18 +1214,19 @@ def _cli():
     parser.add_argument('--say', default='', help='Stream this text standalone via Pokka Q8 -> Avatar TCP without starting Trident')
     parser.add_argument('--say-file', default='', help='Stream lines from a UTF-8 text file standalone via Pokka Q8 -> Avatar TCP')
     parser.add_argument('--demo', action='store_true', help='Stream the verified 7-line presenter script standalone via Pokka Q8 -> Avatar TCP')
+    parser.add_argument('--max-ref-seconds', type=float, default=5.0, help='Seconds of reference.wav to encode for voice cloning (default 5.0; <=0 uses full clip)')
     chosen = parser.parse_args()
     if chosen.demo:
-        stream_text(PRESENTER_DEMO_SCRIPT, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url)
+        stream_text(PRESENTER_DEMO_SCRIPT, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url, max_ref_seconds=chosen.max_ref_seconds)
         return
     if chosen.say_file:
         text_lines = [line.strip() for line in Path(chosen.say_file).read_text(encoding='utf-8').splitlines() if line.strip()]
-        stream_text(text_lines, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url)
+        stream_text(text_lines, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url, max_ref_seconds=chosen.max_ref_seconds)
         return
     if chosen.say:
-        stream_text(chosen.say, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url)
+        stream_text(chosen.say, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url, max_ref_seconds=chosen.max_ref_seconds)
         return
     _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted, reflex=False,
-           avatar_host=chosen.avatar_host, avatar_port=chosen.avatar_port, caption_url=chosen.caption_url)
+           avatar_host=chosen.avatar_host, avatar_port=chosen.avatar_port, caption_url=chosen.caption_url, max_ref_seconds=chosen.max_ref_seconds)
 
 if __name__ == '__main__': _cli()
