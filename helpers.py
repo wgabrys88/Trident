@@ -1,11 +1,14 @@
 """Trident's helpers: battle-tested plumbing a turn can use without caring how it works.
-For now this holds the voice stack (WASAPI, the audio pipe server, the mic valve hotkey, the always-on ear and the fast voice reflex:
-Jev decides whether new heard.txt lines should be ignored or answered, and GPT-6 Luna answers aloud as Trident synced with workspace .md files).
-The voice stack was moved here from main.py. The reflex lives inside the warm voice server and is off when Trident rests. main.py re-exports speak(), listen(), ensure_voice() and reflex().
-Run it directly to keep a warm voice server alive on its own:
-    python helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>]
+Holds the voice stack: Pokka Q8 direct TCP audio streaming + live caption sync to the Avatar server (no local speakers,
+no fallbacks), the audio pipe server, the mic valve hotkey, the always-on ear (Silero VAD + Parakeet ASR) and the fast
+voice reflex (Jev + GPT-6 Luna). main.py re-exports speak(), listen(), ensure_voice() and reflex().
+Run it directly either to keep a warm voice server alive on its own, or to stream text standalone without starting Trident:
+    python -B helpers.py [--mic-hotkey ctrl+space] [--mic-muted] [--heard <path>] [--avatar-host 192.168.16.31] [--avatar-port 1234]
+    python -B helpers.py --say "Hello everyone, this is a live test."
+    python -B helpers.py --say-file script.txt
+    python -B helpers.py --demo
 """
-import argparse, ctypes, json, os, queue, re, subprocess, sys, threading, time, urllib.error, urllib.request, wave
+import argparse, collections, ctypes, json, math, os, queue, re, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 from ctypes import wintypes as W
 from pathlib import Path
 
@@ -15,6 +18,27 @@ KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab
 
 HOTWORDS = 'Trident, Grok, Parakeet'
 
+AVATAR_HOST = os.environ.get('TRIDENT_AVATAR_HOST', '192.168.16.31')
+AVATAR_PORT = int(os.environ.get('TRIDENT_AVATAR_PORT', '1234'))
+AVATAR_CAPTION_URL = os.environ.get('TRIDENT_AVATAR_CAPTION_URL', '')
+AVATAR_SAMPLE_RATE = 16000
+AVATAR_CHUNK_SAMPLES = 320              # 20 ms at 16 kHz
+AVATAR_CHUNK_BYTES = AVATAR_CHUNK_SAMPLES * 2  # 640 bytes (s16le)
+AVATAR_CHUNK_DT = 0.020
+AVATAR_ZERO_CHUNK = b'\x00' * AVATAR_CHUNK_BYTES
+AVATAR_TARGET_RMS_DBFS = -20.0          # matches AvatarForcing (-18..-22 dBFS)
+AVATAR_PEAK_CEILING_DBFS = -1.5         # matches AvatarForcing (-1..-3 dBFS)
+
+PRESENTER_DEMO_SCRIPT = [
+    ('Good morning everyone, and welcome back to our live broadcast today. Today we are testing a clean voice stream from this laptop to the avatar.', 1.5),
+    ('Breaking news is coming in quickly across the tech world this morning. Local AI models now run faster on everyday desktop computers at home.', 1.5),
+    ('When a live presenter speaks, smooth motion and natural lip timing matter most. Even a tiny hesitation can pull your attention away from the story.', 2.5),
+    ('We just took a short natural pause, so the avatar can wake up cleanly again. It should not drop a word or freeze on the first sound of a new sentence.', 1.5),
+    ('Everything you hear right now is made ahead of time and kept in memory. That keeps the steady audio clock from leaving silent holes in a sentence.', 2.0),
+    ('And finally, a quick closing lip check: one, two, three, four, five, six, seven, eight, nine, ten. Pop, boom, mama, papa, baby, bubble, bumper!', 1.5),
+    ('Live stream test complete. Closing connection cleanly now.', 0.0),
+]
+
 def _ended(started, quiet, length, clock, deadline):
     if deadline is not None and clock >= deadline: return True
     if started: return quiet >= 0.6 or length >= 20
@@ -23,22 +47,10 @@ def _hold(request):
     if 'text' in request: return 120
     if 'valve' in request or 'config' in request or 'reflex' in request: return 10
     return min(float(request.get('seconds') or 60) + 5, 90)
-def _devices(hostapis, query):
+def _in_device(hostapis, query):
     api = next(host for host in hostapis if 'WASAPI' in host['name'])
-    chosen = api['default_input_device'], api['default_output_device']
-    return chosen, (query(chosen[0])['max_input_channels'], 2)
-def _out_device(hostapis):
-    return next(host for host in hostapis if 'WASAPI' in host['name'])['default_output_device']
-def _reference():
-    import numpy as np, soxr
-    with wave.open(str(ROOT.parent / 'reference.wav')) as clip:
-        channels, width, rate = clip.getnchannels(), clip.getsampwidth(), clip.getframerate()
-        pcm = np.frombuffer(clip.readframes(clip.getnframes()), '<i2').astype(np.float32) / 32768
-    if width != 2: raise ValueError(f'reference.wav must be 16-bit PCM, not {width * 8}-bit')
-    pcm = pcm.reshape(-1, channels).mean(axis=1)
-    if rate != 24000 and pcm.size > 1:
-        pcm = soxr.resample(pcm, rate, 24000, quality='HQ')
-    return np.ascontiguousarray(pcm[:240_000], dtype=np.float32)
+    dev = api['default_input_device']
+    return dev, query(dev)['max_input_channels']
 def _normalize_speech(text):
     """Turn raw reply text into plain spoken English: no markdown, links read as their site, symbols and versions said aloud."""
     text = str(text or '')
@@ -507,8 +519,234 @@ def _audio(**request):
         return reply['text']
 
 _server_lock = None
-def _voice(heard=None, hotkey='', muted=False, reflex=False):
-    """Run the one warm voice server. If another warm server already holds .venv/voice.server.lock, return at once without publishing."""
+class _WinHighResTimer:
+    """Request 1 ms Windows multimedia timer resolution so 20 ms TCP pacing never oversleeps by 15.6 ms."""
+    def __init__(self):
+        self._active = False
+        self._winmm = None
+    def __enter__(self):
+        if sys.platform == 'win32':
+            try:
+                self._winmm = ctypes.WinDLL('winmm')
+                if self._winmm.timeBeginPeriod(1) == 0:
+                    self._active = True
+            except Exception:
+                pass
+        return self
+    def __exit__(self, *exc):
+        if self._active and self._winmm is not None:
+            try: self._winmm.timeEndPeriod(1)
+            except Exception: pass
+            self._active = False
+
+class _CaptionClient:
+    """Dedicated background worker so HTTP POST /caption never blocks the 20 ms TCP audio clock."""
+    def __init__(self, url):
+        self.url = (url or '').strip()
+        self._q = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = None
+    def start(self):
+        if not self.url: return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+    def post(self, text):
+        if not self.url: return
+        self._q.put(text)
+    def _send_once(self, text):
+        body = json.dumps({'text': text}).encode('utf-8')
+        req = urllib.request.Request(self.url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                resp.read()
+        except Exception as error:
+            sys.stderr.write(f'[avatar] caption POST err ({self.url}): {error}\n')
+            sys.stderr.flush()
+    def _run(self):
+        while not self._stop.is_set() or not self._q.empty():
+            try: text = self._q.get(timeout=0.1)
+            except queue.Empty: continue
+            while not self._q.empty():
+                try: text = self._q.get_nowait()
+                except queue.Empty: break
+            self._send_once(text)
+    def stop(self):
+        if not self.url: return
+        self.post('')
+        self._stop.set()
+        if self._thread: self._thread.join(timeout=3.0)
+
+class _AvatarTcpPacer:
+    """Steady 20 ms (640 B, 16 kHz mono s16le) TCP_NODELAY audio pacer to the Avatar server."""
+    def __init__(self, host, port, chunk_queue, captions=None):
+        self.host = host
+        self.port = int(port)
+        self.queue = chunk_queue
+        self.captions = captions
+        self.stop_event = threading.Event()
+        self.connected = threading.Event()
+        self.sock = None
+        self.thread = None
+    def _connect(self):
+        while not self.stop_event.is_set():
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(3.0)
+                sock.connect((self.host, self.port))
+                sock.settimeout(5.0)
+                self.sock = sock
+                self.connected.set()
+                sys.stderr.write(f'[avatar] tcp connected to {self.host}:{self.port}\n')
+                sys.stderr.flush()
+                return True
+            except Exception as error:
+                self.connected.clear()
+                sys.stderr.write(f'[avatar] tcp connect retry ({self.host}:{self.port}): {error}\n')
+                sys.stderr.flush()
+                self.stop_event.wait(0.5)
+        return False
+    def _run(self):
+        with _WinHighResTimer():
+            if not self._connect(): return
+            next_tick = time.perf_counter()
+            last_caption = None
+            while not self.stop_event.is_set():
+                now = time.perf_counter()
+                wait = next_tick - now
+                if wait > 0:
+                    if wait > 0.003: time.sleep(wait - 0.002)
+                    while time.perf_counter() < next_tick: pass
+                elif wait < -0.25:
+                    next_tick = time.perf_counter()
+                next_tick += AVATAR_CHUNK_DT
+                if self.queue:
+                    payload, caption = self.queue.popleft()
+                else:
+                    payload, caption = AVATAR_ZERO_CHUNK, ''
+                if self.captions is not None and caption != last_caption:
+                    last_caption = caption
+                    self.captions.post(caption)
+                try:
+                    self.sock.sendall(payload)
+                except Exception as error:
+                    self.connected.clear()
+                    sys.stderr.write(f'[avatar] tcp send error ({error}); reconnecting\n')
+                    sys.stderr.flush()
+                    try: self.sock.close()
+                    except Exception: pass
+                    self.sock = None
+                    if not self._connect(): break
+                    next_tick = time.perf_counter() + AVATAR_CHUNK_DT
+            if self.sock is not None:
+                try: self.sock.shutdown(socket.SHUT_WR)
+                except Exception: pass
+                try: self.sock.close()
+                except Exception: pass
+                self.sock = None
+                self.connected.clear()
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+    def stop(self):
+        self.stop_event.set()
+        if self.thread: self.thread.join(timeout=5.0)
+
+def _resolve_avatar_target(host=None, port=None, caption_url=None):
+    target_host = host or AVATAR_HOST
+    target_port = int(port if port is not None else AVATAR_PORT)
+    if caption_url is None:
+        target_cap = AVATAR_CAPTION_URL if AVATAR_CAPTION_URL else f'http://{target_host}:8080/caption'
+    else:
+        target_cap = caption_url
+    return target_host, target_port, target_cap
+
+def _init_pokka(ref_path=None):
+    ref = Path(ref_path) if ref_path else (ROOT.parent / 'reference.wav')
+    if not ref.is_file(): raise FileNotFoundError(ref)
+    from pokka.inference.tts import PokkaTTS
+    tts = PokkaTTS.from_pretrained()
+    voice = tts.encode_voice(str(ref))
+    return tts, voice
+
+def _normalize_pcm_16k(wav):
+    import numpy as np
+    if wav.size == 0: return wav
+    n_fr = wav.size // AVATAR_CHUNK_SAMPLES
+    if n_fr > 0:
+        fr = wav[:n_fr * AVATAR_CHUNK_SAMPLES].reshape(-1, AVATAR_CHUNK_SAMPLES)
+        fr_rms = np.sqrt(np.mean(fr ** 2, axis=1))
+        active = fr_rms > (10 ** (-45.0 / 20.0))
+        active_rms = float(np.sqrt(np.mean(fr_rms[active] ** 2))) if np.any(active) else float(np.sqrt(np.mean(wav ** 2)))
+    else:
+        active_rms = float(np.sqrt(np.mean(wav ** 2)))
+    peak = float(np.max(np.abs(wav)))
+    if active_rms < 1e-6 or peak < 1e-6: return wav
+    gain = min((10 ** (AVATAR_TARGET_RMS_DBFS / 20.0)) / active_rms, (10 ** (AVATAR_PEAK_CEILING_DBFS / 20.0)) / peak)
+    return (wav * gain).astype(np.float32, copy=False)
+
+def _pokka_synth_chunks(tts, voice, text, caption=None, abort=None):
+    import numpy as np
+    from scipy.signal import resample_poly
+    pieces = []
+    for pcm in tts.stream(text, lang='auto', voice=voice):
+        if abort is not None and abort.is_set(): return []
+        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        if arr.size: pieces.append(arr)
+    if not pieces: return []
+    wav_16k = resample_poly(np.concatenate(pieces), 2, 3).astype(np.float32, copy=False)
+    wav_16k = _normalize_pcm_16k(wav_16k)
+    rem = wav_16k.size % AVATAR_CHUNK_SAMPLES
+    if rem: wav_16k = np.pad(wav_16k, (0, AVATAR_CHUNK_SAMPLES - rem))
+    raw = np.round(np.clip(wav_16k, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+    label = text if caption is None else caption
+    return [(raw[off:off + AVATAR_CHUNK_BYTES], label) for off in range(0, len(raw), AVATAR_CHUNK_BYTES)]
+
+def stream_text(items, host=None, port=None, caption_url=None, ref_path=None):
+    """Stream arbitrary text through Pokka Q8 directly to the Avatar TCP server without starting Trident."""
+    if isinstance(items, str):
+        pairs = [(_normalize_speech(items), 0.5)]
+    else:
+        pairs = []
+        for entry in items:
+            if isinstance(entry, tuple):
+                txt, pause_s = entry[0], float(entry[1])
+            else:
+                txt, pause_s = str(entry), 1.0
+            cleaned = _normalize_speech(txt)
+            if cleaned: pairs.append((cleaned, pause_s))
+    pairs = [(txt, pause_s) for txt, pause_s in pairs if txt]
+    if not pairs: return
+    target_host, target_port, target_cap = _resolve_avatar_target(host, port, caption_url)
+    tts, voice = _init_pokka(ref_path)
+    first_text, first_pause = pairs[0]
+    first_chunks = _pokka_synth_chunks(tts, voice, first_text)
+    chunk_queue = collections.deque()
+    captions = _CaptionClient(target_cap)
+    pacer = _AvatarTcpPacer(target_host, target_port, chunk_queue, captions=captions)
+    captions.start()
+    pacer.start()
+    try:
+        if not pacer.connected.wait(10.0):
+            raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable')
+        cur_chunks, cur_pause = first_chunks, first_pause
+        for idx in range(len(pairs)):
+            if cur_chunks: chunk_queue.extend(cur_chunks)
+            next_chunks = next_pause = None
+            if idx + 1 < len(pairs):
+                next_text, next_pause = pairs[idx + 1]
+                next_chunks = _pokka_synth_chunks(tts, voice, next_text)
+            while chunk_queue: time.sleep(0.05)
+            if cur_pause > 0: time.sleep(cur_pause)
+            cur_chunks, cur_pause = next_chunks, next_pause
+        time.sleep(0.3)
+    finally:
+        pacer.stop()
+        captions.stop()
+
+_server_lock = None
+def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, avatar_port=None, caption_url=None):
+    """Run the one warm voice server (mic ear + Jev/Luna reflex + Pokka Q8 direct TCP stream to Avatar server, zero local speakers)."""
     global _server_lock
     if _server_lock is None:
         _server_lock = _lock_file('voice.server.lock', wait=False)
@@ -521,21 +759,24 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     _publish(address)
     models = ROOT / '.venv' / 'models'
     os.environ['CRISPASR_CACHE_DIR'] = str(models)
-    import crispasr, numpy as np, sounddevice as sd, soxr
+    import crispasr, numpy as np, sounddevice as sd
     crispasr.set_gpu_backend('vulkan')
     vad = str(models / 'ggml-silero-v6.3.0.bin')
-    asr = tts = None
+    target_host, target_port, target_cap = _resolve_avatar_target(avatar_host, avatar_port, caption_url)
+    asr = tts = tts_voice = None
     tts_ready = False
     heard_path = Path(heard) if heard else None
-    stop_all, valve, reflex_on, cut, speaking, play_ready, heard_event = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
+    stop_all, valve, reflex_on, cut, speaking, heard_event = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
     if not muted: valve.set()
     if reflex: reflex_on.set()
     speak_lock, voice_lock, state_lock = threading.Lock(), threading.Lock(), threading.Lock()
     play, barge_queue, cond = deque(), deque(), threading.Condition()
-    ear_seq, last_heard, barge_waiting, speak_ended_at = 0, '', False, 0.0
+    ear_seq, last_heard, barge_waiting = 0, '', False
     ear_chunks = _ChunkAssembler()
     barge_ttl = 15.0
     hotkey_spec, hotkey_stop = '', None
+    captions = _CaptionClient(target_cap)
+    pacer = _AvatarTcpPacer(target_host, target_port, play, captions=captions)
 
     def set_valve(state):
         if state == 'toggle': state = 'off' if valve.is_set() else 'on'
@@ -577,42 +818,23 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
     def has_vad_speech(pcm, threshold):
         return bool(crispasr.vad_slices(pcm, vad, sample_rate=16000, threshold=threshold, min_speech_ms=120, min_silence_ms=120, speech_pad_ms=0, n_threads=1))
 
-    def say_stream(phrases, queue_out, ready, abort):
-        tail = np.zeros(0, np.float32)
-        resampler = soxr.ResampleStream(24000, 48000, 1, dtype='float32', quality='HQ')
-        def emit(sound):
-            nonlocal tail
-            if abort.is_set(): return
-            sound = np.asarray(sound, np.float32).reshape(-1)
-            if not sound.size: return
-            sound = np.concatenate((tail, sound))
-            whole = sound.size // 480 * 480
-            if whole:
-                queue_out.extend(sound[:whole].reshape(-1, 480))
-                if len(queue_out) >= 70: ready.set()
-            tail = sound[whole:]
-        def chunk(pcm, final):
-            if abort.is_set(): return
-            pcm = np.asarray(pcm, np.float32).reshape(-1)
-            if not pcm.size: return
-            emit(resampler.resample_chunk(pcm, last=False))
+    def say_stream(phrases, queue_out, abort):
         try:
             for phrase in phrases:
                 if abort.is_set(): break
-                if not phrase: continue
-                tts.synthesize_streaming(phrase, chunk)
+                cleaned = _normalize_speech(phrase)
+                if not cleaned: continue
+                chunks = _pokka_synth_chunks(tts, tts_voice, cleaned, caption=cleaned, abort=abort)
+                if abort.is_set(): break
+                if chunks: queue_out.extend(chunks)
         finally:
             close = getattr(phrases, 'close', None)
             if callable(close):
                 try: close()
                 except Exception: pass
-        if not abort.is_set():
-            emit(resampler.resample_chunk(np.zeros(0, np.float32), last=True))
-        if tail.size and not abort.is_set(): queue_out.append(np.pad(tail, (0, 480 - tail.size)))
-        ready.set()
 
-    def say(text, queue_out, ready, abort):
-        say_stream(_phrases(_normalize_speech(text)), queue_out, ready, abort)
+    def say(text, queue_out, abort):
+        say_stream(_phrases(_normalize_speech(text), limit=220, first_limit=160), queue_out, abort)
 
     def transcribe_once(pcm):
         words = ' '.join(part.text.strip() for part in asr.transcribe(pcm, sample_rate=16000, language='en')).strip()
@@ -638,21 +860,11 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             cond.notify_all()
         return full
 
-    def open_duplex(callback):
+    def open_input(callback):
         def opened():
-            devices, channels = _devices(sd.query_hostapis(), sd.query_devices)
+            dev, channels = _in_device(sd.query_hostapis(), sd.query_devices)
             wasapi = sd.WasapiSettings(exclusive=False)
-            return sd.Stream(device=devices, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=callback, extra_settings=(wasapi, wasapi))
-        try: return opened()
-        except sd.PortAudioError:
-            sd._terminate()
-            sd._initialize()
-            return opened()
-
-    def open_output(callback):
-        def opened():
-            wasapi = sd.WasapiSettings(exclusive=False)
-            return sd.OutputStream(device=_out_device(sd.query_hostapis()), channels=2, samplerate=48000, blocksize=480, dtype='float32', callback=callback, extra_settings=wasapi)
+            return sd.InputStream(device=dev, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=callback, extra_settings=wasapi)
         try: return opened()
         except sd.PortAudioError:
             sd._terminate()
@@ -668,13 +880,11 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                 seg.reset()
                 stop_all.wait(0.1)
                 continue
-            frames, speaker, active_barge = queue.Queue(), np.zeros(4800, np.float32), False
-            def duplex(mic, out, count, timing, status):
-                if play_ready.is_set() and play and not seg.utterance: out[:] = play.popleft()[:, None]
-                else: out.fill(0)
-                frames.put((mic.mean(axis=1), out[:, 0].copy()))
+            frames, active_barge = queue.Queue(), False
+            def mic_cb(mic, count, timing, status):
+                frames.put(mic.mean(axis=1))
             try:
-                audio = open_duplex(duplex)
+                audio = open_input(mic_cb)
             except Exception:
                 stop_all.wait(0.5)
                 continue
@@ -687,27 +897,14 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                             try: got.append(frames.get(timeout=0.2))
                             except queue.Empty: got = None; break
                         if not got: continue
-                        mic, far = np.concatenate(got, axis=1).reshape(2, -1, 3).mean(axis=2)
-                        speaker = np.concatenate((speaker[far.size:], far))
-                        playback_active = play_ready.is_set() and (speaking.is_set() or bool(play))
-                        if speaker.any():
-                            lag = np.abs(np.correlate(speaker, mic, 'valid')).argmax()
-                            echo = speaker[lag:lag + mic.size]
-                            gain = np.clip((mic @ echo) / max(echo @ echo, 1e-6), -1.5, 1.5)
-                            clean = mic - gain * echo
-                            floor = 0.06 if playback_active else 0.04
-                            if clean @ clean < max(floor ** 2 * mic.size, 0.3 * (mic @ mic)): clean.fill(0)
-                            mic = clean
-                        in_tail = (not active_barge and not seg.utterance and (time.monotonic() - speak_ended_at) < 0.45)
-                        if in_tail:
-                            has_speech = False
-                        else:
-                            vad_thresh = 0.7 if playback_active else 0.45
-                            has_speech = has_vad_speech(np.concatenate((*seg.recent, mic)), vad_thresh)
+                        mic = np.concatenate(got).reshape(-1, 3).mean(axis=1)
+                        playback_active = speaking.is_set() or bool(play)
+                        vad_thresh = 0.6 if playback_active else 0.45
+                        has_speech = has_vad_speech(np.concatenate((*seg.recent, mic)), vad_thresh)
                         emitted = seg.feed(mic, has_speech)
                         if seg.barge_in:
                             seg.barge_in = False
-                            if play_ready.is_set() and (speaking.is_set() or play):
+                            if playback_active:
                                 cut.set()
                                 play.clear()
                                 active_barge = True
@@ -724,33 +921,14 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                 stop_all.wait(0.5)
             seg.reset()
 
-    def speak_out_only(source, stop):
-        local_play, ready, local_cut = deque(), threading.Event(), threading.Event()
-        def out_cb(out, count, timing, status):
-            if ready.is_set() and local_play: out[:] = local_play.popleft()[:, None]
-            else: out.fill(0)
-        task = (lambda: say_stream(source(local_cut), local_play, ready, local_cut)) if callable(source) else (lambda: say(source, local_play, ready, local_cut))
-        speech = mouth.submit(task)
-        speech.add_done_callback(lambda future: ready.set())
-        with open_output(out_cb):
-            ready.wait()
-            while not (stop is not None and stop.is_set()):
-                if speech.done() and not local_play:
-                    speech.result()
-                    return
-                time.sleep(0.05)
-            local_cut.set()
-            local_play.clear()
-
     def one_shot_listen(seconds, stop):
         frames, seg, chunks, deadline = queue.Queue(), _EarSegmenter(), _ChunkAssembler(), time.monotonic() + seconds
         def finish():
             if seg.utterance: chunks.push(transcribe_once(np.concatenate(seg.utterance)), 'chunk')
             return chunks.flush()
-        def duplex(mic, out, count, timing, status):
-            out.fill(0)
+        def mic_cb(mic, count, timing, status):
             frames.put(mic.mean(axis=1))
-        with open_duplex(duplex):
+        with open_input(mic_cb):
             while not (stop is not None and stop.is_set()):
                 got = []
                 for _ in range(10):
@@ -778,18 +956,14 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             if tts_ready: return
             _load_tts_voice()
     def _load_tts_voice():
-        nonlocal tts_ready
-        if not (ROOT.parent / 'reference.wav').is_file():
-            raise FileNotFoundError(ROOT.parent / 'reference.wav')
-        tts.set_voice_samples(_reference(), 24000)
-        tts.synthesize_streaming('Ready.', lambda pcm, final: None)
+        nonlocal tts, tts_voice, tts_ready
+        tts, tts_voice = _init_pokka()
         tts_ready = True
     def load():
-        nonlocal asr, tts
+        nonlocal asr
         has_vad_speech(np.zeros(1600, np.float32), 0.45)
         asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=2)
         asr.set_hotwords(HOTWORDS)
-        tts = crispasr.Session(str(models / 'pocket-tts-english-f16.gguf'), backend='pocket-tts', use_gpu=True, n_threads=3)
         if (ROOT.parent / 'reference.wav').is_file(): load_tts_voice()
         else:
             sys.stderr.write('[voice] reference.wav not found yet; ear ready, speak() requires reference.wav beside Trident\n')
@@ -800,31 +974,22 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         print('ready', flush=True)
         sys.stdout = open(os.devnull, 'w', encoding='utf-8')
     def speak_now(source, stop=None):
-        nonlocal barge_waiting, speak_ended_at
+        nonlocal barge_waiting
         with speak_lock:
             load_tts_voice()
+            if not pacer.connected.wait(3.0):
+                raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} not connected')
             with cond:
                 barge_queue.clear()
                 barge_waiting = False
-            if not valve.is_set():
-                speak_out_only(source, stop)
-                speak_ended_at = time.monotonic()
-                return
             cut.clear()
             play.clear()
-            play_ready.clear()
             speaking.set()
-            task = (lambda: say_stream(source(cut), play, play_ready, cut)) if callable(source) else (lambda: say(source, play, play_ready, cut))
+            task = (lambda: say_stream(source(cut), play, cut)) if callable(source) else (lambda: say(source, play, cut))
             speech = mouth.submit(task)
-            speech.add_done_callback(lambda future: play_ready.set())
             try:
-                play_ready.wait()
                 while not (stop is not None and stop.is_set()) and not stop_all.is_set():
                     if cut.is_set(): break
-                    if not valve.is_set():
-                        cut.set()
-                        play.clear()
-                        break
                     if speech.done() and not play:
                         speech.result()
                         break
@@ -834,8 +999,6 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                     play.clear()
             finally:
                 speaking.clear()
-                play_ready.clear()
-                speak_ended_at = time.monotonic()
                 if cut.is_set():
                     try: speech.result(timeout=2.0)
                     except Exception: pass
@@ -891,7 +1054,8 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
                     val = cfg['reflex']
                     set_reflex(('on' if val else 'off') if isinstance(val, bool) else str(val))
                 state = dict(pid=os.getpid(), heard=str(heard_path) if heard_path else '',
-                             valve='on' if valve.is_set() else 'off', reflex='on' if reflex_on.is_set() else 'off')
+                             valve='on' if valve.is_set() else 'off', reflex='on' if reflex_on.is_set() else 'off',
+                             avatar=f'{target_host}:{target_port}')
             return dict(text=json.dumps(state))
         if 'reflex' in request:
             with state_lock:
@@ -921,6 +1085,8 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
         return dict(text=one_shot_listen(seconds, stop))
 
     _arm(load, publish)
+    captions.start()
+    pacer.start()
     with listener, ThreadPoolExecutor(1) as mouth, ThreadPoolExecutor(1) as ear_asr:
         threading.Thread(target=ear_loop, args=(ear_asr,), daemon=True).start()
         threading.Thread(target=reflex_loop, daemon=True).start()
@@ -930,6 +1096,8 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False):
             stop_all.set()
             heard_event.set()
             if hotkey_stop is not None: hotkey_stop.set()
+            pacer.stop()
+            captions.stop()
 
 def ensure_voice(heard=None, hotkey='', muted=False, reflex=True):
     """Attach to the warm voice server on .venv\audio.pipe if it answers (updating its heard path, hotkey, mute and reflex state), otherwise start it detached so it outlives the life that started it.
@@ -998,12 +1166,30 @@ def _start_voice(heard, hotkey, muted, reflex, cfg):
             raise RuntimeError(f'the voice server exited with code {child.returncode} before it was ready{suffix}')
     raise TimeoutError('the voice server did not become ready within 180 s')
 
-def _serve_forever():
-    parser = argparse.ArgumentParser(description='Run the warm Trident voice server on its own.')
+
+def _cli():
+    parser = argparse.ArgumentParser(description='Run the warm Trident voice server or stream text standalone through Pokka Q8 to the Avatar TCP server.')
     parser.add_argument('--mic-hotkey', default='', help='optional global hotkey to toggle the mic valve on/off (e.g. ctrl+alt+m or ctrl+space)')
     parser.add_argument('--mic-muted', action='store_true', help='start with the mic valve closed until toggled open')
     parser.add_argument('--heard', default=str(ROOT / 'heard.txt'), help='append-only transcript file')
+    parser.add_argument('--avatar-host', default=None, help=f'Avatar TCP server host (default {AVATAR_HOST})')
+    parser.add_argument('--avatar-port', type=int, default=None, help=f'Avatar TCP server port (default {AVATAR_PORT})')
+    parser.add_argument('--caption-url', default=None, help='Override /caption POST URL (default http://<host>:8080/caption; "" disables)')
+    parser.add_argument('--say', default='', help='Stream this text standalone via Pokka Q8 -> Avatar TCP without starting Trident')
+    parser.add_argument('--say-file', default='', help='Stream lines from a UTF-8 text file standalone via Pokka Q8 -> Avatar TCP')
+    parser.add_argument('--demo', action='store_true', help='Stream the verified 7-line presenter script standalone via Pokka Q8 -> Avatar TCP')
     chosen = parser.parse_args()
-    _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted, reflex=False)
+    if chosen.demo:
+        stream_text(PRESENTER_DEMO_SCRIPT, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url)
+        return
+    if chosen.say_file:
+        text_lines = [line.strip() for line in Path(chosen.say_file).read_text(encoding='utf-8').splitlines() if line.strip()]
+        stream_text(text_lines, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url)
+        return
+    if chosen.say:
+        stream_text(chosen.say, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url)
+        return
+    _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted, reflex=False,
+           avatar_host=chosen.avatar_host, avatar_port=chosen.avatar_port, caption_url=chosen.caption_url)
 
-if __name__ == '__main__': _serve_forever()
+if __name__ == '__main__': _cli()
