@@ -31,6 +31,8 @@ Laptop contract:
   mixed on speech chunks only.
   HTTP 8080 viewer at /, GET /health, POST /caption JSON {"text":"..."}.
   Captions follow the fMP4 media clock so text appears with the matching speech.
+  The HTTP pacer emits one 400 ms fMP4 block every 400 ms. Native idle still
+  steps the model; the pacer spaces those frames onto the 25 fps media clock.
 
 Other inputs: --stream-wav, --stdin-pcm. Other outputs: --out, --stdout-rgb.
 """
@@ -2321,38 +2323,29 @@ class Fmp4HttpStreamer:
 
 
 class RealTimeHttpPacer(threading.Thread):
-    """Strict wall-clock 1.0x real-time fMP4 pacer ("online-game" lower-FPS mode).
+    """Strict wall-clock 1.0x real-time fMP4 pacer.
 
     - Never drops live audio: every 400 ms PCM chunk from TCP plays intact.
     - Never starves Chrome: emits one 400 ms (10-frame) fMP4 block every 400.0 ms
       on a drift-free monotonic clock.
-    - Idle mode: replays a pre-rendered seamless ping-pong idle loop at 25 fps
-      with 0% GPU burn.
-    - Speech mode: uniformly spaces the GPU's freshly rendered frames (~17 fps)
-      across each 400 ms block so motion is smooth with zero periodic buffering spins
-      and zero lip-sync drift.
+    - Idle and speech both use freshly rendered native model frames. Those frames
+      are spaced across each 400 ms block so the viewer stays at 25 fps even when
+      the GPU is slower than real time.
     """
 
     def __init__(
         self,
         http_streamer,
-        idle_frames,
         frame_bytes,
         block_frames,
         block_pcm_bytes,
         fps=25,
         sync_delay_blocks=2,
         max_audio_blocks=150,
+        seed_frame=None,
     ):
         super().__init__(daemon=True, name="RealTimeHttpPacer")
-        if not idle_frames:
-            raise ValueError("idle_frames must be non-empty")
         self.http_streamer = http_streamer
-        if len(idle_frames) >= 3:
-            self._idle_loop = list(idle_frames) + list(idle_frames[-2:0:-1])
-        else:
-            self._idle_loop = list(idle_frames)
-        self._idle_idx = 0
         self.frame_bytes = frame_bytes
         self.block_frames = block_frames
         self.block_pcm_bytes = block_pcm_bytes
@@ -2365,7 +2358,7 @@ class RealTimeHttpPacer(threading.Thread):
         self._lock = threading.Lock()
         self._audio_q = collections.deque()
         self._speech_frames = collections.deque()
-        self._last_frame = self._idle_loop[0]
+        self._last_frame = seed_frame
         self._in_speech = False
         self._stop_ev = threading.Event()
         self._ema_fps = 13.0
@@ -2418,6 +2411,8 @@ class RealTimeHttpPacer(threading.Thread):
             self._last_push_t = now
             self.speech_frames_pushed += n_frames
             self._speech_frames.extend(frames)
+            if frames:
+                self._last_frame = frames[-1]
             max_f = self.block_frames * 4
             while len(self._speech_frames) > max_f:
                 self._speech_frames.popleft()
@@ -2446,27 +2441,18 @@ class RealTimeHttpPacer(threading.Thread):
                 "in_speech": self._in_speech,
             }
 
-    def _next_idle_block(self):
-        out = bytearray(self.block_frames * self.frame_bytes)
-        fb = self.frame_bytes
-        n_loop = len(self._idle_loop)
-        for i in range(self.block_frames):
-            fr = self._idle_loop[self._idle_idx]
-            out[i * fb : (i + 1) * fb] = fr
-            self._last_frame = fr
-            self._idle_idx = (self._idle_idx + 1) % n_loop
-        return bytes(out)
-
-    def _next_speech_block(self, avail):
+    def _next_model_block(self, avail):
         bf = self.block_frames
         fb = self.frame_bytes
         out = bytearray(bf * fb)
         n = len(avail)
         if n == 0:
+            if self._last_frame is None:
+                return None
             self.hold_only_speech_blocks += 1
             if self.hold_only_speech_blocks == 1 or (self.hold_only_speech_blocks % 10 == 0):
                 log(
-                    f"Pacer hold-only speech block (no new GPU frames ready; total={self.hold_only_speech_blocks})",
+                    f"Pacer hold-only block (no new GPU frames ready; total={self.hold_only_speech_blocks})",
                     level="WARN",
                     tag="PACER",
                     event="pacer_hold_only",
@@ -2564,12 +2550,12 @@ class RealTimeHttpPacer(threading.Thread):
                     for _ in range(target_take):
                         avail.append(self._speech_frames.popleft())
 
-                use_speech_video = self._in_speech or len(avail) > 0
-                if use_speech_video:
-                    rgb_blk = self._next_speech_block(avail)
+                rgb_blk = self._next_model_block(avail)
+                if rgb_blk is None:
+                    continue
+                if self._in_speech:
                     self.speech_blocks_emitted += 1
                 else:
-                    rgb_blk = self._next_idle_block()
                     self.idle_blocks_emitted += 1
                 self.blocks_emitted += 1
 
@@ -2622,7 +2608,8 @@ def parse_args():
     # Raw TCP receiver tuning (--listen-tcp)
     p.add_argument("--tcp-timeout", type=float, default=5.0, help="TCP socket read timeout in seconds to detect dead sender (default: 5.0)")
     p.add_argument("--tcp-max-queue-s", type=float, default=60.0, help="Bounded TCP audio receive queue cap in seconds (default: 60.0 for zero dropped words in lockstep mode)")
-    p.add_argument("--realtime-pacer", action="store_true", help="Enable experimental wall-clock real-time pacer (default: off, clean 1:1 lockstep)")
+    p.add_argument("--realtime-pacer", dest="realtime_pacer", action="store_true", default=True, help="Emit one 400 ms HTTP block every 400 ms (default: on)")
+    p.add_argument("--no-realtime-pacer", dest="realtime_pacer", action="store_false", help="Disable the wall-clock pacer and emit HTTP blocks in lockstep with the model")
     p.add_argument("--dec-skip-levels", type=int, default=0, help="Skip top N decoder resolution levels (0=512x512, 1=256x256->512, 2=128x128->512)")
     p.add_argument("--dec-stride", type=int, default=1, help="Decode every Nth frame and blend in-between frames (1=all frames; default: 1)")
     p.add_argument("--max-connections", type=int, default=0, help="Exit cleanly after N TCP client connections (0=unlimited)")
@@ -3059,43 +3046,8 @@ def main():
 
             if http_streamer is not None:
                 if args.realtime_pacer:
-                    t_idle0 = time.perf_counter()
-                    idle_frames = []
-                    for _ in range(4):
-                        lib.step(ctx, sess)
-                        while True:
-                            rdy = lib.frames_ready(sess)
-                            if rdy <= 0:
-                                break
-                            got = lib.pull_frames(ctx, sess, pull_buf, min(rdy, pull_cap))
-                            if got <= 0:
-                                break
-                            mv = memoryview(pull_buf)[: got * frame_bytes]
-                            for fi in range(got):
-                                idle_frames.append(bytes(mv[fi * frame_bytes : (fi + 1) * frame_bytes]))
-                    idle_drain_deadline = time.perf_counter() + 15.0
-                    while time.perf_counter() < idle_drain_deadline:
-                        while True:
-                            rdy = lib.frames_ready(sess)
-                            if rdy <= 0:
-                                break
-                            got = lib.pull_frames(ctx, sess, pull_buf, min(rdy, pull_cap))
-                            if got <= 0:
-                                break
-                            mv = memoryview(pull_buf)[: got * frame_bytes]
-                            for fi in range(got):
-                                idle_frames.append(bytes(mv[fi * frame_bytes : (fi + 1) * frame_bytes]))
-                        st_idle = lib.stats(sess)
-                        if st_idle.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
-                            break
-                        time.sleep(0.005)
-                    log(
-                        f"[live] Realtime pacer idle frames ready ({len(idle_frames)} frames in "
-                        f"{(time.perf_counter() - t_idle0)*1000.0:.0f} ms)"
-                    )
                     pacer = RealTimeHttpPacer(
                         http_streamer=http_streamer,
-                        idle_frames=idle_frames,
                         frame_bytes=frame_bytes,
                         block_frames=block_frames,
                         block_pcm_bytes=block_pcm_bytes,
@@ -3103,7 +3055,16 @@ def main():
                         sync_delay_blocks=2,
                     )
                     http_streamer.pacer_stats_fn = pacer.stats
+                    t_idle0 = time.perf_counter()
+                    while pacer.stats().get("speech_frames_pushed", 0) <= 0:
+                        step_one_block()
                     pacer.start()
+                    while not http_streamer.init_ready.is_set():
+                        step_one_block()
+                    log(
+                        f"[live] Realtime pacer active with native idle "
+                        f"({(time.perf_counter() - t_idle0)*1000.0:.0f} ms to first frames)"
+                    )
                 else:
                     while not http_streamer.init_ready.is_set():
                         http_pcm_accum.extend(zero_chunk_bytes)
@@ -3161,19 +3122,23 @@ def main():
                     if ev is None:
                         if receiver.finished:
                             break
-                        if pacer is None and not receiver.is_connected:
-                            now = time.perf_counter()
-                            if now >= next_idle_tick:
-                                if http_streamer is not None:
-                                    http_pcm_accum.extend(zero_chunk_bytes)
-                                if wav_writer is not None:
-                                    wav_writer.writeframes(zero_chunk_bytes)
-                                total_audio_samples += len(zero_chunk_bytes) // 2
+                        if not receiver.is_connected:
+                            if pacer is not None:
                                 step_one_block()
                                 silence_idle_blocks += 1
-                                next_idle_tick += phrase_s
-                                if next_idle_tick < time.perf_counter():
-                                    next_idle_tick = time.perf_counter()
+                            else:
+                                now = time.perf_counter()
+                                if now >= next_idle_tick:
+                                    if http_streamer is not None:
+                                        http_pcm_accum.extend(zero_chunk_bytes)
+                                    if wav_writer is not None:
+                                        wav_writer.writeframes(zero_chunk_bytes)
+                                    total_audio_samples += len(zero_chunk_bytes) // 2
+                                    step_one_block()
+                                    silence_idle_blocks += 1
+                                    next_idle_tick += phrase_s
+                                    if next_idle_tick < time.perf_counter():
+                                        next_idle_tick = time.perf_counter()
                         continue
 
                     kind = ev[0]

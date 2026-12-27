@@ -50,7 +50,8 @@ Default live launch:
 - HTTP `0.0.0.0:8080` for the viewer, `GET /health`, and `POST /caption` with JSON `{"text":"..."}`
 - `--cfg-scale 1.0 --nfe 3 --dec-skip-levels 0 --dec-stride 1`
 - HTTP encoder `libx264`
-- Overlap stays on. `--nfe 2` is rejected by the model. `--dec-skip-levels 1` softens the face. `--no-overlap` measured slower than real time on this GPU.
+- HTTP pacer on: one 400 ms fMP4 block every 400 ms, using native idle and speech frames
+- Overlap stays on. `--nfe 2` is rejected by the model. `--dec-skip-levels 1` softens the face. `--no-overlap` measured slower than real time on this GPU. `--no-realtime-pacer` restores lockstep emission.
 
 Laptop audio contract: persistent raw TCP, `TCP_NODELAY`, 20 ms / 640-byte frames, idle zeros while connected. When no speech is arriving, the server steps AvatarForcing native idle from the GGUF `audio.idle` features. Captions: `POST /caption` with JSON `{"text":"..."}`. The viewer shows each caption on the fMP4 media clock with the matching speech.
 
