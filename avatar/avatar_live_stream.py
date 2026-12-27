@@ -26,8 +26,9 @@ the Jarvis folder beside this repository. Any other size is rejected.
 
 Laptop contract:
   TCP 1234, bind 0.0.0.0. Headerless 16000 Hz mono signed 16-bit little-endian PCM.
-  20 ms / 640-byte frames. Silent connected chunks step idle. Speech chunks go
-  through push_phrase. Pink noise is mixed on speech chunks only.
+  20 ms / 640-byte frames. Silent chunks and a disconnected sender step the
+  model's native idle. Speech chunks go through push_phrase. Pink noise is
+  mixed on speech chunks only.
   HTTP 8080 viewer at /, GET /health, POST /caption JSON {"text":"..."}.
   Captions follow the fMP4 media clock so text appears with the matching speech.
 
@@ -2913,9 +2914,6 @@ def main():
 
     http_streamer = None
     pacer = None
-    idle_rgb_blocks = []
-    idle_block_idx = 0
-    idle_zero_pcm = b''
     http_rgb_accum = bytearray()
     http_pcm_accum = bytearray()
     block_rgb_bytes = block_frames * frame_bytes
@@ -3060,54 +3058,41 @@ def main():
             zero_chunk_bytes = b"\x00" * phrase_bytes_target
 
             if http_streamer is not None:
-                t_idle0 = time.perf_counter()
-                idle_frames = []
-                for _ in range(4):
-                    lib.step(ctx, sess)
-                    while True:
-                        rdy = lib.frames_ready(sess)
-                        if rdy <= 0:
-                            break
-                        got = lib.pull_frames(ctx, sess, pull_buf, min(rdy, pull_cap))
-                        if got <= 0:
-                            break
-                        mv = memoryview(pull_buf)[: got * frame_bytes]
-                        for fi in range(got):
-                            idle_frames.append(bytes(mv[fi * frame_bytes : (fi + 1) * frame_bytes]))
-                # ROOT-CAUSE FIX (A/V sync): with overlap=True, the async GPU decoder still holds
-                # in-flight idle blocks after the 4 lib.step() calls. Drain ALL of them before
-                # opening TCP port 1234 so leftover idle frames NEVER flush into Chunk 0's audio!
-                idle_drain_deadline = time.perf_counter() + 15.0
-                while time.perf_counter() < idle_drain_deadline:
-                    while True:
-                        rdy = lib.frames_ready(sess)
-                        if rdy <= 0:
-                            break
-                        got = lib.pull_frames(ctx, sess, pull_buf, min(rdy, pull_cap))
-                        if got <= 0:
-                            break
-                        mv = memoryview(pull_buf)[: got * frame_bytes]
-                        for fi in range(got):
-                            idle_frames.append(bytes(mv[fi * frame_bytes : (fi + 1) * frame_bytes]))
-                    st_idle = lib.stats(sess)
-                    if st_idle.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
-                        break
-                    time.sleep(0.005)
-                st_idle = lib.stats(sess)
-                log(
-                    f"[live] Warm idle loop cached ({len(idle_frames)} frames, queued_frames={st_idle.get('queued_frames', 0)} in "
-                    f"{(time.perf_counter() - t_idle0)*1000.0:.0f} ms; 0% GPU burn while idle)"
-                )
-                idle_rgb_blocks = []
-                if idle_frames:
-                    for bi in range(0, len(idle_frames), block_frames):
-                        chunk_f = idle_frames[bi : bi + block_frames]
-                        if len(chunk_f) < block_frames:
-                            chunk_f = chunk_f + [idle_frames[-1]] * (block_frames - len(chunk_f))
-                        idle_rgb_blocks.append(b"".join(chunk_f))
-                idle_block_idx = 0
-                idle_zero_pcm = b"\x00" * block_pcm_bytes
                 if args.realtime_pacer:
+                    t_idle0 = time.perf_counter()
+                    idle_frames = []
+                    for _ in range(4):
+                        lib.step(ctx, sess)
+                        while True:
+                            rdy = lib.frames_ready(sess)
+                            if rdy <= 0:
+                                break
+                            got = lib.pull_frames(ctx, sess, pull_buf, min(rdy, pull_cap))
+                            if got <= 0:
+                                break
+                            mv = memoryview(pull_buf)[: got * frame_bytes]
+                            for fi in range(got):
+                                idle_frames.append(bytes(mv[fi * frame_bytes : (fi + 1) * frame_bytes]))
+                    idle_drain_deadline = time.perf_counter() + 15.0
+                    while time.perf_counter() < idle_drain_deadline:
+                        while True:
+                            rdy = lib.frames_ready(sess)
+                            if rdy <= 0:
+                                break
+                            got = lib.pull_frames(ctx, sess, pull_buf, min(rdy, pull_cap))
+                            if got <= 0:
+                                break
+                            mv = memoryview(pull_buf)[: got * frame_bytes]
+                            for fi in range(got):
+                                idle_frames.append(bytes(mv[fi * frame_bytes : (fi + 1) * frame_bytes]))
+                        st_idle = lib.stats(sess)
+                        if st_idle.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
+                            break
+                        time.sleep(0.005)
+                    log(
+                        f"[live] Realtime pacer idle frames ready ({len(idle_frames)} frames in "
+                        f"{(time.perf_counter() - t_idle0)*1000.0:.0f} ms)"
+                    )
                     pacer = RealTimeHttpPacer(
                         http_streamer=http_streamer,
                         idle_frames=idle_frames,
@@ -3119,11 +3104,11 @@ def main():
                     )
                     http_streamer.pacer_stats_fn = pacer.stats
                     pacer.start()
-                elif idle_rgb_blocks:
-                    # Push one initial idle block so /health init_ready becomes True immediately (0% GPU burn)
-                    http_streamer.push_block(idle_rgb_blocks[0], idle_zero_pcm)
-                    idle_block_idx = 1 % len(idle_rgb_blocks)
-                    log("[live] Clean 1:1 lockstep mode active (zero frame repetition, zero artificial buffer, 0% GPU idle)")
+                else:
+                    while not http_streamer.init_ready.is_set():
+                        http_pcm_accum.extend(zero_chunk_bytes)
+                        step_one_block()
+                    log("[live] Native idle active (GGUF audio.idle features, no cached RGB loop)")
 
             receiver = TcpPcmReceiver(
                 host=bind_host,
@@ -3163,6 +3148,7 @@ def main():
             silence_skipped_chunks = 0
             silence_idle_blocks = 0
             reanchor_requests = 0
+            next_idle_tick = time.perf_counter()
 
             try:
                 while True:
@@ -3170,31 +3156,28 @@ def main():
                         log(f"[tcp] Reached --max-seconds ({args.max_seconds:.2f}s); stopping cleanly.")
                         break
 
-                    ev = receiver.pop_event(timeout=0.05 if pacer is not None else phrase_s)
+                    idle_wait = 0.05 if (pacer is not None or not receiver.is_connected) else phrase_s
+                    ev = receiver.pop_event(timeout=idle_wait)
                     if ev is None:
                         if receiver.finished:
                             break
                         if pacer is None and not receiver.is_connected:
-                            if http_streamer is not None and idle_rgb_blocks:
-                                http_streamer.push_block(idle_rgb_blocks[idle_block_idx], idle_zero_pcm)
-                                idle_block_idx = (idle_block_idx + 1) % len(idle_rgb_blocks)
-                                silence_idle_blocks += 1
-                            elif args.stdout_rgb:
-                                step_one_block()
-                                silence_idle_blocks += 1
+                            now = time.perf_counter()
+                            if now >= next_idle_tick:
+                                if http_streamer is not None:
+                                    http_pcm_accum.extend(zero_chunk_bytes)
                                 if wav_writer is not None:
                                     wav_writer.writeframes(zero_chunk_bytes)
                                 total_audio_samples += len(zero_chunk_bytes) // 2
+                                step_one_block()
+                                silence_idle_blocks += 1
+                                next_idle_tick += phrase_s
+                                if next_idle_tick < time.perf_counter():
+                                    next_idle_tick = time.perf_counter()
                         continue
 
                     kind = ev[0]
                     if kind == "CHUNK":
-                        # FIX (LAN pause-reset): every received chunk, silent or not, goes through the
-                        # model exactly like --stream-wav (same pink noise floor on silent chunks, same
-                        # http_pcm_accum audio). Previously a connected silent chunk was either dropped
-                        # or replaced by the cached front-facing idle pose, which snapped the face back
-                        # to the startup pose at every natural pause. idle_rgb_blocks is now used ONLY
-                        # while no sender is connected (see the ev is None branch above).
                         _, piece, is_silent = ev
                         if is_silent:
                             # Counted only for the disconnect log; no longer skipped.
@@ -3314,9 +3297,7 @@ def main():
                                 "av_pcm_underflows": av_pcm_underflows[0],
                             },
                         )
-                        # Keep model & session 100% warm; schedule clean reanchor for next connection
-                        lib.reanchor(ctx, sess)
-                        reanchor_requests += 1
+                        next_idle_tick = time.perf_counter()
 
                         if args.max_connections > 0 and connections_handled >= args.max_connections:
                             log(f"[tcp] Handled --max-connections ({args.max_connections}); stopping cleanly.")
