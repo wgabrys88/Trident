@@ -2,7 +2,7 @@
 
 Trident is a living organism on a Windows laptop. Its body is `main.py` and `helpers.py`. Speech does not play on the laptop speakers. The laptop streams 16 kHz PCM to a talking-head server on a second computer with an NVIDIA GPU.
 
-This README describes the living two-computer system. Laptop setup lives in `setup_trident.py`. A life lives in `main.py` and `helpers.py`. Setup and run for the avatar server live in `avatar/avatar_live_stream.py`.
+This README describes the living two-computer system. Setup lives in `setup_trident.py`. A life lives in `main.py` and `helpers.py`. The avatar server lives in `avatar/avatar_live_stream.py`.
 
 ## Architecture
 
@@ -36,11 +36,11 @@ The server is stdlib Python. It needs `git`, `cmake`, `ffmpeg`, `nvidia-smi`, an
 From the repository root on the NVIDIA computer:
 
 ```powershell
-python -B avatar/avatar_live_stream.py --setup-only
+python -B setup_trident.py
 python -B avatar/avatar_live_stream.py
 ```
 
-`--setup-only` builds `avatarforcing.dll` and downloads `avatarforcing-f16.gguf` into `avatar/.avatar_live_stream_home` unless that home is already ready. A home is ready only when `.ready` records commit `193d102b91ccc5e8b77d8508749acfc234936228` and the GGUF SHA-256 is `273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d`. Use F16. Do not switch to Q8_0.
+`setup_trident.py` checks the avatar tools, then builds `avatarforcing.dll` and downloads `avatarforcing-f16.gguf` into `avatar/.avatar_live_stream_home` unless that home is already ready. It does not start the server. A home is ready only when `.ready` records commit `193d102b91ccc5e8b77d8508749acfc234936228` and the GGUF SHA-256 is `273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d`. Use F16. Do not switch to Q8_0.
 
 `--home` may point at another ready home. `--ref` may point at another 512x512 portrait. The server rejects any other portrait size.
 
@@ -103,10 +103,10 @@ A life also needs `../reference.wav`, `../.env`, and Cursor's command-line agent
 
 | File | Purpose |
 |---|---|
-| `setup_trident.py` | Laptop environment setup. Creates `.venv`, installs voice packages and models, then stops |
+| `setup_trident.py` | Laptop or NVIDIA setup. Laptop creates `.venv`. NVIDIA checks tools and prepares the avatar home. Then stops |
 | `main.py` | Organism body, heartbeat, and a life |
 | `helpers.py` | Pokka Q8 voice stack, hearing, TCP sender, captions. Independently runnable after setup |
-| `avatar/avatar_live_stream.py` | NVIDIA avatar server, including setup and run |
+| `avatar/avatar_live_stream.py` | NVIDIA avatar server |
 | `avatar/pokka_tcp_sender.py` | Archive standalone sender; a life uses `helpers.py` |
 | `README.md` | This file |
 | `.gitignore` | Tracked-file allowlist |

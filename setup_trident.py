@@ -1,7 +1,7 @@
-"""Create the laptop voice environment and stop.
-Python 3.12+. Creates .venv beside this file, installs Pokka Q8 and the hearing stack, downloads Parakeet and Silero.
-Does not start main.py or helpers.py.
-NVIDIA setup belongs in setup_nvidia(); this laptop half does not implement it.
+"""Create the laptop voice environment or the NVIDIA avatar home, then stop.
+Laptop: Python 3.12+. Creates .venv beside this file, installs Pokka Q8 and the hearing stack, downloads Parakeet and Silero.
+NVIDIA: checks avatar tools, bootstraps or reuses avatar/.avatar_live_stream_home, verifies the F16 GGUF SHA-256.
+Does not start main.py, helpers.py, or the avatar server.
 """
 import shutil, subprocess, sys, urllib.request
 from pathlib import Path
@@ -43,9 +43,54 @@ def setup_laptop():
         if not target.is_file():
             urllib.request.urlretrieve(f'https://huggingface.co/{repo}/resolve/{revision}/{name}', target)
 
+def is_nvidia_computer():
+    """True when nvidia-smi reports a GPU. The laptop Iris Xe does not."""
+    if shutil.which('nvidia-smi') is None:
+        return False
+    try:
+        subprocess.check_output(['nvidia-smi', '-L'], stderr=subprocess.DEVNULL, timeout=10)
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return False
+
 def setup_nvidia():
-    """NVIDIA half. The NVIDIA agent will add avatar-server setup here. This laptop half does not implement it."""
-    raise SystemExit('setup_nvidia() is not implemented on this laptop half.')
+    """Check avatar tools, bootstrap or reuse the avatar home, verify the GGUF hash, then stop.
+    Does not start the avatar server.
+    """
+    if not is_nvidia_computer():
+        raise SystemExit('setup_nvidia() needs an NVIDIA GPU and nvidia-smi.')
+    sys.path.insert(0, str(ROOT / 'avatar'))
+    import avatar_live_stream as avatar
+
+    missing = [tool for tool in ('git', 'cmake', 'ffmpeg', 'nvidia-smi') if shutil.which(tool) is None]
+    if missing:
+        raise SystemExit('Missing required tools on PATH: ' + ', '.join(missing))
+    cuda_bin = avatar.find_cuda_bin()
+    if not cuda_bin:
+        raise SystemExit('CUDA Toolkit (nvcc.exe) not found.')
+    vcvars = avatar.find_vcvars64()
+    if not vcvars:
+        raise SystemExit('Visual Studio Build Tools (vcvars64.bat) not found.')
+    ninja = subprocess.run(
+        f'call "{vcvars}" && where ninja && ninja --version',
+        shell=True, capture_output=True, text=True,
+    )
+    if ninja.returncode != 0:
+        raise SystemExit('ninja not found after vcvars64.bat.')
+
+    home = avatar.default_home_dir()
+    if avatar.is_home_ready(home):
+        print(f'Avatar home ready: {home}')
+        print(f'GGUF SHA-256 {avatar.AF_GGUF_SHA256}')
+        return
+    avatar.bootstrap_home(home)
+    if not avatar.is_home_ready(home):
+        raise SystemExit(f'Avatar home is not ready: {home}')
+    print(f'Avatar home ready: {home}')
+    print(f'GGUF SHA-256 {avatar.AF_GGUF_SHA256}')
 
 if __name__ == '__main__':
-    setup_laptop()
+    if is_nvidia_computer():
+        setup_nvidia()
+    else:
+        setup_laptop()
