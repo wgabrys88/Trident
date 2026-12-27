@@ -15,7 +15,7 @@ Trident is not an agent that runs tasks, and it is not a tool with a goal.
 | Second mind & fast reflex | Jev (`typesafe/jev-1.14` on OpenRouter) for typed decisions and locating (~0.1 s), and as the binary router for the warm server's fast voice reflex with GPT-6 Luna (`openai/gpt-6-luna`, OpenRouter SSE) |
 | Memory between lives | `memory.png`: one image the organism draws, plus workspace files |
 | Tracked files | `main.py`, `helpers.py`, `README.md`, `.gitignore` |
-| Living branch | `runner-h-self-evolve` (`main` is the clean 2 Dec 2026 baseline) |
+| Living branch | `runner-h-self-evolve` (`main` holds the fast-forwarded 27 Dec 2026 voice-stack baseline; the prior 2 Dec 2026 `main` is preserved at tag `BEFORE-VOICE-STACK-MAIN-2026-12-02`) |
 | Written | 2026-12-02; audited line by line and rewritten against live code and runs on 2026-12-27. Facts carry the date they were observed. |
 
 Labels used in this file:
@@ -771,7 +771,7 @@ These rules are for anyone who works on Trident from outside a life: reading it,
 10. **Never create `AGENTS.md` or `CLAUDE.md` in or above the Trident folder.** Cursor would load them into every mind as hidden orders.
 11. **Never open `..\.env`, `agent\` or `store.db`, and never print a key.** They hold a key and account data.
 12. **Protect the owner's privacy.** Journals, `evidence\` and `memory.png` hold personal data: screenshots of chats, calls and accounts. Never quote, attach or publish them unredacted. Write "the owner"; put no names, usernames, emails, account names or user paths in commits, tags or this file (write `$env:USERPROFILE`).
-13. **Git.** The repository is public. Commit only `main.py`, `helpers.py`, `README.md` and `.gitignore`. Never force-push, amend, rebase, or delete or move tags or branches. The living body is on `runner-h-self-evolve`; `main` is the clean 2 Dec baseline.
+13. **Git.** The repository is public. Commit only `main.py`, `helpers.py`, `README.md` and `.gitignore`. Never force-push, amend, rebase, or delete or move tags or branches. The living body evolves on `runner-h-self-evolve`; `main` holds the fast-forwarded 27 Dec 2026 baseline (the 2 Dec 2026 pre-voice `main` is preserved at tag `BEFORE-VOICE-STACK-MAIN-2026-12-02`).
 14. **One change at a time**, each in its own commit, with its dated reason in the [change log](#20-change-log). An edit is not proven behaviour: call it UNPROVEN until a life shows it.
 15. **Label every claim** and give its date. Name functions, not line numbers; line numbers go stale.
 16. **When the organism has edited its own body, the owner decides what is kept** ([section 7.2](#72-the-body-as-inheritance)).
@@ -1187,7 +1187,7 @@ Refreshed on 27 Dec 2026. None of these is decided until the owner chooses it; e
 | 2 | **Adaptive Brain ↔ Fast Reflex (Luna) gearshift & floor lock** | Auto-abort in-flight Luna (`cut.set()`) when the brain speaks or holds executive floor control so double-answers never occur, while letting the brain toggle Luna ON (quiet 1:1 / fast X Spaces) or OFF (deep agency) | Small change in `helpers.py`; keep the organism in control of the toggle |
 | 3 | **Voice + desktop async concurrency** | Shorter blocking `listen()` windows or a lightweight helper mind for background chat/file reports so Trident never drops a report while courteously holding a live voice floor | Behavioural / usage pattern; avoid adding harness control |
 | 4 | **Lightweight voice observability & unproven edge checks** | Log `[trident-brain]` spoken lines into `heard.txt` alongside `[trident-fast]`, add timestamps to `voice.err.log`, and verify Jev's side-talk `ignore` path + live barge-in during streaming Luna | Small, clean plumbing; zero new dependencies |
-| 5 | **Optional later: unattended soak test** | 15-minute unattended Android `Audio-Probe` stress run when ready | Time only |
+| 5 | **Optional later: unattended soak test** | 15-minute unattended voice and avatar stress run when ready | Time only |
 
 **Longer-term ideas (open since 2 Dec 2026):**
 
@@ -1198,10 +1198,10 @@ Refreshed on 27 Dec 2026. None of these is decided until the owner chooses it; e
 | 8 | Let `wake()` name a model for a new mind | The organism could mix fast minds with deep ones | One line; an unavailable model name ends the life |
 | 9 | Keep a local lineage branch (one local commit per rebirth, never pushed) | Readable generation-by-generation evolution history | Git writes by the body; branch must stay private |
 | 10 | Drop a small billing file into the workspace | Gives the organism truth about spend | Owner's time; nothing in the body |
-| 11 | Choose a license and consider making `runner-h-self-evolve` the default branch | Clarity for public readers | Owner's choice; no code |
+| 11 | Choose a license | Clarity for public readers | Owner's choice; no code |
 
 **Settled out (do not re-propose without new evidence):**
-- **No merge to `main`** (`main` stays the clean 2 Dec baseline; Trident lives and evolves on `runner-h-self-evolve`).
+- **Active work stays on `runner-h-self-evolve`** (`main` was fast-forwarded on 27 Dec 2026 after tagging the 2 Dec pre-voice commit as `BEFORE-VOICE-STACK-MAIN-2026-12-02`; `main` moves only when the owner explicitly approves).
 - **No further TTS model evaluations** (Pocket-TTS on Vulkan is locked in; Chatterbox is permanently stripped).
 - **No VB-Cable inside Trident** and no echo-cancellation rabbit holes (open-speaker WASAPI echo guard proved 0 self-echo on 26 Dec).
 - **No sentence in `WAKE` telling the organism to stay out of `.env`**, one model per life for now, and the `try/except` view guard in `Life.waking()` stays.
@@ -1215,7 +1215,7 @@ An honest list for whoever continues. Updated 27 Dec 2026.
 - **Still UNPROVEN in a live life:** a timed `rebirth(seconds)` wait on the 23 Dec `Pulse` fix, live acoustic barge-in during streaming GPT-6 Luna on Pocket-TTS, and several `--work` workspaces sharing the warm voice server in a live room.
 - **No private file was opened:** not `..\.env`, `store.db`, or `agent\`.
 - **`records()` does not read the old journal format** of the 11 Nov body, and **`keys()` sends virtual keys without scan codes** (some games ignore virtual keys).
-- **No license was chosen, and the default branch on GitHub was not changed.**
+- **No license was chosen.** (`main` was fast-forwarded on 27 Dec 2026 to the voice-stack baseline after anchoring the 2 Dec 2026 commit at tag `BEFORE-VOICE-STACK-MAIN-2026-12-02`.)
 - **The comparison in [section 16](#16-compared-with-other-computer-use-agents)** still rests on public pages read on 2 Dec 2026, not on running those systems.
 
 ## 19. History
@@ -1258,6 +1258,7 @@ Older records stay in git:
 
 | Record | How to read it |
 |---|---|
+| Pre-voice 2 Dec 2026 `main` baseline | `git cat-file -p BEFORE-VOICE-STACK-MAIN-2026-12-02` |
 | Full 12-minute 3-way organism run of 26 Dec | `git cat-file -p trident-organism-live-3way-2026-12-26` |
 | Live 2-party Pocket-TTS voice run of 26 Dec | `git cat-file -p trident-voice-live-chatgpt-2026-12-26` |
 | The briefing of 16 Nov | `git log -1 --format=%B 13ed337` |
@@ -1277,6 +1278,7 @@ From 2 Dec 2026 on, each significant change adds its entry here, newest first. E
 Full multi-phase Red/Blue line-by-line audit and rewrite of `README.md` against `main.py` (427 lines), `helpers.py` (1,009 lines), git history/tags, and the verified 26 Dec live runs (`main.py` and `helpers.py` untouched):
 
 - **Fixed untrue/stale claims:** corrected `listen()` / `_EarSegmenter` pause from 1.2 s to 0.6 s; removed false claim that rest ends the warm audio server (rest calls `reflex('off')` and leaves the detached server running); removed false claim that a failed view crashes a life (`Life.waking()` catches and records view failures); removed legacy pre-playback mic-frame-drop wording and documented actual `ear_loop()` echo cancellation, 0.06/0.04 floor, 0.7/0.45 VAD threshold and 0.45 s post-speech tail guard; corrected `reference.wav` reload rule (requires warm server restart); updated helper count (24 total: 20 in `main.py` + 4 in `helpers.py`, adding `ensure_voice()`), CLI parameter count (5), `.gitignore` tracked-file count (4), and codebase size (427 + 1,009 lines, replacing stale 603-line claim); removed nonexistent `history\` folder reference; scrubbed owner-name privacy slips in historical changelog entries (Rule 12).
+- **Synced branch/tag facts & backlog:** updated branch references after fast-forwarding `main` to the 27 Dec 2026 voice-stack baseline (preserving the 2 Dec 2026 commit at tag `BEFORE-VOICE-STACK-MAIN-2026-12-02`), and removed the retired `Audio-Probe` reference from the backlog.
 - **Updated diagrams & history:** rewrote Diagram 4.1 (`The parts`) and Diagram 4.2 (`One life in time`) to reflect `helpers.py`, the named pipe, `heard.txt`, and the fast reflex; updated the History timeline and records table through 26 Dec; added [section 11.5](#115-live-voice-and-organism-runs-on-26-dec-2026) covering the 26 Dec live runs from both technical and meta-behavioral perspectives; refreshed [section 12](#12-known-weak-points), [section 17](#17-ideas-for-what-comes-next), [section 18](#18-what-this-revision-did-not-do) and [section 21](#21-glossary).
 
 ### 26 Dec 2026 (live proof runs)
