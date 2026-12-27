@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
 r"""
-avatar_live_stream.py — Self-contained Live Streaming Avatar Engine (AvatarForcing C API).
+avatar_live_stream.py — NVIDIA talking-head server for Trident.
 
-True live audio-chunk streaming engine (PE-DMLW, Windows 11, CUDA 12.x, GTX 1060 6GB+):
-  1. First run in any empty directory: checks prerequisites (git, cmake, Visual Studio
-     Build Tools, nvcc CUDA, ffmpeg), clones mudler/avatarforcing.cpp (commit 193d102
-     + ggml submodule), applies the verified 6-file Win32 patch, compiles
-     avatarforcing.dll (CUDA + static ggml), downloads avatarforcing-f16.gguf (703.8 MB),
-     and marks <home>/.ready.
-  2. Every subsequent run: skips setup immediately, loads avatarforcing.dll + GGUF
-     model ONCE onto the GPU (stays warm), runs the hidden idle primer once, and
-     streams incoming 16 kHz mono int16 PCM audio chunks -> 512x512 RGB frames!
+This computer runs the avatar server. The laptop runs main.py and helpers.py
+and sends speech here.
 
-Three streaming inputs (same 16 kHz mono s16le PCM core, zero Windows mic libs):
-  --stream-wav <file.wav>   Stream any audio file chunk-by-chunk (optional --realtime)
-  --stdin-pcm               Read raw 16 kHz mono s16le PCM continuously from stdin
-  --listen-tcp [HOST:]PORT  Persistent raw TCP PCM server (stays warm across reconnects)
+Obtain the living branch:
+  git clone --branch runner-h-self-evolve --single-branch https://github.com/wgabrys88/Trident.git Trident
 
-Outputs (use any combination):
-  --out <file.mp4>          Encode 512x512 RGB frames live to H.264 BT.709 + mux clean audio
-  --stdout-rgb              Write raw 512x512 uint8 RGB frames to stdout (logs go to stderr)
-  --http-port <PORT>        Built-in synced fMP4 over HTTP live viewer (Chrome Windows/Android)
+Required tools on PATH: git, cmake, ffmpeg, nvidia-smi, Python 3.
+First run also needs CUDA nvcc, Visual Studio vcvars64.bat, and ninja after vcvars.
 
-Calmer 4/5 defaults baked in:
-  cfg_scale=1.6, seed=108, audio_mode="raw", nfe=6, subtle -50 dBFS pink-noise floor
-  on silent chunks (disable with --no-pink-floor).
+Setup and run:
+  python -B avatar/avatar_live_stream.py --setup-only
+  python -B avatar/avatar_live_stream.py
 
-Usage:
-  python avatar_live_stream.py --ref portrait.png --stream-wav speech.wav --out live.mp4
-  ffmpeg -i speech.wav -f s16le -ac 1 -ar 16000 pipe:1 | python avatar_live_stream.py --ref portrait.png --stdin-pcm --out live.mp4
-  python avatar_live_stream.py --ref portrait.png --listen-tcp 127.0.0.1:1234 --out live.mp4
-  python avatar_live_stream.py --setup-only
+First run builds avatarforcing.dll from mudler/avatarforcing.cpp at
+193d102b91ccc5e8b77d8508749acfc234936228 and downloads avatarforcing-f16.gguf.
+The ready home is reused only when .ready commit matches and the GGUF SHA-256 is
+273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d.
+Later runs load that warm model.
+
+Portrait: pass --ref, or place a face-centred 512x512 wojciech_portrait.png in
+the Jarvis folder beside this repository. Any other size is rejected.
+
+Laptop contract:
+  TCP 1234, bind 0.0.0.0. Headerless 16000 Hz mono signed 16-bit little-endian PCM.
+  20 ms / 640-byte frames. Silent connected chunks step idle. Speech chunks go
+  through push_phrase. Pink noise is mixed on speech chunks only.
+  HTTP 8080 viewer at /, GET /health, POST /caption JSON {"text":"..."}.
+  Omitted delay_ms becomes 2200.
+
+Other inputs: --stream-wav, --stdin-pcm. Other outputs: --out, --stdout-rgb.
 """
 import argparse
 import array
@@ -69,7 +70,8 @@ import wave
 AF_REPO_URL = "https://github.com/mudler/avatarforcing.cpp"
 AF_COMMIT = "193d102b91ccc5e8b77d8508749acfc234936228"
 AF_GGUF_URL = "https://huggingface.co/mudler/avatarforcing-cpp-gguf/resolve/main/avatarforcing-f16.gguf"
-AF_GGUF_MIN_BYTES = 500_000_000
+AF_GGUF_SHA256 = "273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d"
+AF_GGUF_BYTES = 703_769_248
 
 AVATARFORCING_ABI_VERSION = 1
 AVATARFORCING_LIVE_QUEUE_FULL = -2
@@ -227,15 +229,6 @@ def _list_local_ipv4s():
             ip = info[4][0]
             if ip and not ip.startswith("127."):
                 ips.add(ip)
-    except Exception:
-        pass
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("192.168.16.1", 80))
-        ip = s.getsockname()[0]
-        if ip and not ip.startswith("127."):
-            ips.add(ip)
-        s.close()
     except Exception:
         pass
     return sorted(ips)
@@ -473,6 +466,57 @@ def default_home_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".avatar_live_stream_home")
 
 
+def jarvis_dir():
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.dirname(repo_dir)
+
+
+def default_ref_path():
+    return os.path.join(jarvis_dir(), "wojciech_portrait.png")
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def gguf_matches(path):
+    return (
+        os.path.isfile(path)
+        and os.path.getsize(path) == AF_GGUF_BYTES
+        and sha256_file(path) == AF_GGUF_SHA256
+    )
+
+
+def portrait_size(path):
+    out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=p=0", path,
+        ],
+        text=True,
+        **_NO_WINDOW,
+    ).strip()
+    width_s, height_s = out.split(",")[:2]
+    return int(width_s), int(height_s)
+
+
+def resolve_ref(explicit):
+    path = os.path.abspath(explicit) if explicit else default_ref_path()
+    if not os.path.isfile(path):
+        raise SystemExit(
+            "ERROR: portrait not found. Pass --ref <512x512 image> or place "
+            "wojciech_portrait.png in the Jarvis folder beside this repository."
+        )
+    width, height = portrait_size(path)
+    if (width, height) != (512, 512):
+        raise SystemExit(f"ERROR: portrait must be 512x512, got {width}x{height}: {path}")
+    return path
+
+
 def home_paths(home):
     dll_name = "avatarforcing.dll" if os.name == "nt" else "libavatarforcing.so"
     return {
@@ -487,12 +531,13 @@ def home_paths(home):
 
 def is_home_ready(home):
     p = home_paths(home)
-    return (
-        os.path.isfile(p["ready"])
-        and os.path.isfile(p["dll"])
-        and os.path.isfile(p["gguf"])
-        and os.path.getsize(p["gguf"]) > AF_GGUF_MIN_BYTES
-    )
+    if not (os.path.isfile(p["ready"]) and os.path.isfile(p["dll"]) and os.path.isfile(p["gguf"])):
+        return False
+    with open(p["ready"], "r", encoding="utf-8") as handle:
+        stamp = json.load(handle)
+    if stamp.get("commit") != AF_COMMIT:
+        return False
+    return gguf_matches(p["gguf"])
 
 
 def find_cuda_bin():
@@ -552,8 +597,8 @@ def detect_cuda_arch():
             stderr=subprocess.DEVNULL, text=True, timeout=5, **_NO_WINDOW,
         ).strip().splitlines()[0].strip()
         return out.replace(".", "")
-    except Exception:
-        return "61"
+    except Exception as exc:
+        raise RuntimeError("nvidia-smi did not report a CUDA compute capability") from exc
 
 
 def run_cmd(cmd, cwd=None, step="command", shell=False):
@@ -682,9 +727,17 @@ def bootstrap_home(home):
     if not os.path.isfile(p["dll"]):
         raise RuntimeError(f"Expected shared library not produced: {p['dll']}")
 
-    # 4. Download avatarforcing-f16.gguf
-    if not (os.path.isfile(p["gguf"]) and os.path.getsize(p["gguf"]) > AF_GGUF_MIN_BYTES):
+    # 4. Download avatarforcing-f16.gguf and pin it by SHA-256
+    if os.path.isfile(p["gguf"]) and not gguf_matches(p["gguf"]):
+        os.remove(p["gguf"])
+    if not gguf_matches(p["gguf"]):
         download_file(AF_GGUF_URL, p["gguf"], "avatarforcing-f16.gguf")
+    if not gguf_matches(p["gguf"]):
+        if os.path.isfile(p["gguf"]):
+            os.remove(p["gguf"])
+        raise RuntimeError(
+            f"avatarforcing-f16.gguf SHA-256 mismatch; expected {AF_GGUF_SHA256}"
+        )
 
     # 5. Write .ready stamp
     stamp = {
@@ -1804,18 +1857,11 @@ class Fmp4HttpStreamer:
             "-movflags", "frag_keyframe+empty_moov+default_base_moof",
             "pipe:1",
         ]
-        try:
-            p = subprocess.run(probe_cmd, capture_output=True, timeout=10, **_NO_WINDOW)
-            if p.returncode == 0 and len(p.stdout) > 0:
-                return "h264_nvenc", nvenc_args
-            err_line = (p.stderr.decode("utf-8", "replace").strip().splitlines() or ["unknown error"])[0]
-        except Exception as exc:
-            err_line = str(exc)
-
-        if requested == "nvenc":
-            raise RuntimeError(f"Requested --http-encoder nvenc failed probe: {err_line}")
-        log(f"[http] h264_nvenc unavailable ({err_line}); falling back to libx264 (ultrafast zerolatency)")
-        return "libx264", x264_args
+        p = subprocess.run(probe_cmd, capture_output=True, timeout=10, **_NO_WINDOW)
+        if p.returncode == 0 and len(p.stdout) > 0:
+            return "h264_nvenc", nvenc_args
+        err_line = (p.stderr.decode("utf-8", "replace").strip().splitlines() or ["unknown error"])[0]
+        raise RuntimeError(f"Requested --http-encoder nvenc failed: {err_line}")
 
     def start(self):
         # 1. Bind ephemeral localhost TCP socket for ffmpeg raw PCM audio input
@@ -2667,9 +2713,23 @@ class RealTimeHttpPacer(threading.Thread):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Self-contained Live Streaming Avatar Engine (AvatarForcing C API via ctypes)."
+        description=(
+            "NVIDIA talking-head server. First run builds and downloads unless a matching "
+            "warm --home is reused. Default launch listens on TCP 1234 and HTTP 8080."
+        ),
+        epilog=(
+            "Living launch: python -B avatar/avatar_live_stream.py\n"
+            "Setup only: python -B avatar/avatar_live_stream.py --setup-only\n"
+            "Portrait: --ref, or wojciech_portrait.png in the Jarvis folder beside the repo.\n"
+            "Laptop sends 16 kHz mono s16le PCM to TCP 1234 and POST /caption on HTTP 8080."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--ref", default=None, help="Portrait image (512x512 PNG/JPG)")
+    p.add_argument(
+        "--ref",
+        default=None,
+        help="512x512 portrait. Default: wojciech_portrait.png in the Jarvis folder beside the repository",
+    )
     src = p.add_mutually_exclusive_group()
     src.add_argument("--stream-wav", default=None, help="Stream an audio file chunk-by-chunk (16kHz s16le)")
     src.add_argument("--stdin-pcm", action="store_true", help="Read raw 16kHz mono s16le PCM from stdin until EOF")
@@ -2685,13 +2745,13 @@ def parse_args():
     p.add_argument("--phrase-ms", type=int, default=400, help="Audio accumulation before push_phrase in ms (default: 400 = 1 block)")
     p.add_argument("--realtime", action="store_true", help="Pace --stream-wav at 1x real-time wall clock")
     p.add_argument("--loop", action="store_true", help="Repeat --stream-wav continuously until the process is stopped")
-    p.add_argument("--cfg-scale", type=float, default=1.6, help="Audio CFG scale (calmer 4/5 default: 1.6)")
-    p.add_argument("--seed", type=int, default=108, help="Motion noise seed (calmer 4/5 default: 108)")
-    p.add_argument("--nfe", type=int, default=6, help="Sampler NFE steps (live default: 6)")
+    p.add_argument("--cfg-scale", type=float, default=1.0, help="Audio CFG scale (default: 1.0)")
+    p.add_argument("--seed", type=int, default=108, help="Motion noise seed (default: 108)")
+    p.add_argument("--nfe", type=int, default=3, help="Sampler NFE steps (default: 3)")
     p.add_argument("--backend", default="cuda", help="Backend: cuda, cpu, vulkan (default: cuda)")
     p.add_argument("--no-overlap", dest="overlap", action="store_false", default=True, help="Disable overlapped GPU decode thread")
-    p.add_argument("--no-pink-floor", dest="pink_floor", action="store_false", default=True, help="Disable -50 dBFS pink-noise floor on silent chunks")
-    p.add_argument("--reanchor-every", type=int, default=None, help="Blocks before idle reanchor (default: 0 for file/stdin, 112 for --listen-tcp)")
+    p.add_argument("--no-pink-floor", dest="pink_floor", action="store_false", default=True, help="Disable -50 dBFS pink-noise mix on speech chunks")
+    p.add_argument("--reanchor-every", type=int, default=None, help="Blocks before idle reanchor (default: 0 for file/stdin, 38 for --listen-tcp with max defer 75)")
     p.add_argument("--crf", type=int, default=14, help="x264 CRF for --out MP4 (default: 14)")
 
     # Raw TCP receiver tuning (--listen-tcp)
@@ -2699,15 +2759,15 @@ def parse_args():
     p.add_argument("--tcp-max-queue-s", type=float, default=60.0, help="Bounded TCP audio receive queue cap in seconds (default: 60.0 for zero dropped words in lockstep mode)")
     p.add_argument("--realtime-pacer", action="store_true", help="Enable experimental wall-clock real-time pacer (default: off, clean 1:1 lockstep)")
     p.add_argument("--dec-skip-levels", type=int, default=0, help="Skip top N decoder resolution levels (0=512x512, 1=256x256->512, 2=128x128->512)")
-    p.add_argument("--dec-stride", type=int, default=1, help="Decode every Nth frame and smoothly blend in-between frames (1=all frames, 2=half-rate smooth blend)")
+    p.add_argument("--dec-stride", type=int, default=1, help="Decode every Nth frame and blend in-between frames (1=all frames; default: 1)")
     p.add_argument("--max-connections", type=int, default=0, help="Exit cleanly after N TCP client connections (0=unlimited)")
     p.add_argument("--max-seconds", type=float, default=0.0, help="Stop cleanly after emitting S seconds of video in --listen-tcp mode (0=unlimited)")
     p.add_argument("--silence-dbfs", type=float, default=-48.0, help="RMS dBFS threshold below which a TCP chunk is treated as silence (default: -48.0)")
 
     # Built-in synced fMP4 HTTP live viewer
-    p.add_argument("--http-port", type=int, default=0, help="Enable built-in synced fMP4 HTTP live viewer on this port (0=disabled, e.g. 8080)")
+    p.add_argument("--http-port", type=int, default=8080, help="Built-in synced fMP4 HTTP live viewer port (default: 8080; 0 disables)")
     p.add_argument("--http-host", default="0.0.0.0", help="Bind address for built-in HTTP live viewer (default: 0.0.0.0)")
-    p.add_argument("--http-encoder", choices=["auto", "nvenc", "x264"], default="auto", help="Video encoder for HTTP fMP4 stream (default: auto)")
+    p.add_argument("--http-encoder", choices=["nvenc", "x264"], default="x264", help="Video encoder for HTTP fMP4 stream (default: x264)")
     p.add_argument("--record-mp4", default=None, help="Save the full live fMP4 stream directly to a file (pass 'auto' to save next to the run log in logs/)")
     p.add_argument("--record-raw-mp4", default=None, help="Save raw model-output RGB video-only MP4 straight from emit_ready_frames() before HTTP muxing (pass 'auto' for logs/)")
     p.add_argument("--test-visualizer", action="store_true", help="Isolation test: stream a smooth 25fps FFmpeg music visualizer over HTTP (0%% GPU, bypasses avatar model)")
@@ -2908,10 +2968,9 @@ def main():
         log("Setup verified. Exiting (--setup-only).")
         return
 
-    if not args.ref or not os.path.isfile(args.ref):
-        sys.exit(f"ERROR: --ref portrait not found: {args.ref}")
+    args.ref = resolve_ref(args.ref)
     if not (args.stream_wav or args.stdin_pcm or args.listen_tcp):
-        sys.exit("ERROR: Provide --stream-wav <file.wav>, --stdin-pcm, or --listen-tcp [HOST:]PORT (or --setup-only).")
+        args.listen_tcp = "1234"
     if not (args.out or args.stdout_rgb or args.http_port > 0):
         sys.exit("ERROR: Provide --out <file.mp4>, --stdout-rgb, and/or --http-port <PORT>.")
 
@@ -2921,10 +2980,8 @@ def main():
     heartbeat = None
 
     # 1. Cold-start load model ONCE onto GPU (stays warm!)
-    if args.dec_skip_levels > 0:
-        os.environ["AVATARFORCING_DEC_SKIP_LEVELS"] = str(args.dec_skip_levels)
-    if args.dec_stride > 1:
-        os.environ["AVATARFORCING_DEC_STRIDE"] = str(args.dec_stride)
+    os.environ["AVATARFORCING_DEC_SKIP_LEVELS"] = str(args.dec_skip_levels)
+    os.environ["AVATARFORCING_DEC_STRIDE"] = str(args.dec_stride)
     lib = AvatarForcingLib(p["dll"])
     t_load0 = time.perf_counter()
     ctx = lib.load(p["gguf"], {"backend": args.backend, "overlap": bool(args.overlap)})

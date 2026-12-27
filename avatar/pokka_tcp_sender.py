@@ -6,7 +6,7 @@ peak ceiling -1.5 dBFS) -> 20 ms s16le TCP stream (Windows 1 ms timer), with a d
 HTTP thread posting live captions to /caption without ever delaying the 20 ms audio clock.
 
 Every run automatically writes a complete forensic bundle to:
-  C:\Users\eb-wjt\Downloads\trident-avatar-bridge\logs\pokka_run_YYYYMMDD_HHMMSS\
+  <this script>/logs/pokka_run_YYYYMMDD_HHMMSS/
     - sender.log          (full timestamped console + event log)
     - sent_audio_16k.wav  (exact byte-for-byte 16 kHz mono s16le audio sent over TCP)
     - chunks.csv          (per-chunk wall/mono timestamps, dt_ms, late_ms, send_ms, q_len, active, rms_dbfs)
@@ -31,8 +31,9 @@ import wave
 import numpy as np
 from scipy.signal import resample_poly
 
-REFERENCE_WAV = r'C:\Users\eb-wjt\Downloads\Jarvis\reference.wav'
-DEFAULT_LOG_ROOT = r'C:\Users\eb-wjt\Downloads\trident-avatar-bridge\logs'
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REFERENCE_WAV = os.path.join(os.path.dirname(os.path.dirname(_SCRIPT_DIR)), 'reference.wav')
+DEFAULT_LOG_ROOT = os.path.join(_SCRIPT_DIR, 'logs')
 
 POKKA_SR = 24000
 SAMPLE_RATE = 16000
@@ -495,7 +496,7 @@ def pcts(vals):
 
 def main():
     ap = argparse.ArgumentParser(description='Direct Pokka Q8 -> raw TCP 16kHz s16le sender + /caption sync + forensic logging')
-    ap.add_argument('--host', default='192.168.16.31')
+    ap.add_argument('--host', required=True, help='Avatar server LAN host')
     ap.add_argument('--port', type=int, default=1234)
     ap.add_argument('--caption-url', default=None, help='Override caption POST URL (default http://<host>:8080/caption; "" disables)')
     ap.add_argument('--duration', type=float, default=0.0, help='Optional max stream duration in seconds (0 = play full script)')

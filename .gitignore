@@ -5,3 +5,5 @@
 !/helpers.py
 !/avatar/
 !/avatar/*
+/avatar/logs/
+/avatar/.avatar_live_stream_home/
