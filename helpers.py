@@ -637,7 +637,7 @@ def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None
             emitted += len(chunks)
 
     eff_lang, eff_variety = _resolve_pokka_lang(lang, variety)
-    for pcm in tts.stream(text, lang=eff_lang, voice=voice, variety=eff_variety):
+    for pcm in tts.stream(text, lang=eff_lang, voice=voice, variety=eff_variety, pause_seconds=0, paragraph_pause_seconds=0):
         if abort is not None and abort.is_set(): return emitted
         arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
         if not arr.size: continue
@@ -661,10 +661,18 @@ def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None
         pending.clear()
     return emitted
 
+def _sentences(text):
+    return [part for part in re.split(r'(?<=[.!?])\s+', text.strip()) if part]
+
+def _synth_chunks(tts, voice, text, caption, preroll_chunks, lang, variety):
+    ready = collections.deque()
+    _pokka_stream_to_queue(tts, voice, text, ready, caption=caption, preroll_chunks=preroll_chunks, lang=lang, variety=variety)
+    return ready
+
 def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None):
     """Stream text through Pokka Q8 to the Avatar TCP server without starting Trident."""
     if isinstance(items, str):
-        pairs = [(_normalize_speech(items), 0.5)]
+        pairs = [(_normalize_speech(items), 0.0)]
     else:
         pairs = []
         for entry in items:
@@ -676,6 +684,11 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
             if cleaned: pairs.append((cleaned, pause_s))
     pairs = [(txt, pause_s) for txt, pause_s in pairs if txt]
     if not pairs: return
+    units = []
+    for text, pause_s in pairs:
+        parts = _sentences(text)
+        for index, part in enumerate(parts):
+            units.append((part, pause_s if index + 1 == len(parts) else 0.0))
     target_host, target_port, target_cap = _resolve_avatar_target(host, port, caption_url)
     tts, voice = _init_pokka(max_ref_seconds=max_ref_seconds)
     chunk_queue = collections.deque()
@@ -686,13 +699,22 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
     try:
         if not pacer.connected.wait(3.0):
             raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable') from pacer.failed
-        for idx, (text, pause_s) in enumerate(pairs):
-            _pokka_stream_to_queue(tts, voice, text, chunk_queue, caption=text,
-                                   preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS if idx == 0 else 0,
-                                   lang=lang, variety=variety)
-            if idx + 1 < len(pairs) and pause_s > 0:
+        ready = _synth_chunks(tts, voice, units[0][0], units[0][0], AVATAR_STREAM_PREROLL_CHUNKS, lang, variety)
+        if len(units) > 1:
+            ready.extend(_synth_chunks(tts, voice, units[1][0], units[1][0], 0, lang, variety))
+        chunk_queue.extend(ready)
+        if units[0][1] > 0 and len(units) == 1:
+            gap = max(1, int(round(units[0][1] / AVATAR_CHUNK_DT)))
+            chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
+        for index in range(2, len(units)):
+            chunk_queue.extend(_synth_chunks(tts, voice, units[index][0], units[index][0], 0, lang, variety))
+            pause_s = units[index - 1][1]
+            if pause_s > 0:
                 gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
                 chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
+        if len(units) > 1 and units[-1][1] > 0:
+            gap = max(1, int(round(units[-1][1] / AVATAR_CHUNK_DT)))
+            chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
         while chunk_queue: time.sleep(0.05)
         time.sleep(0.3)
     finally:
