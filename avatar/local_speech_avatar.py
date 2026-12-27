@@ -13,6 +13,7 @@ import glob
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -304,7 +305,14 @@ class AvatarForcingLib:
         return json.loads(s) if s else {}
 
 
-def synthesize_raw(text, voice_path, max_ref_seconds):
+def split_sentences(text):
+    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text.strip()) if part.strip()]
+    if not parts:
+        raise RuntimeError("text has no sentences")
+    return parts
+
+
+def synthesize_raw(text, voice_path, max_ref_seconds, pause_seconds=0.0):
     if not os.path.isfile(voice_path):
         raise SystemExit(f"reference wav not found: {voice_path}")
     from pokka.inference.tts import PokkaTTS
@@ -317,28 +325,49 @@ def synthesize_raw(text, voice_path, max_ref_seconds):
             seconds = float(handle.getnframes()) / float(handle.getframerate())
     voice = tts.encode_voice(voice_path, max_seconds=seconds)
     sample_rate = int(getattr(tts, "SAMPLE_RATE", PokkaTTS.SAMPLE_RATE))
+    pause_seconds = float(pause_seconds)
+    units = split_sentences(text) if pause_seconds > 0 else [text]
     pieces = []
     chunk_rows = []
+    pause_rows = []
     t_synth0 = time.time()
-    for pcm in tts.stream(
-        text,
-        lang="en",
-        voice=voice,
-        variety="en-US",
-        temp=0.25,
-        pause_seconds=0,
-        paragraph_pause_seconds=0,
-    ):
-        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-        if not arr.size:
-            continue
-        unix = time.time()
-        pieces.append(arr)
-        chunk_rows.append({
-            "unix": unix,
-            "samples": int(arr.size),
-            "sample_rate": sample_rate,
-        })
+    for index, unit in enumerate(units):
+        unit_samples = 0
+        for pcm in tts.stream(
+            unit,
+            lang="en",
+            voice=voice,
+            variety="en-US",
+            temp=0.25,
+            pause_seconds=0,
+            paragraph_pause_seconds=0,
+        ):
+            arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+            if not arr.size:
+                continue
+            unix = time.time()
+            pieces.append(arr)
+            unit_samples += int(arr.size)
+            chunk_rows.append({
+                "unix": unix,
+                "samples": int(arr.size),
+                "sample_rate": sample_rate,
+                "sentence_index": index,
+                "text": unit,
+            })
+        if unit_samples == 0:
+            raise RuntimeError(f"Pokka produced 0 samples for {unit!r}")
+        if pause_seconds > 0 and index + 1 < len(units):
+            n_pause = int(round(pause_seconds * sample_rate))
+            if n_pause <= 0:
+                raise RuntimeError("pause_seconds produced 0 samples")
+            pieces.append(np.zeros(n_pause, dtype=np.float32))
+            pause_rows.append({
+                "after_sentence": index,
+                "seconds": pause_seconds,
+                "samples": n_pause,
+                "unix": time.time(),
+            })
     t_synth1 = time.time()
     if not pieces:
         raise RuntimeError("Pokka produced 0 samples")
@@ -355,7 +384,10 @@ def synthesize_raw(text, voice_path, max_ref_seconds):
         "synth_start_unix": t_synth0,
         "synth_end_unix": t_synth1,
         "chunks": chunk_rows,
+        "pauses": pause_rows,
+        "sentences": units,
         "max_ref_seconds": seconds,
+        "pause_seconds": pause_seconds,
     }
 
 
@@ -385,7 +417,8 @@ def pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_di
     return pulled
 
 
-def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_scale, seed, nfe, backend, overlap):
+def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_scale, seed, nfe, backend, overlap,
+               idle_seconds=0.0, reanchor_every=0, reanchor_max_defer=0, reanchor_fade="pixel", reanchor_fade_frames=10):
     p = home_paths(home)
     os.environ["AVATARFORCING_DEC_SKIP_LEVELS"] = "0"
     os.environ["AVATARFORCING_DEC_STRIDE"] = "1"
@@ -408,9 +441,12 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
         "audio_mode": "raw",
         "live_queue_blocks": 6,
         "live_max_ahead_seconds": 30,
-        "live_reanchor_every": 0,
-        "live_reanchor_max_defer": 0,
+        "live_reanchor_every": int(reanchor_every),
+        "live_reanchor_max_defer": int(reanchor_max_defer),
     }
+    if int(reanchor_every) > 0:
+        session_opts["live_reanchor_fade"] = str(reanchor_fade)
+        session_opts["live_reanchor_fade_frames"] = int(reanchor_fade_frames)
     t_open0 = time.time()
     sess = lib.open_session(ctx, os.path.abspath(portrait), session_opts)
     t_open1 = time.time()
@@ -421,6 +457,8 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
     step_rows = []
     t_push = time.time()
     start_frame = lib.push_phrase(ctx, sess, samples_f32, sample_rate=int(raw_sample_rate), at_frame=-1)
+    speech_frame_count = 0
+    idle_frame_count = 0
     try:
         st = lib.stats(sess)
         while st.get("next_frame", 0) < st.get("speech_end", 0):
@@ -433,11 +471,15 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
                     time.sleep(0.005)
                 st = lib.stats(sess)
                 continue
+            st = lib.stats(sess)
             step_rows.append({
                 "unix_start": t_step0,
                 "unix_end": t_step1,
                 "step_ms": round((t_step1 - t_step0) * 1000.0, 3),
                 "rc": rc,
+                "phase": "speech",
+                "reanchors": st.get("reanchors", 0),
+                "next_frame": st.get("next_frame", 0),
             })
             pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
             st = lib.stats(sess)
@@ -449,6 +491,38 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
                 break
             time.sleep(0.01)
         pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
+        speech_frame_count = len(frame_rows)
+        idle_seconds = float(idle_seconds)
+        if idle_seconds > 0:
+            idle_blocks = int(math.ceil(idle_seconds * float(fps) / float(block_frames)))
+            for _ in range(idle_blocks):
+                t_step0 = time.time()
+                rc = lib.step(ctx, sess)
+                t_step1 = time.time()
+                if rc == AVATARFORCING_LIVE_QUEUE_FULL:
+                    if pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height) == 0:
+                        time.sleep(0.005)
+                    continue
+                st = lib.stats(sess)
+                step_rows.append({
+                    "unix_start": t_step0,
+                    "unix_end": t_step1,
+                    "step_ms": round((t_step1 - t_step0) * 1000.0, 3),
+                    "rc": rc,
+                    "phase": "idle",
+                    "reanchors": st.get("reanchors", 0),
+                    "next_frame": st.get("next_frame", 0),
+                })
+                pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
+            drain_deadline = time.time() + 30.0
+            while time.time() < drain_deadline:
+                pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
+                st = lib.stats(sess)
+                if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
+                    break
+                time.sleep(0.01)
+            pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
+            idle_frame_count = len(frame_rows) - speech_frame_count
         final_stats = lib.stats(sess)
     finally:
         lib.lib.avatarforcing_session_close(sess)
@@ -469,6 +543,11 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
         "frames": frame_rows,
         "steps": step_rows,
         "stats": final_stats,
+        "speech_frames": speech_frame_count,
+        "idle_frames": idle_frame_count,
+        "idle_seconds": float(idle_seconds),
+        "reanchor_every": int(reanchor_every),
+        "reanchor_max_defer": int(reanchor_max_defer),
         "conversion": {
             "from_sample_rate": int(raw_sample_rate),
             "to_sample_rate": model_sample_rate,
@@ -492,6 +571,12 @@ def parse_args():
     parser.add_argument("--nfe", type=int, default=3)
     parser.add_argument("--backend", default="cuda")
     parser.add_argument("--no-overlap", dest="overlap", action="store_false", default=True)
+    parser.add_argument("--pause-seconds", type=float, default=0.0, help="Insert this many seconds of digital silence between sentences")
+    parser.add_argument("--idle-seconds", type=float, default=0.0, help="After speech, keep stepping native idle for this many seconds")
+    parser.add_argument("--reanchor-every", type=int, default=0, help="Idle reanchor interval in blocks (0 disables)")
+    parser.add_argument("--reanchor-max-defer", type=int, default=0, help="Forced reanchor after this many blocks")
+    parser.add_argument("--reanchor-fade", default="pixel", help="Reanchor fade: pixel, latent, or none")
+    parser.add_argument("--reanchor-fade-frames", type=int, default=10)
     return parser.parse_args()
 
 
@@ -521,7 +606,7 @@ def main():
     os.makedirs(frames_dir, exist_ok=True)
     run_start = time.time()
 
-    synth = synthesize_raw(text, voice_path, args.max_ref_seconds)
+    synth = synthesize_raw(text, voice_path, args.max_ref_seconds, pause_seconds=args.pause_seconds)
     raw = synth["samples"]
     raw_sr = synth["sample_rate"]
     raw_f32_path = os.path.join(out_dir, "raw_audio.f32")
@@ -534,7 +619,19 @@ def main():
     avatar = run_avatar(
         raw, raw_sr, portrait, home, frames_dir,
         args.cfg_scale, args.seed, args.nfe, args.backend, args.overlap,
+        idle_seconds=args.idle_seconds,
+        reanchor_every=args.reanchor_every,
+        reanchor_max_defer=args.reanchor_max_defer,
+        reanchor_fade=args.reanchor_fade,
+        reanchor_fade_frames=args.reanchor_fade_frames,
     )
+    if args.idle_seconds > 0:
+        pad = int(round(float(args.idle_seconds) * raw_sr))
+        analysis = np.concatenate([raw, np.zeros(pad, dtype=np.float32)])
+    else:
+        analysis = raw
+    analysis.astype("<f4").tofile(os.path.join(out_dir, "analysis_audio.f32"))
+    write_wav_f32(os.path.join(out_dir, "analysis_audio.wav"), analysis, raw_sr)
     run_end = time.time()
 
     timestamps = {
@@ -545,6 +642,8 @@ def main():
             "start_unix": synth["synth_start_unix"],
             "end_unix": synth["synth_end_unix"],
             "chunks": synth["chunks"],
+            "pauses": synth["pauses"],
+            "sentences": synth["sentences"],
         },
         "avatar": {
             "load_start_unix": avatar["load_start_unix"],
@@ -566,6 +665,8 @@ def main():
         handle.write(f"synth_end,,{synth['synth_end_unix']:.6f},,\n")
         for row in synth["chunks"]:
             handle.write(f"synth_chunk,{row['samples']},{row['unix']:.6f},,\n")
+        for row in synth["pauses"]:
+            handle.write(f"pause,{row['samples']},{row['unix']:.6f},,\n")
         handle.write(f"avatar_push,,{avatar['push_unix']:.6f},,\n")
         for row in avatar["steps"]:
             handle.write(f"avatar_step,,{row['unix_end']:.6f},,{row['step_ms']}\n")
@@ -597,9 +698,14 @@ def main():
             "lang": "en",
             "variety": "en-US",
             "temp": 0.25,
+            "pause_seconds": synth["pause_seconds"],
+            "sentences": synth["sentences"],
         },
         "avatar": {
             "frames": len(avatar["frames"]),
+            "speech_frames": avatar["speech_frames"],
+            "idle_frames": avatar["idle_frames"],
+            "idle_seconds": avatar["idle_seconds"],
             "fps": avatar["fps"],
             "width": avatar["width"],
             "height": avatar["height"],
@@ -613,6 +719,10 @@ def main():
                 "nfe": args.nfe,
                 "backend": args.backend,
                 "overlap": bool(args.overlap),
+                "reanchor_every": args.reanchor_every,
+                "reanchor_max_defer": args.reanchor_max_defer,
+                "reanchor_fade": args.reanchor_fade,
+                "reanchor_fade_frames": args.reanchor_fade_frames,
             },
         },
         "spectrogram": spectrogram_path,
