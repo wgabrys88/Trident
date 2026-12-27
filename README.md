@@ -52,7 +52,7 @@ Default live launch:
 - HTTP encoder `libx264`
 - Overlap stays on. `--nfe 2` is rejected by the model. `--dec-skip-levels 1` softens the face. `--no-overlap` measured slower than real time on this GPU.
 
-Laptop audio contract: persistent raw TCP, `TCP_NODELAY`, 20 ms / 640-byte frames, idle zeros while connected. Captions: `POST /caption`. Omitted `delay_ms` becomes `2200`.
+Laptop audio contract: persistent raw TCP, `TCP_NODELAY`, 20 ms / 640-byte frames, idle zeros while connected. Captions: `POST /caption` with JSON `{"text":"..."}`. The viewer shows each caption on the fMP4 media clock with the matching speech.
 
 Open the viewer at `http://<nvidia-lan-ip>:8080/`. Check `http://<nvidia-lan-ip>:8080/health`.
 

@@ -29,7 +29,7 @@ Laptop contract:
   20 ms / 640-byte frames. Silent connected chunks step idle. Speech chunks go
   through push_phrase. Pink noise is mixed on speech chunks only.
   HTTP 8080 viewer at /, GET /health, POST /caption JSON {"text":"..."}.
-  Omitted delay_ms becomes 2200.
+  Captions follow the fMP4 media clock so text appears with the matching speech.
 
 Other inputs: --stream-wav, --stdin-pcm. Other outputs: --out, --stdout-rgb.
 """
@@ -849,7 +849,6 @@ class RuntimeHeartbeat(threading.Thread):
                 "rss_mb": rss_mb,
                 "viewers": h.get("viewers", 0),
                 "http_frags": h.get("fragments_emitted", 0),
-                "http_blocks_dropped": getattr(http_obj, "blocks_dropped", 0) if http_obj else 0,
                 "audio_connected": bool(tcp_obj.is_connected) if tcp_obj else False,
                 "tcp_rx_bytes": getattr(tcp_obj, "total_rx_bytes", 0) if tcp_obj else 0,
                 "tcp_dropped_chunks": getattr(tcp_obj, "dropped_chunks", 0) if tcp_obj else 0,
@@ -867,7 +866,7 @@ class RuntimeHeartbeat(threading.Thread):
                 f"gpu={data['gpu_util_pct']}%/{data['vram_mib']}MiB/{data['gpu_temp_c']}C rss={rss_mb}MB "
                 f"frags={data['http_frags']} speech_fps={data['eff_speech_fps']} "
                 f"hold_only={data['hold_only_blocks']} tick_late={data['max_tick_late_ms']}ms "
-                f"drops(tcp={data['tcp_dropped_chunks']},pacer={data['audio_drops']},http={data['http_blocks_dropped']})"
+                f"drops(tcp={data['tcp_dropped_chunks']},pacer={data['audio_drops']})"
             )
             log(summary_str, level="INFO", tag="HEARTBEAT", event="heartbeat", data=data)
 
@@ -1479,224 +1478,167 @@ def _read_exact(stream, n):
 def _extract_avcc_codec(moov_bytes):
     """Extract exact ISO BMFF avc1.XXXXXX codec string from a moov box's avcC atom."""
     idx = moov_bytes.find(b"avcC")
-    if idx < 0 or idx + 8 >= len(moov_bytes):
-        return "avc1.42c01e"
     profile = moov_bytes[idx + 5]
     compat = moov_bytes[idx + 6]
     level = moov_bytes[idx + 7]
     return f"avc1.{profile:02x}{compat:02x}{level:02x}"
 
 
-def _build_viewer_html(codecs_str):
-    return f"""<!DOCTYPE html>
+def _iter_bmff_boxes(buf):
+    offset = 0
+    end = len(buf)
+    while offset + 8 <= end:
+        size = struct.unpack(">I", buf[offset : offset + 4])[0]
+        btype = buf[offset + 4 : offset + 8]
+        header = 8
+        if size == 1:
+            size = struct.unpack(">Q", buf[offset + 8 : offset + 16])[0]
+            header = 16
+        elif size == 0:
+            size = end - offset
+        payload = buf[offset + header : offset + size]
+        yield btype, payload
+        offset += size
+
+
+def _video_track(init_segment):
+    for btype, payload in _iter_bmff_boxes(init_segment):
+        if btype != b"moov":
+            continue
+        for ttype, trak in _iter_bmff_boxes(payload):
+            if ttype != b"trak":
+                continue
+            track_id = None
+            timescale = None
+            handler = None
+            for ctype, child in _iter_bmff_boxes(trak):
+                if ctype == b"tkhd":
+                    version = child[0]
+                    track_id = struct.unpack(">I", child[20:24] if version == 1 else child[12:16])[0]
+                if ctype != b"mdia":
+                    continue
+                for htype, box in _iter_bmff_boxes(child):
+                    if htype == b"mdhd":
+                        version = box[0]
+                        timescale = struct.unpack(">I", box[20:24] if version == 1 else box[12:16])[0]
+                    elif htype == b"hdlr":
+                        handler = box[8:12]
+            if handler == b"vide":
+                return track_id, timescale
+    raise RuntimeError("fMP4 init segment is missing a video track")
+
+
+def _tfdt_base_media_decode_time(moof_bytes, video_track_id):
+    for btype, payload in _iter_bmff_boxes(moof_bytes):
+        if btype != b"moof":
+            continue
+        for ttype, traf in _iter_bmff_boxes(payload):
+            if ttype != b"traf":
+                continue
+            track_id = None
+            decode_time = None
+            for ftype, box in _iter_bmff_boxes(traf):
+                if ftype == b"tfhd":
+                    track_id = struct.unpack(">I", box[4:8])[0]
+                elif ftype == b"tfdt":
+                    version = box[0]
+                    decode_time = struct.unpack(">Q", box[4:12])[0] if version == 1 else struct.unpack(">I", box[4:8])[0]
+            if track_id == video_track_id:
+                return decode_time
+    raise RuntimeError("fMP4 fragment is missing video tfdt")
+
+
+def _build_viewer_html():
+    return """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Avatar Live</title>
+<title>Avatar</title>
 <style>
-  html,body{{margin:0;padding:0;background:#0e0f12;color:#e8eaed;font-family:system-ui,-apple-system,sans-serif;height:100%;display:flex;align-items:center;justify-content:center}}
-  .wrap{{display:flex;flex-direction:column;align-items:center;gap:14px;padding:16px;width:min(560px,94vw);box-sizing:border-box}}
-  .caption-box{{width:min(512px,92vw);min-height:60px;padding:12px 16px;box-sizing:border-box;background:#181b22;border:1px solid #2b3140;border-radius:12px;display:flex;align-items:center;justify-content:center;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.35)}}
-  .caption-text{{font-size:17px;line-height:1.35;font-weight:500;color:#f8fafc;word-wrap:break-word}}
-  .caption-text.idle{{color:#64748b;font-weight:400;font-style:italic}}
-  video{{width:min(512px,92vw);height:min(512px,92vw);background:#000;border-radius:14px;box-shadow:0 10px 36px rgba(0,0,0,.65);display:block}}
-  .bar{{display:flex;align-items:center;gap:14px}}
-  button{{background:#2563eb;color:#fff;border:0;border-radius:10px;padding:12px 22px;font-size:16px;font-weight:600;cursor:pointer}}
-  button.unmuted{{background:#334155}}
-  .status{{display:flex;align-items:center;gap:7px;font-size:14px;color:#cbd5e1}}
-  .dot{{width:10px;height:10px;border-radius:50%;background:#f59e0b}}
-  .dot.live{{background:#22c55e}}
-  .dot.err{{background:#ef4444}}
+  html,body{margin:0;height:100%;background:#09090b;color:#f4f4f5;font-family:Georgia,"Times New Roman",serif}
+  body{display:flex;align-items:center;justify-content:center}
+  .stage{position:relative;width:min(512px,92vw);aspect-ratio:1/1;background:#000}
+  video{width:100%;height:100%;display:block;object-fit:cover;background:#000}
+  .caption{position:absolute;left:0;right:0;bottom:0;padding:18px 16px 16px;box-sizing:border-box;
+    background:linear-gradient(transparent,rgba(0,0,0,.72));color:#fafafa;font-size:18px;line-height:1.35;
+    text-align:center;min-height:3.2em}
+  .sound{position:absolute;top:12px;right:12px;border:0;background:rgba(0,0,0,.55);color:#fafafa;
+    font:600 13px/1 system-ui,sans-serif;padding:8px 10px;cursor:pointer}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="caption-box"><div id="cap" class="caption-text idle">Waiting for speech...</div></div>
-  <video id="v" autoplay muted playsinline controls></video>
-  <div class="bar">
-    <button id="btn" type="button">Enable Sound</button>
-    <span class="status"><span id="dot" class="dot"></span><span id="st">Connecting...</span></span>
-  </div>
+<div class="stage">
+  <video id="v" autoplay muted playsinline></video>
+  <div id="cap" class="caption"></div>
+  <button id="sound" class="sound" type="button">Sound off</button>
 </div>
 <script>
-const DEFAULT_CODECS = "{codecs_str}"; // video/mp4; codecs="{codecs_str}"
 const v = document.getElementById("v");
-const btn = document.getElementById("btn");
-const dot = document.getElementById("dot");
-const st = document.getElementById("st");
 const cap = document.getElementById("cap");
-let lastCapSeq = -1;
-async function pollCaption() {{
-  try {{
-    const r = await fetch("/caption", {{ cache: "no-store" }});
-    if (!r.ok) return;
-    const d = await r.json();
-    if (d && d.seq !== lastCapSeq) {{
-      lastCapSeq = d.seq;
-      const t = (d.text || "").trim();
-      if (t) {{
-        cap.textContent = t;
-        cap.classList.remove("idle");
-      }} else {{
-        cap.textContent = "Waiting for speech...";
-        cap.classList.add("idle");
-      }}
-    }}
-  }} catch (_) {{}}
-}}
-setInterval(pollCaption, 200);
+const sound = document.getElementById("sound");
+let captionSeq = -1;
+let captionText = "";
+let captionMediaTime = 0;
+
+function syncSound() {
+  sound.textContent = v.muted ? "Sound off" : "Sound on";
+}
+sound.addEventListener("click", () => { v.muted = !v.muted; v.play(); syncSound(); });
+v.addEventListener("click", () => { v.muted = false; v.play(); syncSound(); });
+syncSound();
+
+function applyCaption() {
+  if (v.currentTime + 0.02 >= captionMediaTime) cap.textContent = captionText;
+}
+v.addEventListener("timeupdate", applyCaption);
+
+async function pollCaption() {
+  const r = await fetch("/caption", { cache: "no-store" });
+  const d = await r.json();
+  if (d.seq !== captionSeq) {
+    captionSeq = d.seq;
+    captionText = (d.text || "").trim();
+    captionMediaTime = Number(d.media_time);
+    applyCaption();
+  }
+}
+setInterval(pollCaption, 100);
 pollCaption();
 
-function syncBtn() {{
-  btn.textContent = v.muted ? "Enable Sound" : "Mute";
-  btn.classList.toggle("unmuted", !v.muted);
-}}
-btn.addEventListener("click", () => {{ v.muted = !v.muted; v.play().catch(() => {{}}); syncBtn(); }});
-v.addEventListener("volumechange", syncBtn);
-syncBtn();
+async function startStream() {
+  const res = await fetch("/stream.mp4", { cache: "no-store" });
+  const codecs = res.headers.get("X-Avatar-Codecs");
+  const mime = 'video/mp4; codecs="' + codecs + '"';
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  await new Promise((resolve) => ms.addEventListener("sourceopen", resolve, { once: true }));
+  ms.duration = Infinity;
+  const sb = ms.addSourceBuffer(mime);
+  const q = [];
 
-function setStatus(text, cls) {{ st.textContent = text; dot.className = "dot" + (cls ? " " + cls : ""); }}
-function sendLog(ev, detail) {{
-  try {{
-    const payload = JSON.stringify({{ event: ev, detail: detail || {{}}, t: Date.now() }});
-    if (navigator.sendBeacon) {{
-      navigator.sendBeacon("/client-log", new Blob([payload], {{ type: "application/json" }}));
-    }} else {{
-      fetch("/client-log", {{ method: "POST", body: payload, headers: {{ "Content-Type": "application/json" }}, keepalive: true }}).catch(() => {{}});
-    }}
-  }} catch (_) {{}}
-}}
-let waitStart = null;
-let firstFrameLogged = false;
-v.addEventListener("playing", () => {{
-  const d = {{ muted: v.muted, currentTime: Number(v.currentTime.toFixed(2)) }};
-  if (waitStart !== null) {{
-    d.wait_ms = Math.round(performance.now() - waitStart);
-    waitStart = null;
-    sendLog("waiting_end", d);
-  }} else if (!firstFrameLogged) {{
-    firstFrameLogged = true;
-    sendLog("first_frame", d);
-  }} else {{
-    sendLog("playing", d);
-  }}
-}});
-v.addEventListener("waiting", () => {{
-  waitStart = performance.now();
-  const end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
-  sendLog("waiting_start", {{ currentTime: Number(v.currentTime.toFixed(2)), buf_ahead_s: Number((end - v.currentTime).toFixed(2)) }});
-}});
-v.addEventListener("stalled", () => sendLog("stalled", {{ currentTime: Number(v.currentTime.toFixed(2)) }}));
-v.addEventListener("error", () => sendLog("video_error", {{ code: v.error ? v.error.code : null, msg: v.error ? v.error.message : "" }}));
-btn.addEventListener("click", () => sendLog(v.muted ? "mute" : "unmute", {{ muted: v.muted }}));
-let rvfcGaps = [];
-let rvfcLastTs = null;
-let rvfcFrames = 0;
-let rvfcJank = 0;
-let rvfcWindowStart = performance.now();
-function onVideoFrame(now, meta) {{
-  if (rvfcLastTs !== null) {{
-    const gap = now - rvfcLastTs;
-    if (gap > 0 && gap < 5000) {{
-      rvfcGaps.push(gap);
-      if (gap > 60.0) rvfcJank++;
-    }}
-  }}
-  rvfcLastTs = now;
-  rvfcFrames++;
-  if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onVideoFrame);
-}}
-if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onVideoFrame);
-
-setInterval(() => {{
-  if (v.buffered.length > 0) {{
-    const end = v.buffered.end(v.buffered.length - 1);
-    const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
-    const now = performance.now();
-    const winS = Math.max(0.1, (now - rvfcWindowStart) / 1000.0);
-    const presFps = Number((rvfcFrames / winS).toFixed(2));
-    let maxGap = null, p95Gap = null;
-    if (rvfcGaps.length > 0) {{
-      rvfcGaps.sort((a, b) => a - b);
-      maxGap = Number(rvfcGaps[rvfcGaps.length - 1].toFixed(1));
-      p95Gap = Number(rvfcGaps[Math.min(rvfcGaps.length - 1, Math.floor(rvfcGaps.length * 0.95))].toFixed(1));
-    }}
-    sendLog("client_stats", {{
-      buf_ahead_s: Number((end - v.currentTime).toFixed(2)),
-      paused: v.paused,
-      muted: v.muted,
-      presented_fps: presFps,
-      max_frame_gap_ms: maxGap,
-      p95_frame_gap_ms: p95Gap,
-      jank_frames: rvfcJank,
-      dropped_frames: q ? q.droppedVideoFrames : null,
-      total_frames: q ? q.totalVideoFrames : null,
-    }});
-    rvfcGaps = [];
-    rvfcFrames = 0;
-    rvfcJank = 0;
-    rvfcWindowStart = now;
-  }}
-}}, 5000);
-
-async function startStream() {{
-  setStatus("Connecting...", "");
-  let abortCtrl = new AbortController();
-  try {{
-    const res = await fetch("/stream.mp4", {{ cache: "no-store", signal: abortCtrl.signal }});
-    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
-    const codecs = res.headers.get("X-Avatar-Codecs") || DEFAULT_CODECS;
-    const mime = 'video/mp4; codecs="' + codecs + '"';
-    if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) {{
-      setStatus("Unsupported: " + mime, "err");
-      return;
-    }}
-    const ms = new MediaSource();
-    v.src = URL.createObjectURL(ms);
-    await new Promise((resolve) => ms.addEventListener("sourceopen", resolve, {{ once: true }}));
-    const sb = ms.addSourceBuffer(mime);
-    const q = [];
-    let readerDone = false;
-
-    function pump() {{
-      if (sb.updating || ms.readyState !== "open") return;
-      if (v.buffered.length > 0) {{
-        const start = v.buffered.start(0);
-        const end = v.buffered.end(v.buffered.length - 1);
-        if (end - start > 8.0 && v.currentTime - start > 4.0) {{
-          try {{ sb.remove(start, v.currentTime - 4.0); return; }} catch (_) {{}}
-        }}
-        if (end - v.currentTime > 2.8) {{
-          const lag = Number((end - v.currentTime).toFixed(2));
-          try {{ v.currentTime = end - 0.90; sendLog("seek_live_edge", {{ lag_s: lag }}); }} catch (_) {{}}
-        }}
-      }}
-      if (q.length > 0) {{
-        const chunk = q.shift();
-        try {{ sb.appendBuffer(chunk); }} catch (_) {{ abortCtrl.abort(); }}
-      }}
-    }}
-    sb.addEventListener("updateend", pump);
-    const reader = res.body.getReader();
-    setStatus("Live", "live");
-    v.play().catch(() => {{}});
-    while (!readerDone) {{
-      const {{ value, done }} = await reader.read();
-      if (done) {{ readerDone = true; break; }}
-      if (value && value.byteLength > 0) {{
-        if (q.length > 24) q.splice(0, q.length - 12);
-        q.push(value);
-        pump();
-      }}
-    }}
-  }} catch (_) {{
-    abortCtrl.abort();
-  }}
-  sendLog("stream_reconnect", {{}});
-  setStatus("Reconnecting...", "err");
-  setTimeout(startStream, 1000);
-}}
+  function pump() {
+    if (sb.updating || ms.readyState !== "open") return;
+    if (v.buffered.length > 0) {
+      const start = v.buffered.start(0);
+      if (v.currentTime < start) v.currentTime = start;
+      if (v.currentTime - start > 8.0) {
+        sb.remove(start, v.currentTime - 4.0);
+        return;
+      }
+    }
+    if (q.length > 0) sb.appendBuffer(q.shift());
+  }
+  sb.addEventListener("updateend", pump);
+  const reader = res.body.getReader();
+  v.play();
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    q.push(value);
+    pump();
+  }
+}
 startStream();
 </script>
 </body>
@@ -1708,17 +1650,15 @@ class _ViewerClient:
     _next_id = 0
     _id_lock = threading.Lock()
 
-    def __init__(self, remote_addr=None, maxlen=12):
+    def __init__(self, remote_addr=None):
         with _ViewerClient._id_lock:
             _ViewerClient._next_id += 1
             self.viewer_id = _ViewerClient._next_id
         self.remote_addr = remote_addr or ("?", 0)
         self.connected_at = time.monotonic()
-        self.maxlen = maxlen
-        self.queue = collections.deque(maxlen=maxlen)
+        self.queue = collections.deque()
         self.cond = threading.Condition()
         self.closed = False
-        self.frags_dropped = 0
         self.frags_sent = 0
         self.bytes_sent = 0
 
@@ -1726,16 +1666,6 @@ class _ViewerClient:
         with self.cond:
             if self.closed:
                 return
-            if len(self.queue) >= self.maxlen:
-                self.frags_dropped += 1
-                if self.frags_dropped == 1 or (self.frags_dropped % 25 == 0):
-                    log(
-                        f"Viewer #{self.viewer_id} ({self.remote_addr[0]}) slow: dropped {self.frags_dropped} fMP4 fragments",
-                        level="WARN",
-                        tag="VIEWER",
-                        event="viewer_frag_drop",
-                        data={"viewer_id": self.viewer_id, "remote_ip": self.remote_addr[0], "frags_dropped": self.frags_dropped},
-                    )
             self.queue.append(frag)
             self.cond.notify()
 
@@ -1789,19 +1719,20 @@ class Fmp4HttpStreamer:
         self._record_bytes = 0
 
         self.encoder_name, self._v_enc_args = self._select_encoder(encoder)
-        self.codecs = "avc1.42c01e, mp4a.40.2"
+        self.codecs = None
         self.init_segment = None
         self.init_ready = threading.Event()
         self.latest_fragment = None
         self.fragments_emitted = 0
         self.frames_emitted = 0
-        self.blocks_dropped = 0
+        self.media_timescale = None
+        self.video_track_id = None
 
         self._lock = threading.Lock()
         self._viewers = set()
         self._stop_event = threading.Event()
-        self._video_write_q = queue.Queue(maxsize=8)
-        self._audio_write_q = queue.Queue(maxsize=8)
+        self._video_write_q = queue.Queue()
+        self._audio_write_q = queue.Queue()
         self._push_lock = threading.Lock()
         self._audio_srv = None
         self._audio_conn = None
@@ -1817,9 +1748,10 @@ class Fmp4HttpStreamer:
         self._ff_stderr_lines = collections.deque(maxlen=20)
         self._caption_lock = threading.Lock()
         self._caption_text = ""
-        self._caption_rx_seq = 0
-        self._caption_shown_seq = 0
+        self._caption_seq = 0
+        self._caption_media_time = 0.0
         self._caption_pending = collections.deque()
+        self._caption_armed = collections.deque()
 
     @staticmethod
     def _select_encoder(requested):
@@ -1939,63 +1871,26 @@ class Fmp4HttpStreamer:
 
             def do_POST(self):
                 path = self.path.split("?", 1)[0]
-                if path == "/client-log":
-                    try:
-                        clen = min(8192, int(self.headers.get("Content-Length", "0") or "0"))
-                        raw = self.rfile.read(clen) if clen > 0 else b"{}"
-                        payload = json.loads(raw.decode("utf-8", "replace"))
-                    except Exception:
-                        payload = {}
-                    ev = str(payload.get("event", "client_event"))
-                    detail = payload.get("detail", {})
-                    lvl = "WARN" if ev in ("waiting_start", "stalled", "video_error", "stream_reconnect") else "INFO"
+                if path == "/caption":
+                    clen = int(self.headers["Content-Length"])
+                    payload = json.loads(self.rfile.read(clen).decode("utf-8"))
+                    txt = payload["text"]
+                    seq = streamer.set_caption(txt)
                     log(
-                        f"Browser ({self.client_address[0]}) {ev}: {detail}",
-                        level=lvl,
-                        tag="BROWSER",
-                        event=f"browser_{ev}",
-                        data={"remote_ip": self.client_address[0], "browser_event": ev, "detail": detail},
+                        f"Caption #{seq}: {str(txt).strip()[:140]!r}",
+                        level="INFO",
+                        tag="CAPTION",
+                        event="caption_update",
+                        data={"seq": seq, "text": str(txt).strip()[:240], "remote_ip": self.client_address[0]},
                     )
-                    self.send_response(204)
+                    body = json.dumps({"ok": True, "seq": seq}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    return
-                if path == "/caption":
-                    try:
-                        clen = min(8192, int(self.headers.get("Content-Length", "0") or "0"))
-                        raw = self.rfile.read(clen) if clen > 0 else b""
-                        ct = (self.headers.get("Content-Type") or "").lower()
-                        if "json" in ct or raw.lstrip().startswith(b"{"):
-                            payload = json.loads(raw.decode("utf-8", "replace"))
-                            txt = payload.get("text", "")
-                            delay_ms = payload.get("delay_ms", 2200)
-                        else:
-                            txt = raw.decode("utf-8", "replace")
-                            delay_ms = 2200
-                        seq = streamer.set_caption(txt, delay_ms=delay_ms)
-                        log(
-                            f"Caption #{seq} (delay={delay_ms}ms): {str(txt).strip()[:140]!r}",
-                            level="INFO",
-                            tag="CAPTION",
-                            event="caption_update",
-                            data={"seq": seq, "delay_ms": int(delay_ms), "text": str(txt).strip()[:240], "remote_ip": self.client_address[0]},
-                        )
-                        body = json.dumps({"ok": True, "seq": seq}).encode("utf-8")
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.send_header("Cache-Control", "no-store")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        self.wfile.write(body)
-                    except Exception as exc:
-                        body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
-                        self.send_response(400)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        self.wfile.write(body)
+                    self.wfile.write(body)
                     return
                 self.send_response(404)
                 self.send_header("Connection", "close")
@@ -2007,7 +1902,7 @@ class Fmp4HttpStreamer:
                 ua = self.headers.get("User-Agent", "")
                 rip, rport = self.client_address[0], self.client_address[1]
                 if path == "/" or path == "/index.html":
-                    body = _build_viewer_html(streamer.codecs).encode("utf-8")
+                    body = _build_viewer_html().encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
@@ -2054,7 +1949,7 @@ class Fmp4HttpStreamer:
                     return
 
                 if path == "/stream.mp4":
-                    viewer = _ViewerClient(remote_addr=(rip, rport), maxlen=12)
+                    viewer = _ViewerClient(remote_addr=(rip, rport))
                     streamer._register_viewer(viewer)
                     disc_reason = "server_stop"
                     log(
@@ -2065,23 +1960,9 @@ class Fmp4HttpStreamer:
                         data={"viewer_id": viewer.viewer_id, "remote_ip": rip, "remote_port": rport, "ua": ua[:120]},
                     )
                     try:
-                        if not streamer.init_ready.wait(timeout=15.0):
-                            disc_reason = "init_timeout_503"
-                            msg = b"Stream initializing (no frames yet)"
-                            self.send_response(503)
-                            self.send_header("Content-Type", "text/plain")
-                            self.send_header("Content-Length", str(len(msg)))
-                            self.send_header("Connection", "close")
-                            self.end_headers()
-                            self.wfile.write(msg)
-                            log(
-                                f"Viewer #{viewer.viewer_id} ({rip}) got 503: fMP4 init not ready after 15s",
-                                level="WARN",
-                                tag="VIEWER",
-                                event="viewer_503",
-                                data={"viewer_id": viewer.viewer_id, "remote_ip": rip},
-                            )
-                            return
+                        while not streamer.init_ready.wait(timeout=0.25):
+                            if streamer._stop_event.is_set():
+                                return
 
                         with streamer._lock:
                             init_seg = streamer.init_segment
@@ -2122,7 +2003,7 @@ class Fmp4HttpStreamer:
                         log(
                             f"Viewer #{viewer.viewer_id} disconnected from {rip}:{rport} "
                             f"(dur={dur_s}s, frags={viewer.frags_sent}, bytes={viewer.bytes_sent}, "
-                            f"dropped={viewer.frags_dropped}, reason={disc_reason})",
+                            f"reason={disc_reason})",
                             level="INFO",
                             tag="VIEWER",
                             event="viewer_disconnect",
@@ -2132,7 +2013,6 @@ class Fmp4HttpStreamer:
                                 "duration_s": dur_s,
                                 "frags_sent": viewer.frags_sent,
                                 "bytes_sent": viewer.bytes_sent,
-                                "frags_dropped": viewer.frags_dropped,
                                 "reason": disc_reason,
                             },
                         )
@@ -2175,29 +2055,36 @@ class Fmp4HttpStreamer:
         with self._lock:
             return len(self._viewers)
 
-    def set_caption(self, text, delay_ms=2200):
-        txt = str(text or "").strip()
-        d_ms = max(0, min(5000, int(delay_ms)))
-        show_at = time.monotonic() + (d_ms / 1000.0)
+    def set_caption(self, text):
+        txt = str(text).strip()
         with self._caption_lock:
-            self._caption_rx_seq += 1
-            seq = self._caption_rx_seq
-            if d_ms == 0:
-                self._caption_pending.clear()
-                self._caption_text = txt
-                self._caption_shown_seq += 1
-            else:
-                self._caption_pending.append((show_at, txt))
-        return seq
+            self._caption_pending.append(txt)
+            return len(self._caption_pending) + self._caption_seq
 
     def get_caption(self):
-        now = time.monotonic()
         with self._caption_lock:
-            while self._caption_pending and self._caption_pending[0][0] <= now:
-                _, txt = self._caption_pending.popleft()
-                self._caption_text = txt
-                self._caption_shown_seq += 1
-            return {"text": self._caption_text, "seq": self._caption_shown_seq}
+            return {
+                "text": self._caption_text,
+                "seq": self._caption_seq,
+                "media_time": self._caption_media_time,
+            }
+
+    def _arm_caption_for_pcm(self, pcm_block_bytes):
+        silent = pcm16_rms_dbfs(pcm_block_bytes) < -48.0
+        with self._caption_lock:
+            while self._caption_pending:
+                txt = self._caption_pending[0]
+                if (txt == "") != silent:
+                    break
+                self._caption_armed.append(self._caption_pending.popleft())
+
+    def _release_caption_for_fragment(self, media_time):
+        with self._caption_lock:
+            if not self._caption_armed:
+                return
+            self._caption_text = self._caption_armed.popleft()
+            self._caption_seq += 1
+            self._caption_media_time = media_time
 
     def health(self):
         with self._lock:
@@ -2218,44 +2105,15 @@ class Fmp4HttpStreamer:
     def stats(self):
         h = self.health()
         h["listen"] = f"{self.host}:{self.port}"
-        h["blocks_dropped"] = self.blocks_dropped
         return h
 
     def push_block(self, rgb_block_bytes, pcm_block_bytes):
         if self._stop_event.is_set():
             return
-        dropped = False
         with self._push_lock:
-            if self._video_write_q.full() or self._audio_write_q.full():
-                # Drop the oldest item from BOTH queues so A/V stays paired.
-                try:
-                    self._video_write_q.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._audio_write_q.get_nowait()
-                except queue.Empty:
-                    pass
-                self.blocks_dropped += 1
-                dropped = True
-            try:
-                self._video_write_q.put_nowait(rgb_block_bytes)
-            except queue.Full:
-                self.blocks_dropped += 1
-                dropped = True
-            try:
-                self._audio_write_q.put_nowait(pcm_block_bytes)
-            except queue.Full:
-                self.blocks_dropped += 1
-                dropped = True
-        if dropped and (self.blocks_dropped == 1 or (self.blocks_dropped % 10 == 0)):
-            log(
-                f"HTTP ffmpeg write queue full: dropped paired block (total={self.blocks_dropped})",
-                level="WARN",
-                tag="HTTP",
-                event="http_block_drop",
-                data={"blocks_dropped": self.blocks_dropped},
-            )
+            self._video_write_q.put(rgb_block_bytes)
+            self._audio_write_q.put(pcm_block_bytes)
+        self._arm_caption_for_pcm(pcm_block_bytes)
 
     def _stderr_loop(self):
         try:
@@ -2337,9 +2195,13 @@ class Fmp4HttpStreamer:
                 ftyp_box = box
             elif btype == b"moov":
                 avc_codec = _extract_avcc_codec(box)
+                init_segment = ftyp_box + box
+                video_track_id, timescale = _video_track(init_segment)
                 with self._lock:
                     self.codecs = f"{avc_codec}, mp4a.40.2"
-                    self.init_segment = ftyp_box + box
+                    self.init_segment = init_segment
+                    self.media_timescale = timescale
+                    self.video_track_id = video_track_id
                 if self.record_mp4_path:
                     try:
                         os.makedirs(os.path.dirname(os.path.abspath(self.record_mp4_path)), exist_ok=True)
@@ -2357,7 +2219,9 @@ class Fmp4HttpStreamer:
                 pending_moof = box
             elif btype == b"mdat" and pending_moof is not None:
                 frag = pending_moof + box
+                media_time = _tfdt_base_media_decode_time(pending_moof, self.video_track_id) / float(self.media_timescale)
                 pending_moof = None
+                self._release_caption_for_fragment(media_time)
                 with self._lock:
                     self.latest_fragment = frag
                     self.fragments_emitted += 1
@@ -2885,7 +2749,6 @@ def run_test_visualizer(args):
     http_streamer.start()
     http_streamer.set_caption(
         "ISOLATION TEST: Smooth 25 fps Music Visualizer (0% GPU — HTTP fMP4 stream check)",
-        delay_ms=0,
     )
     t_start = time.monotonic()
     next_tick = t_start
@@ -2913,7 +2776,7 @@ def run_test_visualizer(args):
                 last_hb = time.monotonic()
                 hs = http_streamer.health()
                 log(
-                    f"[HEARTBEAT] mode=VISUALIZER viewers={hs['viewers']} frags={hs['fragments_emitted']} blocks={emitted} max_late={max_late_ms:.1f}ms drops={http_streamer.blocks_dropped}",
+                    f"[HEARTBEAT] mode=VISUALIZER viewers={hs['viewers']} frags={hs['fragments_emitted']} blocks={emitted} max_late={max_late_ms:.1f}ms",
                     tag="HEARTBEAT",
                     event="vis_heartbeat",
                     data={
@@ -2921,7 +2784,6 @@ def run_test_visualizer(args):
                         "http_frags": hs["fragments_emitted"],
                         "blocks_emitted": emitted,
                         "max_late_ms": round(max_late_ms, 1),
-                        "http_blocks_dropped": http_streamer.blocks_dropped,
                     },
                 )
     except KeyboardInterrupt:
