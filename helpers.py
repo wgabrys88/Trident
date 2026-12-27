@@ -669,41 +669,82 @@ def _init_pokka(ref_path=None):
     voice = tts.encode_voice(str(ref))
     return tts, voice
 
-def _normalize_pcm_16k(wav):
+AVATAR_STREAM_GAIN = float(10 ** (3.0 / 20.0))
+AVATAR_STREAM_CEILING = float(10 ** (AVATAR_PEAK_CEILING_DBFS / 20.0))
+AVATAR_STREAM_PREROLL_CHUNKS = 30
+
+def _stream_gain_16k(wav):
     import numpy as np
     if wav.size == 0: return wav
-    n_fr = wav.size // AVATAR_CHUNK_SAMPLES
-    if n_fr > 0:
-        fr = wav[:n_fr * AVATAR_CHUNK_SAMPLES].reshape(-1, AVATAR_CHUNK_SAMPLES)
-        fr_rms = np.sqrt(np.mean(fr ** 2, axis=1))
-        active = fr_rms > (10 ** (-45.0 / 20.0))
-        active_rms = float(np.sqrt(np.mean(fr_rms[active] ** 2))) if np.any(active) else float(np.sqrt(np.mean(wav ** 2)))
-    else:
-        active_rms = float(np.sqrt(np.mean(wav ** 2)))
-    peak = float(np.max(np.abs(wav)))
-    if active_rms < 1e-6 or peak < 1e-6: return wav
-    gain = min((10 ** (AVATAR_TARGET_RMS_DBFS / 20.0)) / active_rms, (10 ** (AVATAR_PEAK_CEILING_DBFS / 20.0)) / peak)
-    return (wav * gain).astype(np.float32, copy=False)
+    y = wav * AVATAR_STREAM_GAIN
+    knee = 0.75 * AVATAR_STREAM_CEILING
+    mag = np.abs(y)
+    over = mag > knee
+    if np.any(over):
+        headroom = AVATAR_STREAM_CEILING - knee
+        y = np.where(over, np.sign(y) * (knee + headroom * np.tanh((mag - knee) / headroom)), y)
+    return y.astype(np.float32, copy=False)
 
-def _pokka_synth_chunks(tts, voice, text, caption=None, abort=None):
-    import numpy as np
-    from scipy.signal import resample_poly
-    pieces = []
-    for pcm in tts.stream(text, lang='auto', voice=voice):
-        if abort is not None and abort.is_set(): return []
-        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-        if arr.size: pieces.append(arr)
-    if not pieces: return []
-    wav_16k = resample_poly(np.concatenate(pieces), 2, 3).astype(np.float32, copy=False)
-    wav_16k = _normalize_pcm_16k(wav_16k)
-    rem = wav_16k.size % AVATAR_CHUNK_SAMPLES
-    if rem: wav_16k = np.pad(wav_16k, (0, AVATAR_CHUNK_SAMPLES - rem))
-    raw = np.round(np.clip(wav_16k, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None, preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS):
+    """Stream Pokka Q8 24 kHz live chunks through stateful soxr (24->16 kHz) straight into the 20 ms TCP queue."""
+    import numpy as np, soxr
+    resampler = soxr.ResampleStream(24000, 16000, 1, dtype='float32')
     label = text if caption is None else caption
-    return [(raw[off:off + AVATAR_CHUNK_BYTES], label) for off in range(0, len(raw), AVATAR_CHUNK_BYTES)]
+    tail = np.empty(0, dtype=np.float32)
+    pending = []
+    started = False
+    emitted = 0
+
+    def push_16k(wav_16k):
+        nonlocal tail, started, emitted
+        if wav_16k.size == 0: return
+        wav_16k = _stream_gain_16k(wav_16k)
+        buf = np.concatenate((tail, wav_16k)) if tail.size else wav_16k
+        n_full = buf.size // AVATAR_CHUNK_SAMPLES
+        if n_full == 0:
+            tail = buf
+            return
+        usable = buf[:n_full * AVATAR_CHUNK_SAMPLES]
+        tail = buf[n_full * AVATAR_CHUNK_SAMPLES:]
+        raw = np.round(np.clip(usable, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+        chunks = [(raw[off:off + AVATAR_CHUNK_BYTES], label) for off in range(0, len(raw), AVATAR_CHUNK_BYTES)]
+        if not started:
+            pending.extend(chunks)
+            if len(pending) >= preroll_chunks:
+                queue_out.extend(pending)
+                emitted += len(pending)
+                pending.clear()
+                started = True
+        else:
+            queue_out.extend(chunks)
+            emitted += len(chunks)
+
+    for pcm in tts.stream(text, lang='auto', voice=voice):
+        if abort is not None and abort.is_set(): return emitted
+        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        if not arr.size: continue
+        out = resampler.resample_chunk(arr, last=False)
+        if out.size: push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
+
+    if abort is not None and abort.is_set(): return emitted
+    flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
+    if flushed.size: push_16k(np.asarray(flushed, dtype=np.float32).reshape(-1))
+    if tail.size:
+        padded = np.pad(tail, (0, AVATAR_CHUNK_SAMPLES - tail.size))
+        raw = np.round(np.clip(padded, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+        if not started:
+            pending.append((raw, label))
+        else:
+            queue_out.append((raw, label))
+            emitted += 1
+    if pending:
+        queue_out.extend(pending)
+        emitted += len(pending)
+        pending.clear()
+    return emitted
 
 def stream_text(items, host=None, port=None, caption_url=None, ref_path=None):
-    """Stream arbitrary text through Pokka Q8 directly to the Avatar TCP server without starting Trident."""
+    """Stream arbitrary text live mid-sentence through Pokka Q8 directly to the Avatar TCP server without starting Trident."""
     if isinstance(items, str):
         pairs = [(_normalize_speech(items), 0.5)]
     else:
@@ -719,8 +760,6 @@ def stream_text(items, host=None, port=None, caption_url=None, ref_path=None):
     if not pairs: return
     target_host, target_port, target_cap = _resolve_avatar_target(host, port, caption_url)
     tts, voice = _init_pokka(ref_path)
-    first_text, first_pause = pairs[0]
-    first_chunks = _pokka_synth_chunks(tts, voice, first_text)
     chunk_queue = collections.deque()
     captions = _CaptionClient(target_cap)
     pacer = _AvatarTcpPacer(target_host, target_port, chunk_queue, captions=captions)
@@ -729,16 +768,13 @@ def stream_text(items, host=None, port=None, caption_url=None, ref_path=None):
     try:
         if not pacer.connected.wait(10.0):
             raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable')
-        cur_chunks, cur_pause = first_chunks, first_pause
-        for idx in range(len(pairs)):
-            if cur_chunks: chunk_queue.extend(cur_chunks)
-            next_chunks = next_pause = None
-            if idx + 1 < len(pairs):
-                next_text, next_pause = pairs[idx + 1]
-                next_chunks = _pokka_synth_chunks(tts, voice, next_text)
-            while chunk_queue: time.sleep(0.05)
-            if cur_pause > 0: time.sleep(cur_pause)
-            cur_chunks, cur_pause = next_chunks, next_pause
+        for idx, (text, pause_s) in enumerate(pairs):
+            _pokka_stream_to_queue(tts, voice, text, chunk_queue, caption=text,
+                                   preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS if idx == 0 else 0)
+            if idx + 1 < len(pairs) and pause_s > 0:
+                gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
+                chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
+        while chunk_queue: time.sleep(0.05)
         time.sleep(0.3)
     finally:
         pacer.stop()
@@ -824,9 +860,8 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, a
                 if abort.is_set(): break
                 cleaned = _normalize_speech(phrase)
                 if not cleaned: continue
-                chunks = _pokka_synth_chunks(tts, tts_voice, cleaned, caption=cleaned, abort=abort)
+                _pokka_stream_to_queue(tts, tts_voice, cleaned, queue_out, caption=cleaned, abort=abort)
                 if abort.is_set(): break
-                if chunks: queue_out.extend(chunks)
         finally:
             close = getattr(phrases, 'close', None)
             if callable(close):
