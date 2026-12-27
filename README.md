@@ -2,7 +2,7 @@
 
 Trident is a living organism on a Windows laptop. Its body is `main.py` and `helpers.py`. Speech does not play on the laptop speakers. The laptop streams 16 kHz PCM to a talking-head server on a second computer with an NVIDIA GPU.
 
-This README describes the living two-computer system. Setup and run for a life live in `main.py` and `helpers.py`. Setup and run for the avatar server live in `avatar/avatar_live_stream.py`.
+This README describes the living two-computer system. Laptop setup lives in `setup_trident.py`. A life lives in `main.py` and `helpers.py`. Setup and run for the avatar server live in `avatar/avatar_live_stream.py`.
 
 ## Architecture
 
@@ -75,9 +75,13 @@ A live TCP run of the default flags on the same day measured `avg_step_ms=134.8`
 
 ## Laptop life
 
-The laptop needs Python 3.12 or newer. `main.py` setup recreates a pre-3.12 `.venv`, installs `pokka-tts==1.0.8` with the hearing packages, and downloads Parakeet and Silero only. Pocket-TTS is not downloaded.
+The laptop needs Python 3.12 or newer. Setup is `setup_trident.py`: it recreates a pre-3.12 `.venv`, installs `pokka-tts==1.0.8` with the hearing packages, downloads Parakeet and Silero only, and stops. Pocket-TTS is not downloaded. `main.py` and `helpers.py` do not create `.venv`.
 
-On a fresh laptop, from the repository root, run `python -B main.py` once so `.venv` exists. `helpers.py` does not create `.venv` or install packages. After `.venv` exists, standalone speech is:
+```powershell
+python -B setup_trident.py
+```
+
+After setup, `helpers.py` can be run directly and does not start a Trident life. Standalone speech is:
 
 ```powershell
 python -B helpers.py --say "NVIDIA voice check."
@@ -99,8 +103,9 @@ A life also needs `../reference.wav`, `../.env`, and Cursor's command-line agent
 
 | File | Purpose |
 |---|---|
-| `main.py` | Organism body, heartbeat, and Python 3.12+ Pokka setup |
-| `helpers.py` | Pokka Q8 voice stack, hearing, TCP sender, captions |
+| `setup_trident.py` | Laptop environment setup. Creates `.venv`, installs voice packages and models, then stops |
+| `main.py` | Organism body, heartbeat, and a life |
+| `helpers.py` | Pokka Q8 voice stack, hearing, TCP sender, captions. Independently runnable after setup |
 | `avatar/avatar_live_stream.py` | NVIDIA avatar server, including setup and run |
 | `avatar/pokka_tcp_sender.py` | Archive standalone sender; a life uses `helpers.py` |
 | `README.md` | This file |

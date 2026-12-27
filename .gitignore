@@ -3,6 +3,7 @@
 !/main.py
 !/README.md
 !/helpers.py
+!/setup_trident.py
 !/avatar/
 !/avatar/*
 /avatar/logs/

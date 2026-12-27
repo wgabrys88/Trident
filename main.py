@@ -1,4 +1,9 @@
-"""Trident's body. The heartbeat at the bottom gives turns, images and memory; everything above it is what a turn can use.
+"""Trident's body. Python 3.12+. Run python -B setup_trident.py first. This file does not create .venv.
+Speech clones reference.wav from the Jarvis folder above this repo and goes as 16 kHz mono s16le PCM over TCP to the NVIDIA avatar server. No local speakers.
+The OpenRouter key is the .env file in that same Jarvis folder.
+Env: TRIDENT_AVATAR_HOST, TRIDENT_AVATAR_PORT, TRIDENT_AVATAR_CAPTION_URL. Defaults: 192.168.16.31, 1234, http://<host>:8080/caption.
+The NVIDIA avatar server must already listen on TCP 1234 and HTTP 8080.
+The heartbeat at the bottom gives turns, images and memory; everything above it is what a turn can use.
 From a script: import sys; sys.path.insert(0, r'<this folder>'); import <this file's name> as body."""
 import argparse, base64, ctypes, inspect, io, json, math, mimetypes, os, queue, random, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
@@ -8,26 +13,14 @@ from pathlib import Path
 
 from helpers import speak, listen, ensure_voice, reflex
 
-def _setup():
+def _need_venv():
     env = Path(__file__).resolve().parent / '.venv'
-    if Path(sys.prefix) == env: return
     python = env / 'Scripts' / 'python.exe'
-    if not env.exists():
-        import venv
-        venv.create(env, with_pip=True)
-        subprocess.check_call([python, '-m', 'pip', 'install', 'Pillow==13.0.0', 'numpy==2.4.6', 'sounddevice==0.5.6', 'soxr==1.2.0',
-                               'https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-0.8.61%2Bvulkan-py3-none-win_amd64.whl'])
-        models = env / 'models'
-        models.mkdir()
-        for repo, revision, name in (
-            ('cstr/parakeet-tdt-0.6b-v3-GGUF', 'dff69b0e675921ffd5a6133f5fbe2aac690d3ec3', 'parakeet-tdt-0.6b-v3-q8_0.gguf'),
-            ('cstr/pocket-tts-GGUF', 'd10681033bba2211a03e65a741a7951462b04252', 'pocket-tts-english-f16.gguf'),
-            ('ggml-org/whisper-vad', 'c37ea01db919723597240467db0bae632603c373', 'ggml-silero-v6.3.0.bin'),
-        ):
-            urllib.request.urlretrieve(f'https://huggingface.co/{repo}/resolve/{revision}/{name}', models / name)
-    raise SystemExit(subprocess.call([python, *sys.orig_argv[1:]]))
+    if not python.is_file(): raise SystemExit('Run python -B setup_trident.py first.')
+    if Path(sys.prefix).resolve() != env.resolve():
+        raise SystemExit(subprocess.call([str(python), *sys.orig_argv[1:]]))
 
-if __name__ == '__main__': _setup()
+if __name__ == '__main__': _need_venv()
 
 from PIL import Image, ImageGrab
 
@@ -290,10 +283,10 @@ class Life:
                                       cwd=self.work, env=dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1', CURSOR_CONFIG_DIR=str(config), CURSOR_DATA_DIR=str(self.work / 'agent/data')),
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
         for pipe in (self.agent.stdout, self.agent.stderr): threading.Thread(target=self.listen, args=(pipe,), daemon=True).start()
-        ensure_voice(heard=self.heard, hotkey=self.mic_hotkey, muted=self.mic_muted, reflex=True)
-        print('Voice ready. Starting Trident.', flush=True)
-        if (ROOT.parent / 'reference.wav').exists(): speak('Voice ready. Starting Trident.')
         try:
+            ensure_voice(heard=self.heard, hotkey=self.mic_hotkey, muted=self.mic_muted, reflex=True)
+            print('Voice ready. Starting Trident.', flush=True)
+            speak('Voice ready. Starting Trident.')
             self.step('body', self.birth())
             while True:
                 for asked in self.fresh(): self.pulse.push(asked)
