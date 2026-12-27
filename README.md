@@ -1,25 +1,25 @@
 # Trident
 
-Trident is a living organism on a Windows laptop. Its body is `main.py` and `helpers.py`. Speech does not play on the laptop speakers. The laptop streams 16 kHz PCM to a talking-head server on a second computer with an NVIDIA GPU.
+Trident is a two-computer talking-head system. A Windows laptop runs the organism and the voice stack. A second computer with an NVIDIA GPU runs the avatar server. Speech is synthesized on the laptop and sent as 16 kHz PCM. The NVIDIA computer renders the face and serves a browser viewer.
 
-This README describes the living two-computer system. Setup lives in `setup_trident.py`. A life lives in `main.py` and `helpers.py`. The avatar server lives in `avatar/avatar_live_stream.py`.
+Setup lives in `setup_trident.py`. A life lives in `main.py` and `helpers.py`. The avatar server lives in `avatar/avatar_live_stream.py`.
 
 ## Architecture
 
 | Computer | Role |
 |---|---|
-| Laptop | Runs `main.py` and `helpers.py`. Synthesizes speech with Pokka Q8 and sends it to the avatar server. |
+| Laptop | Runs `main.py` and `helpers.py`. Synthesizes speech with Pokka Q8 and streams PCM to the avatar server. |
 | NVIDIA computer | Runs `avatar/avatar_live_stream.py`. Listens for PCM, renders the talking head, serves the viewer. |
 
 Start the NVIDIA server first. Then start the laptop sender. If TCP 1234 is down, laptop `speak()` fails. TCP connect is one attempt. A send failure is not retried.
 
-Do not commit the portrait, `reference.wav`, or the OpenRouter key. Those files stay in the Jarvis folder beside this repository:
+Keep these files in the folder beside this repository. Do not commit them:
 
-- `../wojciech_portrait.png` — face-centred 512x512 portrait
-- `../reference.wav` — laptop voice clone source
-- `../.env` — OpenRouter key, raw key only
+- `wojciech_portrait.png` — face-centred 512x512 portrait
+- `reference.wav` — laptop voice clone source
+- `.env` — OpenRouter key, raw key only
 
-The laptop reads `reference.wav` and `.env` from that Jarvis folder. The avatar server reads the portrait from the same folder unless `--ref` is passed.
+The laptop reads `reference.wav` and `.env` from that folder. The avatar server reads the portrait from the same folder unless `--ref` is passed.
 
 ## Living branch
 
@@ -29,60 +29,71 @@ git clone --branch runner-h-self-evolve --single-branch https://github.com/wgabr
 
 `main` does not contain `avatar/`. Use `runner-h-self-evolve`.
 
-## NVIDIA avatar server
+## Setup
 
-The server is stdlib Python. It needs `git`, `cmake`, `ffmpeg`, `nvidia-smi`, and a CUDA-capable NVIDIA GPU. First run also needs `nvcc`, Visual Studio `vcvars64.bat`, and `ninja` after that vcvars environment.
+`setup_trident.py` chooses the computer from `nvidia-smi`. It does not start `main.py`, `helpers.py`, or the avatar server.
 
-From the repository root on the NVIDIA computer:
+On the laptop it needs Python 3.12 or newer. It creates `.venv` beside this file, installs Pokka Q8 and the hearing stack, downloads Parakeet and Silero, and stops. Pocket-TTS is not downloaded.
+
+On the NVIDIA computer it checks `git`, `cmake`, `ffmpeg`, `nvidia-smi`, CUDA `nvcc`, Visual Studio `vcvars64.bat`, and `ninja`. It then builds `avatarforcing.dll` and downloads `avatarforcing-f16.gguf` into `avatar/.avatar_live_stream_home` unless that home is already ready. A home is ready only when `.ready` records commit `193d102b91ccc5e8b77d8508749acfc234936228` and the GGUF SHA-256 is `273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d`. Use F16.
 
 ```powershell
 python -B setup_trident.py
+```
+
+## NVIDIA avatar server
+
+The server is stdlib Python. From the repository root on the NVIDIA computer:
+
+```powershell
 python -B avatar/avatar_live_stream.py
 ```
 
-`setup_trident.py` checks the avatar tools, then builds `avatarforcing.dll` and downloads `avatarforcing-f16.gguf` into `avatar/.avatar_live_stream_home` unless that home is already ready. It does not start the server. A home is ready only when `.ready` records commit `193d102b91ccc5e8b77d8508749acfc234936228` and the GGUF SHA-256 is `273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d`. Use F16. Do not switch to Q8_0.
+A bare launch listens on TCP `0.0.0.0:1234` and HTTP `0.0.0.0:8080`. `--home` may point at another ready home. `--ref` may point at another 512x512 portrait. Any other portrait size is rejected.
 
-`--home` may point at another ready home. `--ref` may point at another 512x512 portrait. The server rejects any other portrait size.
+Default live settings:
 
-Default live launch:
-
-- TCP `0.0.0.0:1234` for headerless 16000 Hz mono signed 16-bit little-endian PCM
-- HTTP `0.0.0.0:8080` for the viewer, `GET /health`, and `POST /caption` with JSON `{"text":"..."}`
+- Headerless 16000 Hz mono signed 16-bit little-endian PCM
 - `--cfg-scale 1.0 --nfe 3 --dec-skip-levels 0 --dec-stride 1`
 - HTTP encoder `libx264`
-- HTTP pacer on: one 400 ms fMP4 block every 400 ms, using native idle and speech frames
-- Overlap stays on. `--nfe 2` is rejected by the model. `--dec-skip-levels 1` softens the face. `--no-overlap` measured slower than real time on this GPU. `--no-realtime-pacer` restores lockstep emission.
+- Overlap on
+- HTTP pacer on
 
-Laptop audio contract: persistent raw TCP, `TCP_NODELAY`, 20 ms / 640-byte frames, idle zeros while connected. When no speech is arriving, the server steps AvatarForcing native idle from the GGUF `audio.idle` features. Captions: `POST /caption` with JSON `{"text":"..."}`. The viewer shows each caption on the fMP4 media clock with the matching speech.
-
-Open the viewer at `http://<nvidia-lan-ip>:8080/`. Check `http://<nvidia-lan-ip>:8080/health`.
+`--nfe 2` is rejected by the model. `--dec-skip-levels 1` softens the face. `--no-overlap` is slower. `--no-realtime-pacer` emits HTTP blocks in lockstep with the model.
 
 `python -B avatar/avatar_live_stream.py --help` lists every flag.
 
-Measured on the NVIDIA GTX 1060 6GB on 27 December 2026, F16, overlap on, 3.2 s clip, `avg_block_ms` is one 10-frame / 400 ms step:
+### TCP audio
 
-| Flags | avg_block_ms | peak VRAM |
-|---|---|---|
-| nfe 3, cfg 1.0, skip 0, stride 1 | 257.5 | 2849 MiB |
-| nfe 3, cfg 1.0, skip 0, stride 2 | 168.1 | 2333 MiB |
-| nfe 3, cfg 1.0, skip 0, stride 3 | 110.3 | 2077 MiB |
-| nfe 3, cfg 1.0, skip 1, stride 1 | 189.2 | 2209 MiB |
-| nfe 6, cfg 1.6, skip 0, stride 1 | 355.9 | 2853 MiB |
-| nfe 3, cfg 1.0, skip 0, stride 2, `--no-overlap` | 417.1 | 2213 MiB |
+The laptop keeps one persistent raw TCP connection with `TCP_NODELAY`. It writes 20 ms / 640-byte frames. While connected and idle it sends digital zeros.
 
-Skip 0 keeps a sharp 512 decode. Stride 1 stays under the 400 ms block budget and decodes every frame.
+The server gathers those 20 ms frames into 400 ms chunks. A chunk quieter than `-48 dBFS` is silence. Speech chunks go through `push_phrase`. Pink noise at `-50 dBFS` is mixed into the wav2vec2 input of speech chunks only. The viewer audio stays the original PCM.
 
-A live TCP run of the default flags on the same day measured `avg_step_ms=134.8` and `max_step_ms=382.1` across 9 blocks, with 0 audio underflows.
+### Native idle
 
-## Laptop life
+When no speech is arriving, the server steps AvatarForcing native idle. Frames that no phrase covers take the GGUF `audio.idle` features: wav2vec2 on 5 s of pink-noise room tone. Frame `f` uses idle row `(f + 50) mod 125`. Silent connected chunks and a disconnected sender both keep stepping that native idle. The server does not replay a cached RGB loop.
 
-The laptop needs Python 3.12 or newer. Setup is `setup_trident.py`: it recreates a pre-3.12 `.venv`, installs `pokka-tts==1.0.8` with the hearing packages, downloads Parakeet and Silero only, and stops. Pocket-TTS is not downloaded. `main.py` and `helpers.py` do not create `.venv`.
+### Viewer pacer
 
-```powershell
-python -B setup_trident.py
-```
+The HTTP pacer emits one 400 ms fMP4 block every 400 ms on a monotonic clock. Native idle and speech frames are spaced across each block so the viewer stays at 25 fps when the GPU is slower than real time. Live TCP audio is queued and played with those blocks. If no new model frame is ready, the pacer holds the last frame for that block.
 
-After setup, `helpers.py` can be run directly and does not start a Trident life. Standalone speech is:
+Open the viewer at `http://<nvidia-lan-ip>:8080/`. Check `http://<nvidia-lan-ip>:8080/health`.
+
+The viewer is a muted autoplay MSE player for the live fMP4 stream. Captions arrive as `POST /caption` with JSON `{"text":"..."}`. `GET /caption` returns `{"text","seq","media_time"}`. The page shows each caption when `video.currentTime` reaches that media time.
+
+### Reanchor
+
+The live session reanchors so a long call does not drift away from the portrait. On `--listen-tcp` the defaults are:
+
+- Idle reanchor after 38 steady blocks, when no phrase covers the block
+- Forced reanchor after 75 steady blocks, including during continuous speech
+- Pixel fade of 10 frames after the reanchor
+
+A reanchor resets the caches and runs a fresh primer. The new primer can change pose and eyes. `--reanchor-every` overrides the idle count. File and stdin modes leave reanchor off unless that flag is set.
+
+## Laptop voice
+
+After setup, `helpers.py` can run without starting a Trident life:
 
 ```powershell
 python -B helpers.py --say "NVIDIA voice check."
@@ -94,20 +105,23 @@ A life is:
 python -B main.py
 ```
 
-`helpers.py` synthesizes with Pokka Q8 (`from_pretrained()`, `temp=0.25`, `lang=en`, `variety=en-US`) and streams PCM to the avatar server. `encode_voice` uses 5.0 s of `reference.wav`, or the full clip when `--max-ref-seconds <= 0`. Live `say_stream()` uses preroll 30 on the first phrase and 0 after that. Hearing uses WASAPI, Silero, and Parakeet. Captions go to `http://<avatar-host>:8080/caption` unless `TRIDENT_AVATAR_CAPTION_URL` is set.
+`helpers.py` synthesizes with Pokka Q8 (`from_pretrained()`, `temp=0.25`, `lang=en`, `variety=en-US`) and streams PCM to the avatar server. `encode_voice` uses 5.0 s of `reference.wav`, or the full clip when `--max-ref-seconds <= 0`. Live `say_stream()` uses preroll 30 on the first phrase and 0 after that. Standalone `--say` synthesizes the first sentence, then the next sentence, before sending, so the TCP clock stays filled. Hearing uses WASAPI, Silero, and Parakeet. Captions go to `http://<avatar-host>:8080/caption` unless `TRIDENT_AVATAR_CAPTION_URL` is set.
 
 `helpers.py` defaults the avatar host from `TRIDENT_AVATAR_HOST` and the port from `TRIDENT_AVATAR_PORT`. Point those at the NVIDIA computer's LAN address.
 
-A life also needs `../reference.wav`, `../.env`, and Cursor's command-line agent. Startup `ensure_voice()` and the startup speak run inside the life `try`.
+A life also needs `reference.wav`, `.env`, and Cursor's command-line agent. Startup `ensure_voice()` and the startup speak run inside the life `try`.
 
-## What each tracked file is
+`avatar/pokka_tcp_sender.py` is the archived standalone sender. A life uses `helpers.py`.
+
+## Tracked files
 
 | File | Purpose |
 |---|---|
-| `setup_trident.py` | Laptop or NVIDIA setup. Laptop creates `.venv`. NVIDIA checks tools and prepares the avatar home. Then stops |
+| `setup_trident.py` | Laptop or NVIDIA setup. Then stops |
 | `main.py` | Organism body, heartbeat, and a life |
 | `helpers.py` | Pokka Q8 voice stack, hearing, TCP sender, captions. Independently runnable after setup |
 | `avatar/avatar_live_stream.py` | NVIDIA avatar server |
-| `avatar/pokka_tcp_sender.py` | Archive standalone sender; a life uses `helpers.py` |
+| `avatar/pokka_tcp_sender.py` | Archive standalone sender |
+| `avatar/ebw-requirements-lock.txt` | Archive laptop package lock |
 | `README.md` | This file |
 | `.gitignore` | Tracked-file allowlist |
