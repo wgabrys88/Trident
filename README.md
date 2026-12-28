@@ -75,7 +75,7 @@ When no speech is arriving, the server steps AvatarForcing native idle. Frames t
 
 ### Viewer pacer
 
-The HTTP pacer emits one 400 ms fMP4 block every 400 ms on a monotonic clock. Native idle and speech frames are spaced across each block so the viewer stays at 25 fps when the GPU is slower than real time. Live TCP audio is queued and played with those blocks. If no new model frame is ready, the pacer holds the last frame for that block.
+The HTTP pacer emits one 400 ms fMP4 block every 400 ms on a monotonic clock. Native idle and speech frames are spaced across each block so the viewer stays at 25 fps when the GPU is slower than real time. Live TCP audio is queued and played with those blocks. Speech playback starts only after an open-mouth utterance frame is ready; closed-mouth speech frames stay on the idle path, and leading quiet samples are dropped so the audio onset meets that mouth motion. If no new model frame is ready, the pacer holds the last frame for that block.
 
 On the laptop, open the viewer at `http://127.0.0.1:8080/` while `helpers.py` is running. That laptop viewer logs each received fMP4 packet, then the audio and video track packets, before Chrome displays them. Check the NVIDIA server at `http://<nvidia-lan-ip>:8080/health`.
 

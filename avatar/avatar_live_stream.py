@@ -33,6 +33,8 @@ Laptop contract:
   Captions follow the fMP4 media clock so text appears with the matching speech.
   The HTTP pacer emits one 400 ms fMP4 block every 400 ms. Native idle still
   steps the model; the pacer spaces those frames onto the 25 fps media clock.
+  Speech audio stays queued until an open-mouth utterance frame exists, then
+  leading quiet samples are dropped so playback starts with that mouth motion.
   Each live run writes avatar/logs/avatar_live_<run_id>/ with arrived and played
   PCM/WAV, generated and played RGB frames, per-frame timestamps, and manifest.json.
   --time-limit stops the process after 300 seconds by default, including ffmpeg
@@ -1061,6 +1063,36 @@ def parse_host_port(spec):
     if not (1 <= port <= 65535):
         raise ValueError(f"TCP port out of range (1..65535): {port}")
     return host, port
+
+
+# Mouth-open gate for the live mux. Closed idle and first-block speech frames
+# stay near 3–7 RMS against the last idle mouth; an opening mouth jumps above 10.
+MOUTH_OPEN_L2 = 10.0
+ONSET_SAMPLE_ABS = int(round(32768.0 * (10.0 ** (-45.0 / 20.0))))
+
+
+def mouth_region_l2(frame_bytes, ref_bytes, width, height):
+    if not frame_bytes or not ref_bytes:
+        return 0.0
+    y0 = int(height * 310 / 512)
+    y1 = int(height * 385 / 512)
+    x0 = int(width * 195 / 512)
+    x1 = int(width * 325 / 512)
+    acc = 0.0
+    n = 0
+    stride = width * 3
+    for y in range(y0, y1):
+        row = y * stride
+        for x in range(x0, x1):
+            i = row + x * 3
+            dr = frame_bytes[i] - ref_bytes[i]
+            dg = frame_bytes[i + 1] - ref_bytes[i + 1]
+            db = frame_bytes[i + 2] - ref_bytes[i + 2]
+            acc += dr * dr + dg * dg + db * db
+            n += 3
+    if n <= 0:
+        return 0.0
+    return math.sqrt(acc / float(n))
 
 
 def pcm16_rms_dbfs(raw_bytes):
@@ -2284,6 +2316,9 @@ class RealTimeHttpPacer(threading.Thread):
     - Idle and speech both use freshly rendered native model frames. Those frames
       are spaced across each 400 ms block so the viewer stays at 25 fps even when
       the GPU is slower than real time.
+    - SPEECH starts only after an open-mouth utterance frame is ready. Closed-mouth
+      speech frames play as idle. Speech audio then starts at the first sample
+      above -45 dBFS so the onset is not muxed against a closed mouth.
     """
 
     def __init__(
@@ -2296,6 +2331,8 @@ class RealTimeHttpPacer(threading.Thread):
         sync_delay_blocks=2,
         max_audio_blocks=150,
         seed_frame=None,
+        width=512,
+        height=512,
     ):
         super().__init__(daemon=True, name="RealTimeHttpPacer")
         self.http_streamer = http_streamer
@@ -2303,10 +2340,13 @@ class RealTimeHttpPacer(threading.Thread):
         self.block_frames = block_frames
         self.block_pcm_bytes = block_pcm_bytes
         self.fps = fps
+        self.width = int(width)
+        self.height = int(height)
         self.block_s = block_frames / float(fps)
         self.sync_delay_blocks = max(0, int(sync_delay_blocks))
         self.max_audio_blocks = max(10, int(max_audio_blocks))
         self._zero_pcm = b"\x00" * block_pcm_bytes
+        self._onset_min_abs = ONSET_SAMPLE_ABS
 
         self._lock = threading.Lock()
         self._audio_q = collections.deque()
@@ -2314,6 +2354,7 @@ class RealTimeHttpPacer(threading.Thread):
         self._speech_frames = collections.deque()
         self._last_frame = seed_frame
         self._last_idle_frame = seed_frame
+        self._onset_idle_ref = seed_frame
         self._in_speech = False
         self._stop_ev = threading.Event()
         self._ema_fps = 13.0
@@ -2321,6 +2362,9 @@ class RealTimeHttpPacer(threading.Thread):
         self._frame_budget = 0.0
         self._seen_speech_audio = False
         self._utterance_closing = False
+        self._speech_mouth_opened = False
+        self._pcm_pending = bytearray()
+        self._onset_hold_logged = False
 
         self.blocks_emitted = 0
         self.idle_blocks_emitted = 0
@@ -2359,8 +2403,15 @@ class RealTimeHttpPacer(threading.Thread):
                 self._seen_speech_audio = True
                 self._utterance_closing = False
 
+    def _pending_has_speech_locked(self):
+        if not self._pcm_pending:
+            return False
+        return pcm16_rms_dbfs(self._pcm_pending) >= -48.0
+
     def has_speech_audio(self):
         with self._lock:
+            if self._pending_has_speech_locked():
+                return True
             for _, is_silent in self._audio_q:
                 if not is_silent:
                     return True
@@ -2374,6 +2425,8 @@ class RealTimeHttpPacer(threading.Thread):
     def utterance_resting(self):
         with self._lock:
             if not self._utterance_closing:
+                return False
+            if self._pending_has_speech_locked():
                 return False
             for _, is_silent in self._audio_q:
                 if not is_silent:
@@ -2405,6 +2458,14 @@ class RealTimeHttpPacer(threading.Thread):
             self._push_frames_locked(frames, self._idle_frames, "idle_frames_pushed")
             if frames:
                 self._last_idle_frame = frames[-1]
+                if not self._speech_mouth_opened:
+                    self._onset_idle_ref = frames[-1]
+
+    def _mouth_is_open_locked(self, frame):
+        ref = self._onset_idle_ref or self._last_idle_frame
+        if ref is None:
+            return True
+        return mouth_region_l2(frame, ref, self.width, self.height) >= MOUTH_OPEN_L2
 
     def push_speech_frames(self, raw_bytes, n_frames):
         if n_frames <= 0:
@@ -2414,7 +2475,33 @@ class RealTimeHttpPacer(threading.Thread):
         with self._lock:
             if (not self._in_speech) and self._utterance_closing:
                 return
-            self._push_frames_locked(frames, self._speech_frames, "speech_frames_pushed")
+            if self._in_speech or self._speech_mouth_opened:
+                self._push_frames_locked(frames, self._speech_frames, "speech_frames_pushed")
+                return
+            preroll = []
+            speech = []
+            opened = False
+            for frame in frames:
+                if (not opened) and (not self._mouth_is_open_locked(frame)):
+                    preroll.append(frame)
+                    continue
+                opened = True
+                speech.append(frame)
+            if preroll:
+                self._push_frames_locked(preroll, self._idle_frames, "idle_frames_pushed")
+                self._last_idle_frame = preroll[-1]
+                if not self._onset_hold_logged:
+                    self._onset_hold_logged = True
+                    log(
+                        f"Pacer holding SPEECH: {len(preroll)} closed-mouth utterance frames kept on idle",
+                        level="INFO",
+                        tag="PACER",
+                        event="pacer_onset_hold",
+                        data={"closed_frames": len(preroll), "open_frames": len(speech)},
+                    )
+            if speech:
+                self._speech_mouth_opened = True
+                self._push_frames_locked(speech, self._speech_frames, "speech_frames_pushed")
 
     def stop(self):
         self._stop_ev.set()
@@ -2441,7 +2528,56 @@ class RealTimeHttpPacer(threading.Thread):
                 "max_tick_late_ms": round(self.max_tick_late_ms, 1),
                 "sync_delay_blocks": self.sync_delay_blocks,
                 "in_speech": self._in_speech,
+                "speech_mouth_opened": self._speech_mouth_opened,
+                "pcm_pending_bytes": len(self._pcm_pending),
             }
+
+    def _trim_onset_locked(self):
+        dropped = 0
+        pending = bytearray()
+        while self._audio_q:
+            pcm, is_silent = self._audio_q[0]
+            if is_silent:
+                break
+            s16 = array.array("h")
+            s16.frombytes(pcm)
+            i = 0
+            n = len(s16)
+            while i < n and abs(s16[i]) < self._onset_min_abs:
+                i += 1
+            if i >= n:
+                self._audio_q.popleft()
+                dropped += n
+                continue
+            if i:
+                self._audio_q.popleft()
+                pending.extend(s16[i:].tobytes())
+                dropped += i
+            break
+        self._pcm_pending = pending
+        return dropped
+
+    def _next_speech_pcm_locked(self):
+        while len(self._pcm_pending) < self.block_pcm_bytes and self._audio_q:
+            pcm, _is_silent = self._audio_q.popleft()
+            self._pcm_pending.extend(pcm)
+        if len(self._pcm_pending) >= self.block_pcm_bytes:
+            blk = bytes(self._pcm_pending[: self.block_pcm_bytes])
+            del self._pcm_pending[: self.block_pcm_bytes]
+            return blk, pcm16_rms_dbfs(blk) < -48.0
+        if self._pcm_pending:
+            blk = bytes(self._pcm_pending) + (b"\x00" * (self.block_pcm_bytes - len(self._pcm_pending)))
+            self._pcm_pending.clear()
+            return blk, pcm16_rms_dbfs(blk) < -48.0
+        return self._zero_pcm, True
+
+    def _queued_speech_audio_locked(self):
+        if self._pending_has_speech_locked():
+            return True
+        for _, queued_silent in self._audio_q:
+            if not queued_silent:
+                return True
+        return False
 
     def _next_model_block(self, avail):
         bf = self.block_frames
@@ -2500,12 +2636,13 @@ class RealTimeHttpPacer(threading.Thread):
                     while self._audio_q and self._audio_q[0][1]:
                         self._audio_q.popleft()
                     if self._audio_q and not self._audio_q[0][1] and self._speech_frames:
+                        dropped = self._trim_onset_locked()
                         self._in_speech = True
                         self._utterance_closing = False
                         self._frame_budget = 0.0
                         self._idle_frames.clear()
                         log(
-                            f"Pacer state IDLE -> SPEECH (audio_q={len(self._audio_q)}, speech_frames_q={len(self._speech_frames)}, idle_frames_q={len(self._idle_frames)}, ema_fps={self._ema_fps:.1f})",
+                            f"Pacer state IDLE -> SPEECH (audio_q={len(self._audio_q)}, speech_frames_q={len(self._speech_frames)}, idle_frames_q={len(self._idle_frames)}, ema_fps={self._ema_fps:.1f}, onset_drop={dropped})",
                             level="INFO",
                             tag="PACER",
                             event="pacer_speech_start",
@@ -2514,19 +2651,20 @@ class RealTimeHttpPacer(threading.Thread):
                                 "speech_frames_q": len(self._speech_frames),
                                 "idle_frames_q": len(self._idle_frames),
                                 "ema_fps": round(self._ema_fps, 2),
+                                "onset_drop_samples": dropped,
+                                "speech_mouth_opened": self._speech_mouth_opened,
                             },
                         )
 
                 speech_tick = self._in_speech
                 if speech_tick:
-                    has_speech_audio = False
-                    for _, queued_silent in self._audio_q:
-                        if not queued_silent:
-                            has_speech_audio = True
-                            break
+                    has_speech_audio = self._queued_speech_audio_locked()
                     if self._utterance_closing and not has_speech_audio:
                         self._speech_frames.clear()
                         self._in_speech = False
+                        self._speech_mouth_opened = False
+                        self._onset_hold_logged = False
+                        self._pcm_pending.clear()
                         self._frame_budget = 0.0
                         self._last_frame = self._last_idle_frame
                         speech_tick = False
@@ -2537,11 +2675,8 @@ class RealTimeHttpPacer(threading.Thread):
                             event="pacer_speech_end",
                             data={"speech_blocks": self.speech_blocks_emitted, "hold_only": self.hold_only_speech_blocks, "ema_fps": round(self._ema_fps, 2)},
                         )
-                    elif self._audio_q:
-                        pcm_blk, is_sil = self._audio_q.popleft()
                     else:
-                        pcm_blk = self._zero_pcm
-                        is_sil = True
+                        pcm_blk, is_sil = self._next_speech_pcm_locked()
                 if not speech_tick:
                     pcm_blk = self._zero_pcm
                     is_sil = True
@@ -3106,6 +3241,8 @@ def main():
                         block_pcm_bytes=block_pcm_bytes,
                         fps=fps,
                         sync_delay_blocks=2,
+                        width=width,
+                        height=height,
                     )
                     http_streamer.pacer_stats_fn = pacer.stats
                     t_idle0 = time.perf_counter()
