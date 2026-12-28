@@ -656,17 +656,18 @@ class _AvatarTcpPacer:
             last_caption = None
             try:
                 while not self.stop_event.is_set():
-                    now = time.perf_counter()
-                    wait = next_tick - now
-                    if wait > 0:
-                        if wait > 0.003: time.sleep(wait - 0.002)
-                        while time.perf_counter() < next_tick: pass
-                    elif wait < -0.25:
-                        next_tick = time.perf_counter()
-                    next_tick += AVATAR_CHUNK_DT
                     if self.queue:
                         payload, caption = self.queue.popleft()
+                        next_tick = time.perf_counter()
                     else:
+                        now = time.perf_counter()
+                        wait = next_tick - now
+                        if wait > 0:
+                            if wait > 0.003: time.sleep(wait - 0.002)
+                            while time.perf_counter() < next_tick: pass
+                        elif wait < -0.25:
+                            next_tick = time.perf_counter()
+                        next_tick += AVATAR_CHUNK_DT
                         payload, caption = AVATAR_ZERO_CHUNK, ''
                     if self.captions is not None and caption != last_caption:
                         last_caption = caption

@@ -67,7 +67,7 @@ Default live settings:
 
 The laptop keeps one persistent raw TCP connection with `TCP_NODELAY`. It writes 20 ms / 640-byte frames. While connected and idle it sends digital zeros.
 
-The server gathers those 20 ms frames into 400 ms chunks. A chunk quieter than `-48 dBFS` is silence. Speech chunks go through `push_phrase`. Pink noise at `-50 dBFS` is mixed into the wav2vec2 input of speech chunks only. The viewer audio stays the original PCM.
+The laptop sends a synthesized utterance as soon as it is queued, then idle zeros on the 20 ms clock. The server gathers TCP bytes into 400 ms chunks. A chunk quieter than `-48 dBFS` is silence. Speech chunks are held until a silent chunk ends the utterance, then that whole utterance goes through one `push_phrase`. Pink noise at `-50 dBFS` is mixed into the wav2vec2 input of that utterance only. The viewer audio stays the original PCM. A quiet gap does not interrupt or reanchor.
 
 ### Native idle
 
@@ -85,11 +85,11 @@ The viewer is a muted autoplay MSE player for the live fMP4 stream. Captions arr
 
 ### Reanchor
 
-The live session reanchors so a long call does not drift away from the portrait. On `--listen-tcp` the defaults are:
+The live session reanchors so a long call does not drift away from the portrait. On `--listen-tcp` the defaults are the published live-app values:
 
-- Idle reanchor after 12 steady blocks, when no phrase covers the block
-- Forced reanchor after 75 steady blocks, including during continuous speech
-- Pixel fade of 10 frames after the reanchor
+- Idle reanchor after 112 steady blocks, when no phrase covers the block
+- Forced reanchor after 162 steady blocks, including during continuous speech
+- Latent motion fade of 25 frames after the reanchor
 
 A reanchor resets the caches and runs a fresh primer. The new primer can change pose and eyes. `--reanchor-every` overrides the idle count. File and stdin modes leave reanchor off unless that flag is set.
 
