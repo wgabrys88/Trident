@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Synthesize speech on this NVIDIA computer and feed it live into the avatar model.
 
-Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
-it is produced. After audio enters the avatar model, that audio journey ends.
+Pokka runs on the CPU. Each spoken sentence is synthesized in full, then that
+whole 16 kHz phrase is pushed into AvatarForcing. After audio enters the avatar
+model, that audio journey ends.
 Each raw RGB frame from the model goes to a plain Win32 window. GDI 24-bit DIBs
 are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
 with no channel swap. The model still produces 10-frame batches. Those batches
@@ -24,6 +25,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,7 +42,6 @@ AVATARFORCING_ABI_VERSION = 1
 AVATARFORCING_LIVE_QUEUE_FULL = -2
 SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
-PHRASE_MS = 400
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
 SILENCE_DBFS = -48.0
@@ -180,6 +181,13 @@ def f32_to_s16le(wav):
     import numpy as np
     clipped = np.clip(np.asarray(wav, dtype=np.float32).reshape(-1), -1.0, 1.0)
     return np.round(clipped * 32767.0).astype("<i2").tobytes()
+
+
+def spoken_phrases(text):
+    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text.strip()) if part.strip()]
+    if not parts:
+        raise RuntimeError("text has no spoken phrases")
+    return parts
 
 
 class AvatarForcingLib:
@@ -690,8 +698,6 @@ def main():
     portrait = resolve_ref(args.ref)
     voice_path = os.path.abspath(args.voice) if args.voice else default_voice_path()
 
-    phrase_samples = int(SAMPLE_RATE * PHRASE_MS / 1000)
-    phrase_bytes = phrase_samples * 2
     deadline = time.time() + float(args.time_limit)
     run_start = time.time()
     timing_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "frame_to_window_timing.csv")
@@ -805,79 +811,68 @@ def main():
                     pull_ready()
                     return rc
 
-            pending = bytearray()
+            def synthesize_spoken_phrase(phrase_text):
+                resampler = soxr.ResampleStream(POKKA_SAMPLE_RATE, SAMPLE_RATE, 1, dtype="float32")
+                parts = []
+                for pcm in tts.stream(
+                    phrase_text,
+                    lang="en",
+                    voice=voice,
+                    variety="en-US",
+                    temp=0.25,
+                    pause_seconds=0,
+                    paragraph_pause_seconds=0,
+                ):
+                    check_deadline()
+                    arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+                    if not arr.size:
+                        continue
+                    out = resampler.resample_chunk(arr, last=False)
+                    if out.size:
+                        parts.append(np.asarray(out, dtype=np.float32).reshape(-1))
+                flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
+                if flushed.size:
+                    parts.append(np.asarray(flushed, dtype=np.float32).reshape(-1))
+                if not parts:
+                    raise RuntimeError(f"Pokka produced 0 samples for {phrase_text!r}")
+                return np.concatenate(parts)
 
-            def feed_phrase(piece):
+            def feed_spoken_phrase(wav_16k):
                 nonlocal speech_chunks, silent_chunks, pcm_bytes
-                if len(piece) != phrase_bytes:
-                    raise RuntimeError(f"phrase is {len(piece)} bytes, expected {phrase_bytes}")
+                if wav_16k.size == 0:
+                    raise RuntimeError("spoken phrase has no 16 kHz samples")
+                piece = f32_to_s16le(stream_gain_16k(wav_16k))
                 pcm_bytes += len(piece)
                 rms = pcm16_rms_dbfs(piece)
                 silent = rms < SILENCE_DBFS
                 if silent:
                     silent_chunks += 1
-                    step_one_block()
+                    block_samples = int(round(SAMPLE_RATE * block_frames / float(fps)))
+                    n_blocks = max(1, (int(wav_16k.size) + block_samples - 1) // block_samples)
+                    for _ in range(n_blocks):
+                        step_one_block()
                 else:
                     speech_chunks += 1
                     f32 = pcm16_bytes_to_f32(piece)
                     lib.push_phrase(ctx, sess, f32, SAMPLE_RATE, -1)
                     t_stats = time.perf_counter()
                     st = lib.stats(sess)
-                    path_log.span("feed_phrase", caller_line(), "stats", t_stats)
+                    path_log.span("feed_spoken_phrase", caller_line(), "stats", t_stats)
                     while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
                         step_one_block()
                         t_stats = time.perf_counter()
                         st = lib.stats(sess)
-                        path_log.span("feed_phrase", caller_line(), "stats", t_stats)
-                if (speech_chunks + silent_chunks) % 25 == 0:
-                    depth, batches, _done = frame_buffer.snapshot()
-                    print(
-                        f"chunk {speech_chunks + silent_chunks} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks} buffer {depth} batches {batches}",
-                        flush=True,
-                    )
+                        path_log.span("feed_spoken_phrase", caller_line(), "stats", t_stats)
+                depth, batches, _done = frame_buffer.snapshot()
+                print(
+                    f"phrase {speech_chunks + silent_chunks} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks} buffer {depth} batches {batches}",
+                    flush=True,
+                )
 
-            def take_ready_phrases():
-                while len(pending) >= phrase_bytes:
-                    piece = bytes(pending[:phrase_bytes])
-                    del pending[:phrase_bytes]
-                    feed_phrase(piece)
-
-            def push_16k(wav_16k):
-                if wav_16k.size == 0:
-                    return
-                pending.extend(f32_to_s16le(stream_gain_16k(wav_16k)))
-                take_ready_phrases()
-
-            resampler = soxr.ResampleStream(POKKA_SAMPLE_RATE, SAMPLE_RATE, 1, dtype="float32")
-            emitted = 0
-            for pcm in tts.stream(
-                text,
-                lang="en",
-                voice=voice,
-                variety="en-US",
-                temp=0.25,
-                pause_seconds=0,
-                paragraph_pause_seconds=0,
-            ):
+            phrases = spoken_phrases(text)
+            for phrase_text in phrases:
                 check_deadline()
-                arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-                if not arr.size:
-                    continue
-                out = resampler.resample_chunk(arr, last=False)
-                if out.size:
-                    emitted += int(np.asarray(out).size)
-                    push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
-            flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
-            if flushed.size:
-                emitted += int(np.asarray(flushed).size)
-                push_16k(np.asarray(flushed, dtype=np.float32).reshape(-1))
-            if emitted == 0:
-                raise RuntimeError("Pokka produced 0 samples")
-            if pending:
-                pad = phrase_bytes - len(pending)
-                if pad:
-                    pending.extend(b"\x00" * pad)
-                take_ready_phrases()
+                feed_spoken_phrase(synthesize_spoken_phrase(phrase_text))
             if pcm_bytes == 0:
                 raise RuntimeError("no 16 kHz PCM entered the model")
 
