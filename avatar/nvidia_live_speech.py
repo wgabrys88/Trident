@@ -2,10 +2,10 @@
 """Synthesize speech on this NVIDIA computer and feed it live into the avatar model.
 
 Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
-it is produced. Each RGB frame is shown in a window, the matching 16 kHz audio
-is played to the Windows default playback device, and the same frames and PCM
-are muxed to one MP4. No TCP server, no HTTP viewer, no browser. The live
-server stays in avatar_live_stream.py.
+it is produced. Each original RGB frame is piped to ffplay, the matching 16 kHz
+audio is played to the Windows default playback device after those frames are
+handed to the display, and the same frames and PCM are muxed to one MP4. No TCP
+server, no HTTP viewer, no browser. The live server stays in avatar_live_stream.py.
 """
 import argparse
 import array
@@ -333,14 +333,24 @@ def load_text(args):
 
 
 class LivePlayback:
-    def __init__(self):
-        import cv2
+    def __init__(self, width, height, fps):
         import sounddevice as sd
 
-        self.window = "nvidia-live-speech"
         self._lock = threading.Lock()
         self._pcm = bytearray()
-        cv2.namedWindow(self.window, cv2.WINDOW_AUTOSIZE)
+        self.ffplay = subprocess.Popen(
+            [
+                "ffplay", "-hide_banner", "-loglevel", "error", "-autoexit",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-probesize", "32", "-analyzeduration", "0",
+                "-f", "rawvideo", "-pixel_format", "rgb24",
+                "-video_size", f"{width}x{height}", "-framerate", str(fps),
+                "-sync", "video", "-an",
+                "-window_title", "nvidia-live-speech",
+                "-i", "pipe:0",
+            ],
+            stdin=subprocess.PIPE,
+        )
         self.stream = sd.RawOutputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
@@ -358,41 +368,31 @@ class LivePlayback:
             take += b"\x00" * (need - len(take))
         outdata[:] = take
 
-    def show_frame(self, rgb, width, height):
-        import cv2
-        import numpy as np
-
-        frame = np.frombuffer(rgb, dtype=np.uint8).reshape((height, width, 3))
-        cv2.imshow(self.window, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
-        cv2.waitKey(1)
+    def show_frame(self, rgb):
+        self.ffplay.stdin.write(rgb)
 
     def play_pcm(self, piece):
-        import cv2
-
         with self._lock:
             self._pcm.extend(piece)
-        cv2.waitKey(1)
 
     def drain(self):
-        import cv2
-
         while True:
             with self._lock:
                 left = len(self._pcm)
             if left == 0:
                 break
-            cv2.waitKey(1)
             time.sleep(0.005)
         time.sleep(float(self.stream.latency))
 
     def close(self):
-        import cv2
-
         self.drain()
         self.stream.stop()
         self.stream.close()
-        cv2.destroyWindow(self.window)
-        cv2.waitKey(1)
+        if self.ffplay.stdin:
+            self.ffplay.stdin.close()
+        ffplay_rc = self.ffplay.wait()
+        if ffplay_rc != 0:
+            raise RuntimeError(f"ffplay exited with {ffplay_rc}")
 
 
 def write_run_log(path, payload):
@@ -502,7 +502,7 @@ def main():
             video_path,
         ]
         ff_proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, **_NO_WINDOW)
-        live = LivePlayback()
+        live = LivePlayback(width, height, fps)
         frames_csv = open(frames_csv_path, "w", encoding="utf-8", newline="")
         steps_csv = open(steps_csv_path, "w", encoding="utf-8", newline="")
         chunks_csv = open(chunks_csv_path, "w", encoding="utf-8", newline="")
@@ -526,7 +526,7 @@ def main():
                 for i in range(n):
                     rgb = bytes(raw[i * frame_bytes:(i + 1) * frame_bytes])
                     ff_proc.stdin.write(rgb)
-                    live.show_frame(rgb, width, height)
+                    live.show_frame(rgb)
                     frames_csv.write(f"{frame_count},{unix:.6f},{frame_count / float(fps):.6f}\n")
                     frame_count += 1
                 pulled += n
@@ -566,7 +566,6 @@ def main():
             pcm_file.write(piece)
             pcm_file.flush()
             pcm_bytes += len(piece)
-            live.play_pcm(piece)
             rms = pcm16_rms_dbfs(piece)
             silent = rms < SILENCE_DBFS
             start_frame = -1
@@ -581,6 +580,7 @@ def main():
                 while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
                     step_one_block()
                     st = lib.stats(sess)
+            live.play_pcm(piece)
             chunks_csv.write(
                 f"{chunk_index},{time.time():.6f},{sample_offset},{rms:.3f},{int(silent)},{start_frame}\n"
             )
