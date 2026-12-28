@@ -1032,6 +1032,12 @@ class AvatarForcingLib:
             raise RuntimeError(f"avatarforcing_session_pull_frames failed: {self.last_error(ctx)}")
         return rc
 
+    def interrupt(self, ctx, sess, at_frame=-1):
+        rc = int(self.lib.avatarforcing_session_interrupt(sess, int(at_frame)))
+        if rc == -1:
+            raise RuntimeError(f"avatarforcing_session_interrupt failed: {self.last_error(ctx)}")
+        return rc
+
     def reanchor(self, ctx, sess):
         rc = int(self.lib.avatarforcing_session_reanchor(sess))
         if rc == -1:
@@ -2596,9 +2602,9 @@ def parse_args():
     p.add_argument("--phrase-ms", type=int, default=400, help="Audio accumulation before push_phrase in ms (default: 400 = 1 block)")
     p.add_argument("--realtime", action="store_true", help="Pace --stream-wav at 1x real-time wall clock")
     p.add_argument("--loop", action="store_true", help="Repeat --stream-wav continuously until the process is stopped")
-    p.add_argument("--cfg-scale", type=float, default=2.0, help="Audio CFG scale (default: 2.0)")
+    p.add_argument("--cfg-scale", type=float, default=1.0, help="Audio CFG scale (default: 1.0)")
     p.add_argument("--seed", type=int, default=108, help="Motion noise seed (default: 108)")
-    p.add_argument("--nfe", type=int, default=6, help="Sampler NFE steps (default: 6)")
+    p.add_argument("--nfe", type=int, default=3, help="Sampler NFE steps (default: 3)")
     p.add_argument("--backend", default="cuda", help="Backend: cuda, cpu, vulkan (default: cuda)")
     p.add_argument("--no-overlap", dest="overlap", action="store_false", default=True, help="Disable overlapped GPU decode thread")
     p.add_argument("--no-pink-floor", dest="pink_floor", action="store_false", default=True, help="Disable -50 dBFS pink-noise mix on speech chunks")
@@ -2867,8 +2873,8 @@ def main():
         "live_reanchor_every": reanchor_every,
         "live_reanchor_max_defer": reanchor_max_defer,
     }
-    session_opts["live_reanchor_fade"] = "pixel"
-    session_opts["live_reanchor_fade_frames"] = 10
+    session_opts["live_reanchor_fade"] = "none"
+    session_opts["live_reanchor_fade_frames"] = 0
     t_open0 = time.perf_counter()
     sess = lib.open_session(ctx, os.path.abspath(args.ref), session_opts)
     warm_primer_ms = (time.perf_counter() - t_open0) * 1000.0
@@ -3161,6 +3167,7 @@ def main():
                             # Connected pause: reanchor once on the speech-to-silence edge, then
                             # step native idle so the mouth closes and the face returns toward the portrait.
                             if in_speech:
+                                lib.interrupt(ctx, sess, -1)
                                 lib.reanchor(ctx, sess)
                                 reanchor_requests += 1
                                 in_speech = False
@@ -3231,6 +3238,7 @@ def main():
                             time.sleep(0.005)
                         emit_ready_frames()
                         if in_speech:
+                            lib.interrupt(ctx, sess, -1)
                             lib.reanchor(ctx, sess)
                             reanchor_requests += 1
                             in_speech = False
@@ -3321,6 +3329,7 @@ def main():
                         if first_push_t is None:
                             first_push_t = time.perf_counter()
                         if in_speech:
+                            lib.interrupt(ctx, sess, -1)
                             lib.reanchor(ctx, sess)
                             in_speech = False
                         step_one_block()

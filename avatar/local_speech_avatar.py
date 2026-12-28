@@ -234,6 +234,8 @@ class AvatarForcingLib:
         lib.avatarforcing_session_frames_ready.restype = ctypes.c_int
         lib.avatarforcing_session_pull_frames.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         lib.avatarforcing_session_pull_frames.restype = ctypes.c_int
+        lib.avatarforcing_session_interrupt.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+        lib.avatarforcing_session_interrupt.restype = ctypes.c_int64
         lib.avatarforcing_session_reanchor.argtypes = [ctypes.c_void_p]
         lib.avatarforcing_session_reanchor.restype = ctypes.c_int64
         lib.avatarforcing_session_stats_json.argtypes = [ctypes.c_void_p]
@@ -300,6 +302,12 @@ class AvatarForcingLib:
         rc = int(self.lib.avatarforcing_session_pull_frames(sess, dst_buf, max_frames))
         if rc < 0:
             raise RuntimeError(f"avatarforcing_session_pull_frames failed: {self.last_error(ctx)}")
+        return rc
+
+    def interrupt(self, ctx, sess, at_frame=-1):
+        rc = int(self.lib.avatarforcing_session_interrupt(sess, int(at_frame)))
+        if rc == -1:
+            raise RuntimeError(f"avatarforcing_session_interrupt failed: {self.last_error(ctx)}")
         return rc
 
     def reanchor(self, ctx, sess):
@@ -502,7 +510,7 @@ def pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_di
 
 
 def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_scale, seed, nfe, backend, overlap,
-               idle_seconds=0.0, reanchor_every=0, reanchor_max_defer=0, reanchor_fade="pixel", reanchor_fade_frames=10):
+               idle_seconds=0.0, reanchor_every=0, reanchor_max_defer=0, reanchor_fade="none", reanchor_fade_frames=0):
     p = home_paths(home)
     os.environ["AVATARFORCING_DEC_SKIP_LEVELS"] = "0"
     os.environ["AVATARFORCING_DEC_STRIDE"] = "1"
@@ -570,9 +578,10 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
     try:
         consumed = 0
         pushed = False
-        for kind, segment in segments:
+        for index, (kind, segment) in enumerate(segments):
             consumed += int(segment.size)
             target = int(round(consumed / float(raw_sample_rate) * float(fps)))
+            next_is_silence = index + 1 < len(segments) and segments[index + 1][0] == "silence"
             if kind == "speech":
                 samples_f32 = array.array("f", segment.tolist())
                 phrase_start = lib.push_phrase(ctx, sess, samples_f32, sample_rate=int(raw_sample_rate), at_frame=-1)
@@ -580,9 +589,18 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
                     start_frame = phrase_start
                     pushed = True
                 st = lib.stats(sess)
-                while st.get("next_frame", 0) < st.get("speech_end", 0):
-                    step_block("speech")
-                    st = lib.stats(sess)
+                if next_is_silence:
+                    while (
+                        st.get("next_frame", 0) + block_frames <= target
+                        and st.get("next_frame", 0) < st.get("speech_end", 0)
+                    ):
+                        step_block("speech")
+                        st = lib.stats(sess)
+                    lib.interrupt(ctx, sess, st.get("next_frame", 0))
+                else:
+                    while st.get("next_frame", 0) < st.get("speech_end", 0):
+                        step_block("speech")
+                        st = lib.stats(sess)
             else:
                 lib.reanchor(ctx, sess)
                 st = lib.stats(sess)
@@ -656,17 +674,17 @@ def parse_args():
     parser.add_argument("--voice", default=None, help="reference.wav for Pokka cloning")
     parser.add_argument("--home", default=default_home_dir(), help="Ready avatar home")
     parser.add_argument("--max-ref-seconds", type=float, default=5.0, help="Seconds of reference.wav to encode (default 5.0; <=0 uses the full clip)")
-    parser.add_argument("--cfg-scale", type=float, default=2.0)
+    parser.add_argument("--cfg-scale", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=108)
-    parser.add_argument("--nfe", type=int, default=6)
+    parser.add_argument("--nfe", type=int, default=3)
     parser.add_argument("--backend", default="cuda")
     parser.add_argument("--no-overlap", dest="overlap", action="store_false", default=True)
     parser.add_argument("--pause-seconds", type=float, default=0.0, help="Insert this many seconds of digital silence between sentences")
     parser.add_argument("--idle-seconds", type=float, default=0.0, help="After speech, keep stepping native idle for this many seconds")
     parser.add_argument("--reanchor-every", type=int, default=0, help="Idle reanchor interval in blocks (0 disables)")
     parser.add_argument("--reanchor-max-defer", type=int, default=0, help="Forced reanchor after this many blocks")
-    parser.add_argument("--reanchor-fade", default="pixel", help="Reanchor fade: pixel, latent, or none")
-    parser.add_argument("--reanchor-fade-frames", type=int, default=10)
+    parser.add_argument("--reanchor-fade", default="none", help="Reanchor fade: pixel, latent, or none")
+    parser.add_argument("--reanchor-fade-frames", type=int, default=0)
     return parser.parse_args()
 
 

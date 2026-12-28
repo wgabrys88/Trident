@@ -54,7 +54,7 @@ A bare launch listens on TCP `0.0.0.0:1234` and HTTP `0.0.0.0:8080`. `--home` ma
 Default live settings:
 
 - Headerless 16000 Hz mono signed 16-bit little-endian PCM
-- `--cfg-scale 2.0 --nfe 6 --dec-skip-levels 0 --dec-stride 1`
+- `--cfg-scale 1.0 --nfe 3 --dec-skip-levels 0 --dec-stride 1`
 - HTTP encoder `libx264`
 - Overlap on
 - HTTP pacer on
