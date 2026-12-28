@@ -79,6 +79,8 @@ The HTTP pacer emits one 400 ms fMP4 block every 400 ms on a monotonic clock. Na
 
 Open the viewer at `http://<nvidia-lan-ip>:8080/`. Check `http://<nvidia-lan-ip>:8080/health`.
 
+Each live server run writes `avatar/logs/avatar_live_<run_id>/`. That directory holds arrived and played 16 kHz PCM and WAV, generated and played RGB frames, per-frame media time and Unix time, operational events, and `manifest.json`.
+
 The viewer is a muted autoplay MSE player for the live fMP4 stream. Captions arrive as `POST /caption` with JSON `{"text":"..."}`. `GET /caption` returns `{"text","seq","media_time"}`. The page shows each caption when `video.currentTime` reaches that media time.
 
 ### Reanchor
@@ -105,7 +107,7 @@ A life is:
 python -B main.py
 ```
 
-`helpers.py` synthesizes with Pokka Q8 (`from_pretrained()`, `temp=0.25`, `lang=en`, `variety=en-US`) and streams PCM to the avatar server. `encode_voice` uses 5.0 s of `reference.wav`, or the full clip when `--max-ref-seconds <= 0`. Live `say_stream()` uses preroll 30 on the first phrase and 0 after that. Standalone `--say` synthesizes the first sentence, then the next sentence, before sending, so the TCP clock stays filled. Hearing uses WASAPI, Silero, and Parakeet. Captions go to `http://<avatar-host>:8080/caption` unless `TRIDENT_AVATAR_CAPTION_URL` is set.
+`helpers.py` synthesizes with Pokka Q8 (`from_pretrained()`, `temp=0.25`, `lang=en`, `variety=en-US`) and streams PCM to the avatar server. Each speech run writes the sent 16 kHz PCM, a WAV, chunk timestamps, and `manifest.json` under `avatar/logs/helpers_<run_id>/`. `encode_voice` uses 5.0 s of `reference.wav`, or the full clip when `--max-ref-seconds <= 0`. Live `say_stream()` uses preroll 30 on the first phrase and 0 after that. Standalone `--say` synthesizes the first sentence, then the next sentence, before sending, so the TCP clock stays filled. Hearing uses WASAPI, Silero, and Parakeet. Captions go to `http://<avatar-host>:8080/caption` unless `TRIDENT_AVATAR_CAPTION_URL` is set.
 
 `helpers.py` defaults the avatar host from `TRIDENT_AVATAR_HOST` and the port from `TRIDENT_AVATAR_PORT`. Point those at the NVIDIA computer's LAN address.
 
@@ -121,6 +123,7 @@ A life also needs `reference.wav`, `.env`, and Cursor's command-line agent. Star
 | `main.py` | Organism body, heartbeat, and a life |
 | `helpers.py` | Pokka Q8 voice stack, hearing, TCP sender, captions. Independently runnable after setup |
 | `avatar/avatar_live_stream.py` | NVIDIA avatar server |
+| `avatar/run_log.py` | Live-run media logger used by the avatar server and helpers.py |
 | `avatar/pokka_tcp_sender.py` | Archive standalone sender |
 | `avatar/ebw-requirements-lock.txt` | Archive laptop package lock |
 | `README.md` | This file |

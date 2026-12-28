@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Measure audio, video, and audio-visual alignment from a local_speech_avatar run.
+"""Measure audio, video, and audio-visual alignment from a live avatar run.
 
-Reads frames, raw/analysis audio, and Unix timestamps. Writes numeric tables and plots.
-Does not open a browser, TCP socket, or HTTP viewer.
+Reads the run manifest, played WAV, played RGB frames, and per-frame timestamps.
+Writes numeric tables and plots. Does not open a browser, TCP socket, or HTTP viewer.
 """
 import argparse
 import csv
@@ -113,17 +113,18 @@ def load_json(path):
         return json.load(handle)
 
 
-def load_frames(frames_dir):
-    names = sorted(name for name in os.listdir(frames_dir) if name.endswith(".png"))
-    if not names:
-        raise RuntimeError(f"no PNG frames in {frames_dir}")
-    frames = []
-    for name in names:
-        bgr = cv2.imread(os.path.join(frames_dir, name), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise RuntimeError(f"failed to read frame {name}")
-        frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-    return np.stack(frames, axis=0)
+def load_rgb_frames(rgb_path, width, height, frame_count):
+    frame_bytes = int(width) * int(height) * 3
+    raw = np.fromfile(rgb_path, dtype=np.uint8)
+    expected = int(frame_count) * frame_bytes
+    if raw.size != expected:
+        raise RuntimeError(f"{rgb_path} has {raw.size} bytes, expected {expected}")
+    return raw.reshape((int(frame_count), int(height), int(width), 3))
+
+
+def load_csv_rows(path):
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
 
 
 def resample_audio(samples, src_sr, dst_sr):
@@ -379,16 +380,26 @@ def write_csv(path, header, rows):
 
 
 def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncnet_path):
-    summary = load_json(os.path.join(run_dir, "summary.json"))
-    timestamps = load_json(os.path.join(run_dir, "timestamps.json"))
-    frames = load_frames(os.path.join(run_dir, "frames"))
-    fps = int(summary["avatar"]["fps"])
-    raw_sr = int(summary["raw_audio"]["sample_rate"])
-    analysis_f32 = os.path.join(run_dir, "analysis_audio.f32")
-    raw_f32 = os.path.join(run_dir, "raw_audio.f32")
-    audio_path = analysis_f32 if os.path.isfile(analysis_f32) else raw_f32
-    audio = np.fromfile(audio_path, dtype="<f4")
+    manifest = load_json(os.path.join(run_dir, "manifest.json"))
+    files = manifest["files"]
+    fps = int(manifest["video"]["fps"])
+    raw_sr = int(manifest["audio"]["sample_rate"])
+    width = int(manifest["video"]["width"])
+    height = int(manifest["video"]["height"])
+    frame_rows = load_csv_rows(os.path.join(run_dir, files["played_frames_index"]))
+    frames = load_rgb_frames(
+        os.path.join(run_dir, files["played_frames_rgb"]),
+        width,
+        height,
+        len(frame_rows),
+    )
+    wav_path = os.path.join(run_dir, files["played_wav"])
+    audio, wav_sr = librosa.load(wav_path, sr=None, mono=True)
+    if int(wav_sr) != raw_sr:
+        raise RuntimeError(f"{wav_path} sample rate {wav_sr} != manifest {raw_sr}")
+    audio = np.asarray(audio, dtype=np.float32)
     audio_16k = resample_audio(audio, raw_sr, 16000)
+    arrived_rows = load_csv_rows(os.path.join(run_dir, files["arrived_index"]))
 
     hop = int(raw_sr * 0.010)
     win = int(raw_sr * 0.025)
@@ -408,16 +419,14 @@ def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncne
     aperture = np.array([row["aperture_px"] for row in landmarks], dtype=np.float32)
     dyn = video_dynamics(frames)
     env_frames = interp_to_frames(env_t, env, len(frames), fps)
-    speech_frames = int(summary["avatar"].get("speech_frames", len(frames)))
-    speech_n = min(speech_frames, len(frames), len(mar))
+    speech_n = min(len(frames), len(mar), int(round(len(audio) / float(raw_sr) * float(fps))))
     xcorr = cross_corr_lag(env_frames[:speech_n], mar[:speech_n], fps)
     syncnet = run_syncnet(frames[:speech_n], audio_16k[: int(round(speech_n / float(fps) * 16000))], syncnet_path, fps=fps)
 
-    chunks = timestamps["synth"]["chunks"]
     chunk_gaps = []
-    for i in range(1, len(chunks)):
-        dt = float(chunks[i]["unix"] - chunks[i - 1]["unix"])
-        expected = float(chunks[i - 1]["samples"]) / float(chunks[i - 1]["sample_rate"])
+    for i in range(1, len(arrived_rows)):
+        dt = float(arrived_rows[i]["unix"]) - float(arrived_rows[i - 1]["unix"])
+        expected = float(arrived_rows[i - 1]["sample_count"]) / float(raw_sr)
         chunk_gaps.append({
             "index": i,
             "unix_dt_s": dt,
@@ -442,8 +451,8 @@ def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncne
             "pixel_l2_last": last_l2,
             "pixel_l2_idle_min": float(np.min(idle_l2)),
             "returned_toward_first_frame": bool(last_l2 < float(dyn["pixel_l2_to_first"][speech_end_idx])),
-            "reanchors": int(summary["avatar"]["stats"].get("reanchors", 0)),
-            "reanchor_steps": [row for row in timestamps["avatar"]["steps"] if row.get("reanchors", 0)],
+            "reanchors": 0,
+            "reanchor_steps": [],
         }
 
     os.makedirs(plot_dir, exist_ok=True)
@@ -545,7 +554,7 @@ def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncne
     metrics = {
         "case": case_name,
         "run_dir": run_dir,
-        "text": summary.get("text"),
+        "text": None,
         "audio": {
             "sample_rate": raw_sr,
             "samples": int(audio.size),
@@ -583,11 +592,13 @@ def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncne
             "chunk_count": len(chunks),
             "chunk_gap_mean_s": float(np.mean([row["gap_s"] for row in chunk_gaps])) if chunk_gaps else 0.0,
             "chunk_gap_max_s": float(np.max([row["gap_s"] for row in chunk_gaps])) if chunk_gaps else 0.0,
-            "unix_run_start": timestamps.get("run_start_unix"),
-            "unix_run_end": timestamps.get("run_end_unix"),
+            "unix_run_start": manifest.get("started_unix"),
+            "unix_run_end": manifest.get("ended_unix"),
+            "frame_unix_first": float(frame_rows[0]["unix"]) if frame_rows else None,
+            "frame_unix_last": float(frame_rows[-1]["unix"]) if frame_rows else None,
         },
         "silence": silence,
-        "reanchors": int(summary["avatar"]["stats"].get("reanchors", 0)),
+        "reanchors": 0,
     }
     with open(os.path.join(table_dir, f"{prefix}_metrics.json"), "w", encoding="utf-8") as handle:
         json.dump(metrics, handle, indent=2)
@@ -595,7 +606,7 @@ def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncne
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Measure AV sync from a local_speech_avatar run directory.")
+    parser = argparse.ArgumentParser(description="Measure AV sync from a live avatar run directory.")
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--case", required=True)
     parser.add_argument("--plot-dir", required=True)

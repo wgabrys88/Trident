@@ -33,6 +33,8 @@ Laptop contract:
   Captions follow the fMP4 media clock so text appears with the matching speech.
   The HTTP pacer emits one 400 ms fMP4 block every 400 ms. Native idle still
   steps the model; the pacer spaces those frames onto the 25 fps media clock.
+  Each live run writes avatar/logs/avatar_live_<run_id>/ with arrived and played
+  PCM/WAV, generated and played RGB frames, per-frame timestamps, and manifest.json.
 
 Other inputs: --stream-wav, --stdin-pcm. Other outputs: --out, --stdout-rgb.
 """
@@ -52,7 +54,6 @@ import queue
 import random
 import select
 import shutil
-import atexit
 import hashlib
 import platform
 import signal
@@ -63,9 +64,16 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
 import urllib.request
 import wave
+
+from run_log import (
+    LOGGER,
+    RUN,
+    default_log_dir,
+    install_crash_hooks,
+    log,
+)
 
 # ---------------------------------------------------------------------------
 # Pinned reproducible sources (all verified live)
@@ -172,16 +180,6 @@ WIN32_PATCH_GZ_B64 = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Permanent Structured Logging Subsystem (Human .log + Machine .jsonl)
-# ---------------------------------------------------------------------------
-_LEVEL_NUM = {"DEBUG": 10, "INFO": 20, "WARN": 30, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
-
-
-def default_log_dir():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-
-
 def _get_process_rss_mb():
     """Return current process resident memory in MB using pure stdlib/ctypes."""
     try:
@@ -237,157 +235,6 @@ def _list_local_ipv4s():
     return sorted(ips)
 
 
-class PermanentLogger:
-    """Thread-safe, line-buffered permanent logger writing both human .log and structured .jsonl."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._start_mono = time.monotonic()
-        self._level = _LEVEL_NUM["INFO"]
-        self._log_file = None
-        self._jsonl_file = None
-        self.log_path = None
-        self.jsonl_path = None
-        self.log_dir = None
-        self.run_id = None
-        self._closed = False
-
-    def init(self, log_dir=None, level="INFO"):
-        with self._lock:
-            if self._log_file is not None:
-                return
-            self._level = _LEVEL_NUM.get(str(level).upper(), 20)
-            self.log_dir = os.path.abspath(log_dir or default_log_dir())
-            os.makedirs(self.log_dir, exist_ok=True)
-            now = datetime.datetime.now().astimezone()
-            self.run_id = f"{now.strftime('%Y%m%d_%H%M%S')}_pid{os.getpid()}"
-            self.log_path = os.path.join(self.log_dir, f"avatar_live_{self.run_id}.log")
-            self.jsonl_path = os.path.join(self.log_dir, f"avatar_live_{self.run_id}.jsonl")
-            self._log_file = open(self.log_path, "a", encoding="utf-8", buffering=1)
-            self._jsonl_file = open(self.jsonl_path, "a", encoding="utf-8", buffering=1)
-            try:
-                latest_ptr = os.path.join(self.log_dir, "LATEST_RUN.txt")
-                with open(latest_ptr, "w", encoding="utf-8") as pf:
-                    pf.write(f"run_id={self.run_id}\nlog={self.log_path}\njsonl={self.jsonl_path}\n")
-            except OSError:
-                pass
-
-    def emit(self, msg, level="INFO", tag="APP", event=None, data=None):
-        lvl_name = str(level).upper()
-        if lvl_name == "WARNING":
-            lvl_name = "WARN"
-        lvl_num = _LEVEL_NUM.get(lvl_name, 20)
-        if lvl_num < self._level:
-            return
-        now = datetime.datetime.now().astimezone()
-        ts_human = now.strftime("%Y-%m-%d %H:%M:%S.") + f"{now.microsecond // 1000:03d} " + (now.tzname() or "")
-        ts_iso = now.isoformat(timespec="milliseconds")
-        uptime_s = round(time.monotonic() - self._start_mono, 3)
-        th = threading.current_thread().name
-        msg_str = str(msg)
-        line = f"{ts_human.strip()} [{lvl_name:<5}] [{th}] [{tag}] {msg_str}"
-        if data:
-            try:
-                kv = " ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in data.items())
-                line_file = f"{line} | {kv}"
-            except Exception:
-                line_file = line
-        else:
-            line_file = line
-
-        rec = {
-            "ts": ts_iso,
-            "epoch": round(time.time(), 3),
-            "uptime_s": uptime_s,
-            "level": lvl_name,
-            "thread": th,
-            "tag": tag,
-            "event": event or tag.lower(),
-            "msg": msg_str,
-        }
-        if data is not None:
-            rec["data"] = data
-
-        with self._lock:
-            try:
-                print(line, file=sys.stderr, flush=True)
-            except Exception:
-                pass
-            if self._log_file is not None and not self._closed:
-                try:
-                    self._log_file.write(line_file + "\n")
-                    self._log_file.flush()
-                    if lvl_num >= 40:
-                        os.fsync(self._log_file.fileno())
-                except Exception:
-                    pass
-            if self._jsonl_file is not None and not self._closed:
-                try:
-                    self._jsonl_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    self._jsonl_file.flush()
-                    if lvl_num >= 40:
-                        os.fsync(self._jsonl_file.fileno())
-                except Exception:
-                    pass
-
-    def close(self):
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            for fh in (self._log_file, self._jsonl_file):
-                if fh is not None:
-                    try:
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                        fh.close()
-                    except Exception:
-                        pass
-
-
-LOGGER = PermanentLogger()
-
-
-def log(msg, level="INFO", tag=None, event=None, data=None):
-    """Unified permanent logger: writes to .log, .jsonl, and stderr (keeps stdout pure)."""
-    s = str(msg)
-    if tag is None:
-        if s.startswith("[") and "]" in s[:24]:
-            tag = s[1:s.index("]")].upper()
-            s = s[s.index("]") + 1:].lstrip()
-        else:
-            tag = "APP"
-    LOGGER.emit(s, level=level, tag=tag, event=event, data=data)
-
-
-def install_crash_hooks():
-    def _sys_hook(exc_type, exc_value, exc_tb):
-        tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        LOGGER.emit(
-            f"UNHANDLED_EXCEPTION {exc_type.__name__}: {exc_value}\n{tb_txt.rstrip()}",
-            level="CRITICAL",
-            tag="CRASH",
-            event="unhandled_exception",
-            data={"exc_type": exc_type.__name__, "exc_msg": str(exc_value)},
-        )
-
-    def _thread_hook(args):
-        tb_txt = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
-        tname = args.thread.name if args.thread else "unknown"
-        LOGGER.emit(
-            f"THREAD_EXCEPTION ({tname}) {args.exc_type.__name__}: {args.exc_value}\n{tb_txt.rstrip()}",
-            level="ERROR",
-            tag="CRASH",
-            event="thread_exception",
-            data={"thread": tname, "exc_type": args.exc_type.__name__, "exc_msg": str(args.exc_value)},
-        )
-
-    sys.excepthook = _sys_hook
-    if hasattr(threading, "excepthook"):
-        threading.excepthook = _thread_hook
-    atexit.register(LOGGER.close)
-
-
 def audit_startup_environment(args):
     """Log complete startup environment, network IPs, GPU baseline, and Windows Firewall check."""
     script_path = os.path.abspath(__file__)
@@ -408,9 +255,11 @@ def audit_startup_environment(args):
         "local_ipv4s": ips,
         "log_path": LOGGER.log_path,
         "jsonl_path": LOGGER.jsonl_path,
+        "run_dir": RUN.run_dir,
+        "manifest": RUN.manifest_path,
     }
     log(
-        f"Run started (pid={os.getpid()}, python={sys.executable}, ips={ips}, log={LOGGER.log_path})",
+        f"Run started (pid={os.getpid()}, python={sys.executable}, ips={ips}, run_dir={RUN.run_dir})",
         level="INFO",
         tag="STARTUP",
         event="startup_env",
@@ -1210,6 +1059,7 @@ class TcpPcmReceiver(threading.Thread):
             self._cond.notify_all()
 
     def _enqueue_chunk(self, pcm_bytes, is_silent):
+        RUN.write_arrived(pcm_bytes)
         if self.on_chunk_cb is not None:
             try:
                 self.on_chunk_cb(pcm_bytes, is_silent)
@@ -2119,6 +1969,11 @@ class Fmp4HttpStreamer:
     def push_block(self, rgb_block_bytes, pcm_block_bytes):
         if self._stop_event.is_set():
             return
+        unix = time.time()
+        frame_bytes = self.width * self.height * 3
+        n_frames = max(1, len(rgb_block_bytes) // frame_bytes)
+        RUN.write_played_audio(pcm_block_bytes, unix=unix)
+        RUN.write_played_frames(rgb_block_bytes, n_frames, unix=unix)
         with self._push_lock:
             self._video_write_q.put(rgb_block_bytes)
             self._audio_write_q.put(pcm_block_bytes)
@@ -2879,6 +2734,13 @@ def main():
     sess = lib.open_session(ctx, os.path.abspath(args.ref), session_opts)
     warm_primer_ms = (time.perf_counter() - t_open0) * 1000.0
     log(f"[live] Warm primer ready in {warm_primer_ms:.0f} ms (cfg={args.cfg_scale}, seed={args.seed}, nfe={args.nfe})")
+    RUN.start_media(sample_rate=sample_rate, width=width, height=height, fps=fps)
+    log(
+        f"[live] Run media log {RUN.run_dir}",
+        tag="RUNLOG",
+        event="run_media_start",
+        data={"run_dir": RUN.run_dir, "manifest": RUN.manifest_path, "sample_rate": sample_rate, "fps": fps, "width": width, "height": height},
+    )
 
     # 3. Prepare output sinks (--out video pipe + temp clean WAV, and/or --stdout-rgb)
     tmp_dir = tempfile.mkdtemp(prefix="avatar_live_")
@@ -2982,6 +2844,7 @@ def main():
             if first_frame_latency_ms is None and first_push_t is not None:
                 first_frame_latency_ms = (time.perf_counter() - first_push_t) * 1000.0
             raw = memoryview(pull_buf)[: n * frame_bytes]
+            RUN.write_generated_frames(raw, n)
             if ff_proc is not None:
                 ff_proc.stdin.write(raw)
             if raw_ff_proc is not None and raw_ff_proc.stdin is not None:
@@ -3139,6 +3002,8 @@ def main():
                                         http_pcm_accum.extend(zero_chunk_bytes)
                                     if wav_writer is not None:
                                         wav_writer.writeframes(zero_chunk_bytes)
+                                        if http_streamer is None:
+                                            RUN.write_played_audio(zero_chunk_bytes)
                                     total_audio_samples += len(zero_chunk_bytes) // 2
                                     step_one_block()
                                     silence_idle_blocks += 1
@@ -3314,17 +3179,24 @@ def main():
         else:
             in_speech = False
             delay_bytes = max(160, int(round(sample_rate * 0.12))) * 2
-            pcm_accum.extend(b"\x00" * delay_bytes)
+            delay_pcm = b"\x00" * delay_bytes
+            pcm_accum.extend(delay_pcm)
+            RUN.write_arrived(delay_pcm)
             if http_streamer is not None:
-                http_pcm_accum.extend(b"\x00" * delay_bytes)
+                http_pcm_accum.extend(delay_pcm)
             if wav_writer is not None:
-                wav_writer.writeframes(b"\x00" * delay_bytes)
+                wav_writer.writeframes(delay_pcm)
+                if http_streamer is None:
+                    RUN.write_played_audio(delay_pcm)
             total_audio_samples += delay_bytes // 2
             for raw_chunk in iter_pcm_chunks(args, sample_rate=sample_rate):
+                RUN.write_arrived(raw_chunk)
                 if http_streamer is not None:
                     http_pcm_accum.extend(raw_chunk)
                 if wav_writer is not None:
                     wav_writer.writeframes(raw_chunk)
+                    if http_streamer is None:
+                        RUN.write_played_audio(raw_chunk)
                 total_audio_samples += len(raw_chunk) // 2
                 pcm_accum.extend(raw_chunk)
 
@@ -3454,6 +3326,8 @@ def main():
         "max_gpu_temp_c": mon.max_temp_c,
         "log_path": LOGGER.log_path,
         "jsonl_path": LOGGER.jsonl_path,
+        "run_dir": RUN.run_dir,
+        "manifest": RUN.manifest_path,
         "settings": {
             "cfg_scale": args.cfg_scale,
             "seed": args.seed,

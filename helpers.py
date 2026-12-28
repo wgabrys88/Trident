@@ -4,6 +4,7 @@ Env: TRIDENT_AVATAR_HOST, TRIDENT_AVATAR_PORT, TRIDENT_AVATAR_CAPTION_URL. Defau
 The NVIDIA server must already listen on TCP 1234 and HTTP 8080.
 main.py re-exports speak(), listen(), ensure_voice() and reflex().
 helpers.py can run without starting Trident. Run python -B setup_trident.py first. helpers.py does not create .venv.
+Each speech run writes avatar/logs/helpers_<run_id>/ with the PCM that was sent, a WAV, timestamps, and manifest.json.
     python -B helpers.py
     python -B helpers.py --say "Hello from the laptop."
     python -B helpers.py --say-file script.txt
@@ -14,6 +15,10 @@ from ctypes import wintypes as W
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+_AVATAR_DIR = ROOT / 'avatar'
+if str(_AVATAR_DIR) not in sys.path:
+    sys.path.insert(0, str(_AVATAR_DIR))
+from run_log import RUN
 
 def _need_venv():
     env = ROOT / '.venv'
@@ -506,6 +511,10 @@ class _CaptionClient:
         self._stop.set()
         self._thread.join(timeout=3.0)
 
+def _start_sent_pcm_log():
+    RUN.start(log_dir=str(ROOT / 'avatar' / 'logs'), role='laptop-helpers')
+    RUN.start_media(sample_rate=16000)
+
 class _AvatarTcpPacer:
     def __init__(self, host, port, chunk_queue, captions=None):
         self.host = host
@@ -552,6 +561,7 @@ class _AvatarTcpPacer:
                         last_caption = caption
                         self.captions.post(caption)
                     self.sock.sendall(payload)
+                    RUN.write_sent(payload)
             finally:
                 self.sock.shutdown(socket.SHUT_WR)
                 self.sock.close()
@@ -730,6 +740,7 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
     chunk_queue = collections.deque()
     captions = _CaptionClient(target_cap)
     pacer = _AvatarTcpPacer(target_host, target_port, chunk_queue, captions=captions)
+    _start_sent_pcm_log()
     captions.start()
     pacer.start()
     try:
@@ -757,6 +768,7 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
     finally:
         pacer.stop()
         captions.stop()
+        RUN.close()
 
 def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, avatar_port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None):
     """Warm voice server: mic ear, Jev/Luna reflex, Pokka Q8 TCP stream to the avatar. No local speakers."""
@@ -787,6 +799,22 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, a
     hotkey_spec, hotkey_stop = '', None
     captions = _CaptionClient(target_cap)
     pacer = _AvatarTcpPacer(target_host, target_port, play, captions=captions)
+    _start_sent_pcm_log()
+    try:
+        _voice_serve(heard_path, hotkey, lock, target_host, target_port, captions, pacer, max_ref_seconds, lang, variety,
+                     asr, tts, tts_voice, stop_all, valve, reflex_on, cut, speaking, heard_event,
+                     speak_lock, voice_lock, state_lock, play, barge_queue, cond, ear_chunks, barge_ttl,
+                     listener, crispasr, np, sd, vad, models)
+    finally:
+        RUN.close()
+
+def _voice_serve(heard_path, hotkey, lock, target_host, target_port, captions, pacer, max_ref_seconds, lang, variety,
+                 asr, tts, tts_voice, stop_all, valve, reflex_on, cut, speaking, heard_event,
+                 speak_lock, voice_lock, state_lock, play, barge_queue, cond, ear_chunks, barge_ttl,
+                 listener, crispasr, np, sd, vad, models):
+    from concurrent.futures import ThreadPoolExecutor
+    ear_seq, last_heard, barge_waiting = 0, '', False
+    hotkey_spec, hotkey_stop = '', None
 
     def set_valve(state):
         if state == 'toggle': state = 'off' if valve.is_set() else 'on'
@@ -1067,6 +1095,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, a
             if hotkey_stop is not None: hotkey_stop.set()
             pacer.stop()
             captions.stop()
+            RUN.close()
 
 def ensure_voice(heard=None, hotkey='', muted=False, reflex=True):
     """Attach to the warm voice server on .venv\\audio.pipe if it answers, otherwise start it detached so it outlives the life that started it.
