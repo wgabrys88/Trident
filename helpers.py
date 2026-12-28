@@ -7,6 +7,7 @@ helpers.py can run without starting Trident. Run python -B setup_trident.py firs
 Each speech run writes avatar/logs/helpers_<run_id>/ with the PCM that was sent, the fMP4 audio and video packets received from the NVIDIA viewer stream before Chrome displays them, timestamps, and manifest.json. Packet files are flushed as they arrive. A WAV copy of the sent PCM is written on close. Open the laptop viewer at http://127.0.0.1:8080/.
     python -B helpers.py
     python -B helpers.py --say "Hello from the laptop."
+    python -B helpers.py --say "First part." --pause 3 --say "Second part." --pause 1 --say "Third part." --pause 0
     python -B helpers.py --say-file script.txt
     python -B helpers.py --demo
 Each speech run stops itself after --time-limit seconds (default 300 = 5 minutes) and closes the run log.
@@ -865,25 +866,24 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
         if not pacer.connected.wait(3.0):
             raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable') from pacer.failed
         chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(AVATAR_CONSUMED_DELAY_CHUNKS))
-        ready = _synth_chunks(tts, voice, units[0][0], units[0][0], AVATAR_STREAM_PREROLL_CHUNKS, lang, variety, abort=expired)
+        ready = [_synth_chunks(tts, voice, units[0][0], units[0][0], AVATAR_STREAM_PREROLL_CHUNKS, lang, variety, abort=expired)]
         if expired.is_set(): return
         if len(units) > 1:
-            ready.extend(_synth_chunks(tts, voice, units[1][0], units[1][0], 0, lang, variety, abort=expired))
+            ready.append(_synth_chunks(tts, voice, units[1][0], units[1][0], 0, lang, variety, abort=expired))
         if expired.is_set(): return
-        chunk_queue.extend(ready)
-        if units[0][1] > 0 and len(units) == 1:
-            gap = max(1, int(round(units[0][1] / AVATAR_CHUNK_DT)))
-            chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
-        for index in range(2, len(units)):
-            if expired.is_set(): break
-            chunk_queue.extend(_synth_chunks(tts, voice, units[index][0], units[index][0], 0, lang, variety, abort=expired))
-            pause_s = units[index - 1][1]
+        for index, chunks in enumerate(ready):
+            chunk_queue.extend(chunks)
+            pause_s = units[index][1]
             if pause_s > 0:
                 gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
                 chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
-        if len(units) > 1 and units[-1][1] > 0:
-            gap = max(1, int(round(units[-1][1] / AVATAR_CHUNK_DT)))
-            chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
+        for index in range(2, len(units)):
+            if expired.is_set(): break
+            chunk_queue.extend(_synth_chunks(tts, voice, units[index][0], units[index][0], 0, lang, variety, abort=expired))
+            pause_s = units[index][1]
+            if pause_s > 0:
+                gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
+                chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
         while chunk_queue and not expired.is_set(): time.sleep(0.05)
         if not expired.is_set():
             _wait_for_nvidia_drain(target_host, expired)
@@ -1297,7 +1297,8 @@ def _cli():
     parser.add_argument('--avatar-host', default=None, help=f'Avatar TCP server host (default {AVATAR_HOST})')
     parser.add_argument('--avatar-port', type=int, default=None, help=f'Avatar TCP server port (default {AVATAR_PORT})')
     parser.add_argument('--caption-url', default=None, help='Override /caption POST URL (default http://<host>:8080/caption; "" disables)')
-    parser.add_argument('--say', default='', help='Stream this text standalone via Pokka Q8 -> Avatar TCP without starting Trident')
+    parser.add_argument('--say', action='append', default=None, help='Stream this text standalone via Pokka Q8 -> Avatar TCP without starting Trident. Repeat for each spoken part.')
+    parser.add_argument('--pause', action='append', type=float, default=None, help='Seconds of real silence after the matching --say part. Required once for each --say when --say is repeated.')
     parser.add_argument('--say-file', default='', help='Stream lines from a UTF-8 text file standalone via Pokka Q8 -> Avatar TCP')
     parser.add_argument('--demo', action='store_true', help='Stream the verified 7-line presenter script standalone via Pokka Q8 -> Avatar TCP')
     parser.add_argument('--max-ref-seconds', type=float, default=5.0, help='Seconds of reference.wav to encode for voice cloning (default 5.0; <=0 uses full clip)')
@@ -1315,9 +1316,19 @@ def _cli():
                     max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
         return
     if chosen.say:
-        stream_text(chosen.say, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
+        if chosen.pause is None:
+            if len(chosen.say) != 1:
+                raise SystemExit('--pause is required once for each --say part')
+            items = chosen.say[0]
+        else:
+            if len(chosen.pause) != len(chosen.say):
+                raise SystemExit('--pause is required once for each --say part')
+            items = list(zip(chosen.say, chosen.pause))
+        stream_text(items, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
                     max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
         return
+    if chosen.pause is not None:
+        raise SystemExit('--pause requires --say')
     _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted, reflex=False,
            avatar_host=chosen.avatar_host, avatar_port=chosen.avatar_port, caption_url=chosen.caption_url,
            max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
