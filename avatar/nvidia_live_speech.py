@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Synthesize speech on this NVIDIA computer and feed it live into the avatar model.
 
-Pokka runs on the CPU. Each spoken sentence is synthesized in full, then that
-whole 16 kHz phrase is pushed into AvatarForcing. After audio enters the avatar
+Pokka runs on the CPU. The whole text is one string. Pokka streams audio, and
+each spoken stretch is collected until Pokka's own pause ends it. That whole
+16 kHz stretch is pushed into AvatarForcing. After audio enters the avatar
 model, that audio journey ends.
 Each raw RGB frame from the model goes to a plain Win32 window. GDI 24-bit DIBs
 are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
@@ -10,22 +11,17 @@ with no channel swap. The model still produces 10-frame batches. Those batches
 stay in memory until 4 batches are ready, then frames are shown in order every
 40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
 last frame is held until the next batch arrives. No pygame, no OpenCV, no
-ffplay, no MP4, and no pixel log. Timing logs record which function and line
-take time from model frame to window. No TCP server, no HTTP viewer, no browser.
+ffplay, no MP4, and no pixel log. No TCP server, no HTTP viewer, no browser.
 The live server stays in avatar_live_stream.py.
 """
 import argparse
-import array
 import collections
 import ctypes
 from ctypes import wintypes
 import glob
 import hashlib
-import inspect
 import json
-import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -44,9 +40,6 @@ SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
-SILENCE_DBFS = -48.0
-STREAM_GAIN = float(10 ** (3.0 / 20.0))
-PEAK_CEILING = float(10 ** (-1.5 / 20.0))
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 
@@ -135,61 +128,6 @@ def resolve_ref(explicit):
     return path
 
 
-def pcm16_bytes_to_f32(raw_bytes):
-    if len(raw_bytes) & 1:
-        raw_bytes = raw_bytes[:-1]
-    s16 = array.array("h")
-    s16.frombytes(raw_bytes)
-    scale = 1.0 / 32768.0
-    return array.array("f", (v * scale for v in s16))
-
-
-def pcm16_rms_dbfs(raw_bytes):
-    if not raw_bytes or not any(raw_bytes):
-        return -120.0
-    if len(raw_bytes) & 1:
-        raw_bytes = raw_bytes[:-1]
-    s16 = array.array("h")
-    s16.frombytes(raw_bytes)
-    n = len(s16)
-    if n == 0:
-        return -120.0
-    acc = 0.0
-    for v in s16:
-        acc += v * v
-    mean_sq = acc / (n * 1073741824.0)
-    if mean_sq <= 0.0:
-        return -120.0
-    return 10.0 * math.log10(mean_sq)
-
-
-def stream_gain_16k(wav):
-    import numpy as np
-    if wav.size == 0:
-        return wav
-    y = wav * STREAM_GAIN
-    knee = 0.75 * PEAK_CEILING
-    mag = np.abs(y)
-    over = mag > knee
-    if np.any(over):
-        headroom = PEAK_CEILING - knee
-        y = np.where(over, np.sign(y) * (knee + headroom * np.tanh((mag - knee) / headroom)), y)
-    return y.astype(np.float32, copy=False)
-
-
-def f32_to_s16le(wav):
-    import numpy as np
-    clipped = np.clip(np.asarray(wav, dtype=np.float32).reshape(-1), -1.0, 1.0)
-    return np.round(clipped * 32767.0).astype("<i2").tobytes()
-
-
-def spoken_phrases(text):
-    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text.strip()) if part.strip()]
-    if not parts:
-        raise RuntimeError("text has no spoken phrases")
-    return parts
-
-
 class AvatarForcingLib:
     def __init__(self, dll_path):
         self._dll_handles = []
@@ -268,11 +206,12 @@ class AvatarForcingLib:
         return sess
 
     def push_phrase(self, ctx, sess, samples_f32, sample_rate, at_frame=-1):
-        n = len(samples_f32)
+        import numpy as np
+        samples = np.ascontiguousarray(samples_f32, dtype=np.float32).reshape(-1)
+        n = int(samples.size)
         if n == 0:
             raise RuntimeError("avatar phrase has no samples")
-        buf_addr, _ = samples_f32.buffer_info()
-        c_ptr = ctypes.cast(buf_addr, ctypes.POINTER(ctypes.c_float))
+        c_ptr = samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         rc = self.lib.avatarforcing_session_push_phrase(sess, c_ptr, n, sample_rate, at_frame)
         if rc == -1:
             raise RuntimeError(f"avatarforcing_session_push_phrase failed: {self.last_error(ctx)}")
@@ -338,49 +277,6 @@ def parse_args():
     parser.add_argument("--no-overlap", dest="overlap", action="store_false", default=True)
     parser.add_argument("--time-limit", type=float, default=1200.0)
     return parser.parse_args()
-
-
-def caller_line():
-    return inspect.currentframe().f_back.f_lineno
-
-
-class PathLog:
-    def __init__(self, path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        self.path = path
-        self.handle = open(path, "w", encoding="utf-8", newline="")
-        self.handle.write("unix,frame,func,line,event,ms,ready,n_frames,gap_ms\n")
-        self.frame = -1
-        self.last_present = None
-        self._lock = threading.Lock()
-
-    def write(self, func, line, event, ms, ready="", n_frames="", gap_ms=""):
-        with self._lock:
-            self.handle.write(
-                f"{time.time():.6f},{self.frame},{func},{line},{event},{ms:.3f},{ready},{n_frames},{gap_ms}\n"
-            )
-
-    def span(self, func, line, event, t0, ready="", n_frames="", gap_ms=""):
-        ms = (time.perf_counter() - t0) * 1000.0
-        self.write(func, line, event, ms, ready, n_frames, gap_ms)
-        return ms
-
-    def mark_present(self):
-        now = time.perf_counter()
-        gap_ms = ""
-        with self._lock:
-            if self.last_present is not None:
-                gap_ms = f"{(now - self.last_present) * 1000.0:.3f}"
-            self.last_present = now
-        return gap_ms
-
-    def flush(self):
-        with self._lock:
-            self.handle.flush()
-
-    def close(self):
-        with self._lock:
-            self.handle.close()
 
 
 class FrameBuffer:
@@ -506,10 +402,9 @@ class MSG(ctypes.Structure):
 
 
 class LiveScreen:
-    def __init__(self, width, height, path_log):
+    def __init__(self, width, height):
         self.width = int(width)
         self.height = int(height)
-        self.path_log = path_log
         self.closed = False
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -576,7 +471,6 @@ class LiveScreen:
         self.opengl32.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         self.opengl32.glRasterPos2i(0, self.height)
         self.opengl32.glPixelZoom(1.0, -1.0)
-        print(f"hwnd={int(self.hwnd)}", flush=True)
 
     def _bind(self):
         user32 = self.user32
@@ -640,36 +534,20 @@ class LiveScreen:
         return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _pump(self):
-        t0 = time.perf_counter()
         msg = MSG()
-        n_msg = 0
         while self.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
-            n_msg += 1
             if msg.message == WM_QUIT:
                 self.closed = True
                 break
-            t_tr = time.perf_counter()
             self.user32.TranslateMessage(ctypes.byref(msg))
-            self.path_log.span("_pump", caller_line(), "TranslateMessage", t_tr)
-            t_di = time.perf_counter()
             self.user32.DispatchMessageW(ctypes.byref(msg))
-            self.path_log.span("_pump", caller_line(), "DispatchMessageW", t_di)
-        self.path_log.span("_pump", caller_line(), "PeekMessage_loop", t0, n_frames=n_msg)
         if self.closed:
             raise RuntimeError("live window closed")
 
     def show_rgb(self, rgb_ptr):
-        t_pump = time.perf_counter()
         self._pump()
-        self.path_log.span("show_rgb", caller_line(), "_pump", t_pump)
-        t_draw = time.perf_counter()
         self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
-        self.path_log.span("show_rgb", caller_line(), "glDrawPixels", t_draw)
-        t_swap = time.perf_counter()
         self.gdi32.SwapBuffers(self.hdc)
-        self.path_log.span("show_rgb", caller_line(), "SwapBuffers", t_swap)
-        gap_ms = self.path_log.mark_present()
-        self.path_log.write("show_rgb", caller_line(), "present_gap", 0.0, gap_ms=gap_ms)
 
     def close(self):
         if getattr(self, "glrc", None):
@@ -699,15 +577,10 @@ def main():
     voice_path = os.path.abspath(args.voice) if args.voice else default_voice_path()
 
     deadline = time.time() + float(args.time_limit)
-    run_start = time.time()
-    timing_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "frame_to_window_timing.csv")
-    path_log = PathLog(timing_path)
     producer_error = []
     producer_info = {}
     info_ready = threading.Event()
     stop_display = threading.Event()
-    shown_count = 0
-    held_count = 0
     live = None
     frame_buffer = None
 
@@ -717,25 +590,18 @@ def main():
 
     def producer():
         nonlocal frame_buffer
-        frame_count = 0
-        step_count = 0
-        speech_chunks = 0
-        silent_chunks = 0
-        pcm_bytes = 0
-        pokka_backend = None
+        pcm_samples = 0
         lib = None
         ctx = None
         sess = None
         try:
             tts, voice = load_pokka_cpu(voice_path, args.max_ref_seconds)
-            pokka_backend = tts.backend
             p = home_paths(home)
             lib = AvatarForcingLib(p["dll"])
             ctx = lib.load(p["gguf"], {"backend": args.backend, "overlap": bool(args.overlap)})
             info = lib.info(ctx)
             width = int(info["width"])
             height = int(info["height"])
-            fps = int(info["fps"])
             block_frames = int(info["block_frames"])
             frame_bytes = width * height * 3
             session_opts = {
@@ -758,122 +624,83 @@ def main():
             producer_info.update({
                 "width": width,
                 "height": height,
-                "fps": fps,
-                "block_frames": block_frames,
-                "frame_bytes": frame_bytes,
             })
             info_ready.set()
 
             def pull_ready():
-                nonlocal frame_count
-                pulled = 0
                 while True:
-                    t_ready = time.perf_counter()
                     ready = lib.frames_ready(sess)
-                    path_log.span("pull_ready", caller_line(), "frames_ready", t_ready, ready=ready)
                     if ready <= 0:
                         break
-                    t_pull = time.perf_counter()
                     n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
-                    path_log.span("pull_ready", caller_line(), "pull_frames", t_pull, ready=ready, n_frames=n)
                     if n <= 0:
                         break
-                    t_copy = time.perf_counter()
                     base = ctypes.addressof(pull_buf)
                     held = []
                     for i in range(n):
                         frame = (ctypes.c_uint8 * frame_bytes)()
                         ctypes.memmove(frame, base + i * frame_bytes, frame_bytes)
                         held.append(frame)
-                    path_log.span("pull_ready", caller_line(), "copy_batch", t_copy, n_frames=n)
                     frame_buffer.add_pulled(held)
-                    frame_count += n
-                    pulled += n
-                    depth, batches, _done = frame_buffer.snapshot()
-                    path_log.write("pull_ready", caller_line(), "buffer_store", 0.0, n_frames=depth, ready=batches)
-                path_log.flush()
-                return pulled
 
             def step_one_block():
-                nonlocal step_count
                 while True:
                     check_deadline()
                     if stop_display.is_set():
                         raise RuntimeError("live window closed")
                     pull_ready()
-                    t_step = time.perf_counter()
                     rc = lib.step(ctx, sess)
-                    path_log.span("step_one_block", caller_line(), "avatarforcing_session_step", t_step)
                     if rc == AVATARFORCING_LIVE_QUEUE_FULL:
                         pull_ready()
                         continue
-                    step_count += 1
                     pull_ready()
                     return rc
 
-            def synthesize_spoken_phrase(phrase_text):
+            def resample_stretch(parts_24k):
                 resampler = soxr.ResampleStream(POKKA_SAMPLE_RATE, SAMPLE_RATE, 1, dtype="float32")
-                parts = []
-                for pcm in tts.stream(
-                    phrase_text,
-                    lang="en",
-                    voice=voice,
-                    variety="en-US",
-                    temp=0.25,
-                    pause_seconds=0,
-                    paragraph_pause_seconds=0,
-                ):
-                    check_deadline()
-                    arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-                    if not arr.size:
-                        continue
-                    out = resampler.resample_chunk(arr, last=False)
+                out_parts = []
+                for part in parts_24k:
+                    out = resampler.resample_chunk(part, last=False)
                     if out.size:
-                        parts.append(np.asarray(out, dtype=np.float32).reshape(-1))
+                        out_parts.append(np.asarray(out, dtype=np.float32).reshape(-1))
                 flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
                 if flushed.size:
-                    parts.append(np.asarray(flushed, dtype=np.float32).reshape(-1))
-                if not parts:
-                    raise RuntimeError(f"Pokka produced 0 samples for {phrase_text!r}")
-                return np.concatenate(parts)
+                    out_parts.append(np.asarray(flushed, dtype=np.float32).reshape(-1))
+                if not out_parts:
+                    raise RuntimeError("spoken stretch produced 0 samples at 16 kHz")
+                return np.concatenate(out_parts)
 
-            def feed_spoken_phrase(wav_16k):
-                nonlocal speech_chunks, silent_chunks, pcm_bytes
-                if wav_16k.size == 0:
-                    raise RuntimeError("spoken phrase has no 16 kHz samples")
-                piece = f32_to_s16le(stream_gain_16k(wav_16k))
-                pcm_bytes += len(piece)
-                rms = pcm16_rms_dbfs(piece)
-                silent = rms < SILENCE_DBFS
-                if silent:
-                    silent_chunks += 1
-                    block_samples = int(round(SAMPLE_RATE * block_frames / float(fps)))
-                    n_blocks = max(1, (int(wav_16k.size) + block_samples - 1) // block_samples)
-                    for _ in range(n_blocks):
-                        step_one_block()
-                else:
-                    speech_chunks += 1
-                    f32 = pcm16_bytes_to_f32(piece)
-                    lib.push_phrase(ctx, sess, f32, SAMPLE_RATE, -1)
-                    t_stats = time.perf_counter()
+            def push_spoken_stretch(parts_24k):
+                nonlocal pcm_samples
+                wav_16k = resample_stretch(parts_24k)
+                pcm_samples += int(wav_16k.size)
+                lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
+                st = lib.stats(sess)
+                while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+                    step_one_block()
                     st = lib.stats(sess)
-                    path_log.span("feed_spoken_phrase", caller_line(), "stats", t_stats)
-                    while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
-                        step_one_block()
-                        t_stats = time.perf_counter()
-                        st = lib.stats(sess)
-                        path_log.span("feed_spoken_phrase", caller_line(), "stats", t_stats)
-                depth, batches, _done = frame_buffer.snapshot()
-                print(
-                    f"phrase {speech_chunks + silent_chunks} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks} buffer {depth} batches {batches}",
-                    flush=True,
-                )
 
-            phrases = spoken_phrases(text)
-            for phrase_text in phrases:
+            stretch = []
+            for pcm in tts.stream(
+                text,
+                lang="en",
+                voice=voice,
+                variety="en-US",
+                temp=0.25,
+            ):
                 check_deadline()
-                feed_spoken_phrase(synthesize_spoken_phrase(phrase_text))
-            if pcm_bytes == 0:
+                arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+                if not arr.size:
+                    continue
+                if not np.any(arr):
+                    if stretch:
+                        push_spoken_stretch(stretch)
+                        stretch = []
+                    continue
+                stretch.append(arr)
+            if stretch:
+                push_spoken_stretch(stretch)
+            if pcm_samples == 0:
                 raise RuntimeError("no 16 kHz PCM entered the model")
 
             st = lib.stats(sess)
@@ -887,14 +714,6 @@ def main():
                 if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
                     break
             pull_ready()
-            producer_info.update({
-                "frames": frame_count,
-                "steps": step_count,
-                "speech_chunks": speech_chunks,
-                "silent_chunks": silent_chunks,
-                "pcm_bytes": pcm_bytes,
-                "pokka_backend": pokka_backend,
-            })
         except Exception as exc:
             producer_error.append(exc)
             info_ready.set()
@@ -910,11 +729,10 @@ def main():
     worker.start()
     info_ready.wait()
     if producer_error:
-        path_log.close()
         raise producer_error[0]
 
     try:
-        live = LiveScreen(producer_info["width"], producer_info["height"], path_log)
+        live = LiveScreen(producer_info["width"], producer_info["height"])
         last_frame = None
         started = False
         next_present = None
@@ -927,14 +745,12 @@ def main():
                 if batches >= PREFILL_BATCHES or (produced_done and depth > 0):
                     started = True
                     next_present = time.perf_counter()
-                    path_log.write("display", caller_line(), "prefill_ready", 0.0, n_frames=depth, ready=batches)
                 elif produced_done:
                     break
                 else:
                     time.sleep(0.005)
                     continue
             frame = frame_buffer.pop()
-            held = 0
             if frame is None:
                 if last_frame is None:
                     if produced_done:
@@ -944,50 +760,20 @@ def main():
                 if produced_done:
                     break
                 frame = last_frame
-                held = 1
-            path_log.frame = shown_count
-            t_show = time.perf_counter()
             live.show_rgb(ctypes.addressof(frame))
-            path_log.span("display", caller_line(), "show_rgb", t_show, n_frames=depth, ready=batches)
-            path_log.write("display", caller_line(), "hold_last" if held else "show_stored", 0.0, n_frames=depth, ready=held)
             last_frame = frame
-            shown_count += 1
-            if held:
-                held_count += 1
             next_present += FRAME_INTERVAL_S
             delay = next_present - time.perf_counter()
-            t_wait = time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
-            path_log.span("display", caller_line(), "pace_40ms", t_wait)
-            path_log.flush()
     finally:
         stop_display.set()
         if live is not None:
             live.close()
         worker.join()
-        path_log.close()
 
     if producer_error:
         raise producer_error[0]
-
-    run_end = time.time()
-    pcm_bytes = int(producer_info.get("pcm_bytes", 0))
-    print(json.dumps({
-        "frames": producer_info.get("frames", 0),
-        "shown": shown_count,
-        "held": held_count,
-        "steps": producer_info.get("steps", 0),
-        "speech_chunks": producer_info.get("speech_chunks", 0),
-        "silent_chunks": producer_info.get("silent_chunks", 0),
-        "audio_duration_s": round((pcm_bytes // 2) / float(SAMPLE_RATE), 3) if pcm_bytes else 0.0,
-        "text_length": len(text),
-        "elapsed_s": round(run_end - run_start, 3),
-        "pokka_backend": producer_info.get("pokka_backend"),
-        "timing_log": timing_path,
-        "prefill_batches": PREFILL_BATCHES,
-        "frame_interval_s": FRAME_INTERVAL_S,
-    }, indent=2))
 
 
 if __name__ == "__main__":
