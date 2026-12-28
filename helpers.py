@@ -4,7 +4,7 @@ Env: TRIDENT_AVATAR_HOST, TRIDENT_AVATAR_PORT, TRIDENT_AVATAR_CAPTION_URL. Defau
 The NVIDIA server must already listen on TCP 1234 and HTTP 8080.
 main.py re-exports speak(), listen(), ensure_voice() and reflex().
 helpers.py can run without starting Trident. Run python -B setup_trident.py first. helpers.py does not create .venv.
-Each speech run writes avatar/logs/helpers_<run_id>/ with the PCM that was sent, a WAV, timestamps, and manifest.json.
+Each speech run writes avatar/logs/helpers_<run_id>/ with the PCM that was sent, flushed packet by packet, timestamps, and manifest.json. A WAV copy is written on close.
     python -B helpers.py
     python -B helpers.py --say "Hello from the laptop."
     python -B helpers.py --say-file script.txt

@@ -2,14 +2,17 @@
 """Live-run media logger for Trident.
 
 A run writes the streams the measurement tools consume:
-  - arrived PCM / WAV and played PCM / WAV, with sample rate
-  - every generated RGB frame, in order
-  - every played RGB frame, in order
+  - arrived PCM and played PCM, flushed packet by packet with timestamps
+  - optional WAV copies of those PCM streams, written only on close()
+  - every generated frame as WebP, in order
+  - every played frame as WebP, in order
   - per-frame media time and Unix time
   - a manifest that names those files
 
-Operational text events go into the same run directory. This module is the
-logging path for the NVIDIA avatar server and for helpers.py on the laptop.
+PCM and WebP files are the records that survive a hang or kill. WAV is not
+the only audio record. Operational text events go into the same run directory.
+This module is the logging path for the NVIDIA avatar server and for helpers.py
+on the laptop.
 """
 import csv
 import datetime
@@ -20,12 +23,19 @@ import threading
 import time
 import traceback
 import wave
+from io import BytesIO
+
+from PIL import Image
 
 
 AUDIO_CHANNELS = 1
 AUDIO_SAMPLE_WIDTH = 2
 AUDIO_ENCODING = "s16le"
 VIDEO_PIXEL_FORMAT = "rgb24"
+VIDEO_STORAGE_FORMAT = "webp"
+VIDEO_STORAGE_EXT = ".webp"
+WEBP_QUALITY = 95
+WEBP_METHOD = 0
 
 
 def default_log_dir():
@@ -41,6 +51,21 @@ def write_wav_s16le(wav_path, pcm_path, sample_rate):
         wav.setframerate(int(sample_rate))
         wav.writeframes(pcm)
     return len(pcm) // AUDIO_SAMPLE_WIDTH
+
+
+def encode_frame_webp(rgb_bytes, width, height):
+    image = Image.frombytes("RGB", (int(width), int(height)), rgb_bytes)
+    buf = BytesIO()
+    image.save(buf, format="WEBP", quality=WEBP_QUALITY, method=WEBP_METHOD)
+    return buf.getvalue()
+
+
+def write_bytes_replace(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+    os.replace(tmp, path)
 
 
 class RunLog:
@@ -67,8 +92,8 @@ class RunLog:
         self._arrived_pcm = None
         self._played_pcm = None
         self._sent_pcm = None
-        self._generated_rgb = None
-        self._played_rgb = None
+        self._generated_dir = None
+        self._played_dir = None
         self._arrived_csv = None
         self._played_csv = None
         self._sent_csv = None
@@ -146,6 +171,7 @@ class RunLog:
                 self._sent_csv_writer.writerow(
                     ["index", "unix", "sample_offset", "sample_count", "media_time_s"]
                 )
+                self._sent_csv.flush()
             else:
                 self.files.update({
                     "arrived_pcm": "arrived.s16le",
@@ -154,15 +180,17 @@ class RunLog:
                     "played_pcm": "played.s16le",
                     "played_wav": "played.wav",
                     "played_index": "played.csv",
-                    "generated_frames_rgb": "generated.rgb",
+                    "generated_frames_dir": "generated_frames",
                     "generated_frames_index": "generated_frames.csv",
-                    "played_frames_rgb": "played.rgb",
+                    "played_frames_dir": "played_frames",
                     "played_frames_index": "played_frames.csv",
                 })
                 self._arrived_pcm = open(os.path.join(self.run_dir, "arrived.s16le"), "wb")
                 self._played_pcm = open(os.path.join(self.run_dir, "played.s16le"), "wb")
-                self._generated_rgb = open(os.path.join(self.run_dir, "generated.rgb"), "wb")
-                self._played_rgb = open(os.path.join(self.run_dir, "played.rgb"), "wb")
+                self._generated_dir = os.path.join(self.run_dir, "generated_frames")
+                self._played_dir = os.path.join(self.run_dir, "played_frames")
+                os.makedirs(self._generated_dir, exist_ok=True)
+                os.makedirs(self._played_dir, exist_ok=True)
                 self._arrived_csv = open(os.path.join(self.run_dir, "arrived.csv"), "w", encoding="utf-8", newline="")
                 self._played_csv = open(os.path.join(self.run_dir, "played.csv"), "w", encoding="utf-8", newline="")
                 self._generated_csv = open(os.path.join(self.run_dir, "generated_frames.csv"), "w", encoding="utf-8", newline="")
@@ -172,11 +200,15 @@ class RunLog:
                 self._generated_csv_writer = csv.writer(self._generated_csv)
                 self._played_frames_csv_writer = csv.writer(self._played_frames_csv)
                 audio_header = ["index", "unix", "sample_offset", "sample_count", "media_time_s"]
-                frame_header = ["index", "unix", "media_time_s", "byte_offset"]
+                frame_header = ["index", "unix", "media_time_s", "filename"]
                 self._arrived_csv_writer.writerow(audio_header)
                 self._played_csv_writer.writerow(audio_header)
                 self._generated_csv_writer.writerow(frame_header)
                 self._played_frames_csv_writer.writerow(frame_header)
+                self._arrived_csv.flush()
+                self._played_csv.flush()
+                self._generated_csv.flush()
+                self._played_frames_csv.flush()
             self._media_started = True
             self._write_manifest_locked(ended_unix=None)
 
@@ -302,26 +334,31 @@ class RunLog:
         if len(rgb_bytes) < expected:
             raise RuntimeError(f"RGB block has {len(rgb_bytes)} bytes, need {expected}")
         if which == "generated":
-            handle = self._generated_rgb
+            frame_dir = self._generated_dir
+            dir_name = "generated_frames"
+            csv_handle = self._generated_csv
             csv_writer = self._generated_csv_writer
             index0 = self._generated_frames
         else:
-            handle = self._played_rgb
+            frame_dir = self._played_dir
+            dir_name = "played_frames"
+            csv_handle = self._played_frames_csv
             csv_writer = self._played_frames_csv_writer
             index0 = self._played_frames
         fps = float(self.fps)
         for i in range(n_frames):
             index = index0 + i
-            offset = index * frame_bytes
             start = i * frame_bytes
-            handle.write(rgb_bytes[start:start + frame_bytes])
+            filename = f"{dir_name}/{index:08d}{VIDEO_STORAGE_EXT}"
+            encoded = encode_frame_webp(
+                rgb_bytes[start:start + frame_bytes],
+                self.width,
+                self.height,
+            )
+            write_bytes_replace(os.path.join(frame_dir, f"{index:08d}{VIDEO_STORAGE_EXT}"), encoded)
             media_time_s = index / fps
-            csv_writer.writerow([index, f"{unix:.6f}", f"{media_time_s:.6f}", offset])
-        handle.flush()
-        if which == "generated":
-            self._generated_csv.flush()
-        else:
-            self._played_frames_csv.flush()
+            csv_writer.writerow([index, f"{unix:.6f}", f"{media_time_s:.6f}", filename])
+            csv_handle.flush()
         if which == "generated":
             self._generated_frames += n_frames
         else:
@@ -346,15 +383,15 @@ class RunLog:
                 os.path.join(self.run_dir, pcm_name),
                 self.sample_rate,
             )
-        for handle in (self._generated_rgb, self._played_rgb, self._generated_csv, self._played_frames_csv):
+        for handle in (self._generated_csv, self._played_frames_csv):
             if handle is not None:
                 handle.flush()
                 handle.close()
         self._sent_pcm = None
         self._arrived_pcm = None
         self._played_pcm = None
-        self._generated_rgb = None
-        self._played_rgb = None
+        self._generated_dir = None
+        self._played_dir = None
 
     def _manifest_dict(self, ended_unix):
         audio = None
@@ -374,6 +411,10 @@ class RunLog:
                 "height": self.height,
                 "fps": self.fps,
                 "pixel_format": VIDEO_PIXEL_FORMAT,
+                "storage_format": VIDEO_STORAGE_FORMAT,
+                "storage_ext": VIDEO_STORAGE_EXT,
+                "webp_quality": WEBP_QUALITY,
+                "webp_method": WEBP_METHOD,
                 "frame_bytes": self.frame_bytes,
                 "media_clock": "frame_index / fps",
             }

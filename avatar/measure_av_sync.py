@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Measure audio, video, and audio-visual alignment from a live avatar run.
 
-Reads the run manifest, played WAV, played RGB frames, and per-frame timestamps.
-Writes numeric tables and plots. Does not open a browser, TCP socket, or HTTP viewer.
+Reads the run manifest, played PCM, played WebP frames, and per-frame timestamps.
+PCM and WebP are the streaming records, so a run that never reached close() can
+still be measured. Writes numeric tables and plots. Does not open a browser, TCP
+socket, or HTTP viewer.
 """
 import argparse
 import csv
@@ -113,13 +115,25 @@ def load_json(path):
         return json.load(handle)
 
 
-def load_rgb_frames(rgb_path, width, height, frame_count):
-    frame_bytes = int(width) * int(height) * 3
-    raw = np.fromfile(rgb_path, dtype=np.uint8)
-    expected = int(frame_count) * frame_bytes
-    if raw.size != expected:
-        raise RuntimeError(f"{rgb_path} has {raw.size} bytes, expected {expected}")
-    return raw.reshape((int(frame_count), int(height), int(width), 3))
+def load_webp_frames(run_dir, frame_rows, width, height):
+    frames = np.empty((len(frame_rows), int(height), int(width), 3), dtype=np.uint8)
+    for i, row in enumerate(frame_rows):
+        path = os.path.join(run_dir, row["filename"])
+        bgr = cv2.imread(path, cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise RuntimeError(f"could not read frame {path}")
+        if bgr.shape[0] != int(height) or bgr.shape[1] != int(width):
+            raise RuntimeError(f"{path} has shape {bgr.shape[:2]}, expected {(int(height), int(width))}")
+        frames[i] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    return frames
+
+
+def load_played_pcm(pcm_path, sample_rate):
+    raw = np.fromfile(pcm_path, dtype="<i2")
+    if raw.size == 0:
+        raise RuntimeError(f"{pcm_path} has no samples")
+    audio = raw.astype(np.float32) / 32768.0
+    return audio, int(sample_rate)
 
 
 def load_csv_rows(path):
@@ -387,16 +401,11 @@ def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncne
     width = int(manifest["video"]["width"])
     height = int(manifest["video"]["height"])
     frame_rows = load_csv_rows(os.path.join(run_dir, files["played_frames_index"]))
-    frames = load_rgb_frames(
-        os.path.join(run_dir, files["played_frames_rgb"]),
-        width,
-        height,
-        len(frame_rows),
-    )
-    wav_path = os.path.join(run_dir, files["played_wav"])
-    audio, wav_sr = librosa.load(wav_path, sr=None, mono=True)
-    if int(wav_sr) != raw_sr:
-        raise RuntimeError(f"{wav_path} sample rate {wav_sr} != manifest {raw_sr}")
+    frames = load_webp_frames(run_dir, frame_rows, width, height)
+    pcm_path = os.path.join(run_dir, files["played_pcm"])
+    audio, pcm_sr = load_played_pcm(pcm_path, raw_sr)
+    if int(pcm_sr) != raw_sr:
+        raise RuntimeError(f"{pcm_path} sample rate {pcm_sr} != manifest {raw_sr}")
     audio = np.asarray(audio, dtype=np.float32)
     audio_16k = resample_audio(audio, raw_sr, 16000)
     arrived_rows = load_csv_rows(os.path.join(run_dir, files["arrived_index"]))
@@ -589,7 +598,7 @@ def analyze_run(run_dir, case_name, plot_dir, table_dir, landmarker_path, syncne
             "syncnet": syncnet,
         },
         "timing": {
-            "chunk_count": len(chunks),
+            "chunk_count": len(arrived_rows),
             "chunk_gap_mean_s": float(np.mean([row["gap_s"] for row in chunk_gaps])) if chunk_gaps else 0.0,
             "chunk_gap_max_s": float(np.max([row["gap_s"] for row in chunk_gaps])) if chunk_gaps else 0.0,
             "unix_run_start": manifest.get("started_unix"),
