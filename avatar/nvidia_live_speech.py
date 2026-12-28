@@ -3,15 +3,19 @@
 
 Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
 it is produced. After audio enters the avatar model, that audio journey ends.
-Each raw RGB frame from the model goes straight to a plain Win32 window. GDI
-24-bit DIBs are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the
-model bytes with no channel swap. No pygame, no OpenCV, no ffplay, no MP4, no
-pixel log, no conversion, no wait, and no display buffer. Timing logs record
-which function and line take time from model frame to window. No TCP server, no
-HTTP viewer, no browser. The live server stays in avatar_live_stream.py.
+Each raw RGB frame from the model goes to a plain Win32 window. GDI 24-bit DIBs
+are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
+with no channel swap. The model still produces 10-frame batches. Those batches
+stay in memory until 4 batches are ready, then frames are shown in order every
+40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
+last frame is held until the next batch arrives. No pygame, no OpenCV, no
+ffplay, no MP4, and no pixel log. Timing logs record which function and line
+take time from model frame to window. No TCP server, no HTTP viewer, no browser.
+The live server stays in avatar_live_stream.py.
 """
 import argparse
 import array
+import collections
 import ctypes
 from ctypes import wintypes
 import glob
@@ -23,6 +27,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 AVATAR_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +41,8 @@ AVATARFORCING_LIVE_QUEUE_FULL = -2
 SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
 PHRASE_MS = 400
+PREFILL_BATCHES = 4
+FRAME_INTERVAL_S = 0.040
 SILENCE_DBFS = -48.0
 STREAM_GAIN = float(10 ** (3.0 / 20.0))
 PEAK_CEILING = float(10 ** (-1.5 / 20.0))
@@ -337,11 +344,13 @@ class PathLog:
         self.handle.write("unix,frame,func,line,event,ms,ready,n_frames,gap_ms\n")
         self.frame = -1
         self.last_present = None
+        self._lock = threading.Lock()
 
     def write(self, func, line, event, ms, ready="", n_frames="", gap_ms=""):
-        self.handle.write(
-            f"{time.time():.6f},{self.frame},{func},{line},{event},{ms:.3f},{ready},{n_frames},{gap_ms}\n"
-        )
+        with self._lock:
+            self.handle.write(
+                f"{time.time():.6f},{self.frame},{func},{line},{event},{ms:.3f},{ready},{n_frames},{gap_ms}\n"
+            )
 
     def span(self, func, line, event, t0, ready="", n_frames="", gap_ms=""):
         ms = (time.perf_counter() - t0) * 1000.0
@@ -351,16 +360,51 @@ class PathLog:
     def mark_present(self):
         now = time.perf_counter()
         gap_ms = ""
-        if self.last_present is not None:
-            gap_ms = f"{(now - self.last_present) * 1000.0:.3f}"
-        self.last_present = now
+        with self._lock:
+            if self.last_present is not None:
+                gap_ms = f"{(now - self.last_present) * 1000.0:.3f}"
+            self.last_present = now
         return gap_ms
 
     def flush(self):
-        self.handle.flush()
+        with self._lock:
+            self.handle.flush()
 
     def close(self):
-        self.handle.close()
+        with self._lock:
+            self.handle.close()
+
+
+class FrameBuffer:
+    def __init__(self, block_frames):
+        self.block_frames = int(block_frames)
+        self._lock = threading.Lock()
+        self._frames = collections.deque()
+        self.batches = 0
+        self.produced_done = False
+
+    def add_pulled(self, frames):
+        n = len(frames)
+        batches = n // self.block_frames
+        if n and batches == 0:
+            batches = 1
+        with self._lock:
+            self._frames.extend(frames)
+            self.batches += batches
+
+    def mark_done(self):
+        with self._lock:
+            self.produced_done = True
+
+    def snapshot(self):
+        with self._lock:
+            return len(self._frames), self.batches, self.produced_done
+
+    def pop(self):
+        with self._lock:
+            if self._frames:
+                return self._frames.popleft()
+            return None
 
 
 def load_text(args):
@@ -650,202 +694,304 @@ def main():
     phrase_bytes = phrase_samples * 2
     deadline = time.time() + float(args.time_limit)
     run_start = time.time()
-    frame_count = 0
-    step_count = 0
-    speech_chunks = 0
-    silent_chunks = 0
-    pcm_bytes = 0
-    pokka_backend = None
-    live = None
-    lib = None
-    ctx = None
-    sess = None
-    path_log = None
     timing_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "frame_to_window_timing.csv")
+    path_log = PathLog(timing_path)
+    producer_error = []
+    producer_info = {}
+    info_ready = threading.Event()
+    stop_display = threading.Event()
+    shown_count = 0
+    held_count = 0
+    live = None
+    frame_buffer = None
 
     def check_deadline():
         if time.time() >= deadline:
             raise RuntimeError(f"time limit {args.time_limit} s exceeded")
 
-    try:
-        tts, voice = load_pokka_cpu(voice_path, args.max_ref_seconds)
-        pokka_backend = tts.backend
-        p = home_paths(home)
-        lib = AvatarForcingLib(p["dll"])
-        ctx = lib.load(p["gguf"], {"backend": args.backend, "overlap": bool(args.overlap)})
-        info = lib.info(ctx)
-        width = int(info["width"])
-        height = int(info["height"])
-        block_frames = int(info["block_frames"])
-        frame_bytes = width * height * 3
-        session_opts = {
-            "live": True,
-            "cfg_scale": float(args.cfg_scale),
-            "seed": int(args.seed),
-            "nfe": int(args.nfe),
-            "audio_mode": "raw",
-            "live_queue_blocks": 6,
-            "live_max_ahead_seconds": 30,
-            "live_reanchor_every": 38,
-            "live_reanchor_max_defer": 75,
-            "live_reanchor_fade": "pixel",
-            "live_reanchor_fade_frames": 10,
-        }
-        sess = lib.open_session(ctx, portrait, session_opts)
-        pull_cap = block_frames * 2
-        pull_buf = (ctypes.c_uint8 * (pull_cap * frame_bytes))()
-        path_log = PathLog(timing_path)
-        live = LiveScreen(width, height, path_log)
+    def producer():
+        nonlocal frame_buffer
+        frame_count = 0
+        step_count = 0
+        speech_chunks = 0
+        silent_chunks = 0
+        pcm_bytes = 0
+        pokka_backend = None
+        lib = None
+        ctx = None
+        sess = None
+        try:
+            tts, voice = load_pokka_cpu(voice_path, args.max_ref_seconds)
+            pokka_backend = tts.backend
+            p = home_paths(home)
+            lib = AvatarForcingLib(p["dll"])
+            ctx = lib.load(p["gguf"], {"backend": args.backend, "overlap": bool(args.overlap)})
+            info = lib.info(ctx)
+            width = int(info["width"])
+            height = int(info["height"])
+            fps = int(info["fps"])
+            block_frames = int(info["block_frames"])
+            frame_bytes = width * height * 3
+            session_opts = {
+                "live": True,
+                "cfg_scale": float(args.cfg_scale),
+                "seed": int(args.seed),
+                "nfe": int(args.nfe),
+                "audio_mode": "raw",
+                "live_queue_blocks": 6,
+                "live_max_ahead_seconds": 30,
+                "live_reanchor_every": 38,
+                "live_reanchor_max_defer": 75,
+                "live_reanchor_fade": "pixel",
+                "live_reanchor_fade_frames": 10,
+            }
+            sess = lib.open_session(ctx, portrait, session_opts)
+            pull_cap = block_frames * 2
+            pull_buf = (ctypes.c_uint8 * (pull_cap * frame_bytes))()
+            frame_buffer = FrameBuffer(block_frames)
+            producer_info.update({
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "block_frames": block_frames,
+                "frame_bytes": frame_bytes,
+            })
+            info_ready.set()
 
-        def pull_ready():
-            nonlocal frame_count
-            pulled = 0
-            while True:
-                t_ready = time.perf_counter()
-                ready = lib.frames_ready(sess)
-                path_log.span("pull_ready", caller_line(), "frames_ready", t_ready, ready=ready)
-                if ready <= 0:
-                    break
-                t_pull = time.perf_counter()
-                n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
-                path_log.span("pull_ready", caller_line(), "pull_frames", t_pull, ready=ready, n_frames=n)
-                if n <= 0:
-                    break
-                t_addr = time.perf_counter()
-                base = ctypes.addressof(pull_buf)
-                path_log.span("pull_ready", caller_line(), "addressof", t_addr, n_frames=n)
-                for i in range(n):
-                    path_log.frame = frame_count
-                    t_show = time.perf_counter()
-                    live.show_rgb(base + i * frame_bytes)
-                    path_log.span("pull_ready", caller_line(), "show_rgb", t_show)
-                    frame_count += 1
-                pulled += n
-            path_log.flush()
-            return pulled
+            def pull_ready():
+                nonlocal frame_count
+                pulled = 0
+                while True:
+                    t_ready = time.perf_counter()
+                    ready = lib.frames_ready(sess)
+                    path_log.span("pull_ready", caller_line(), "frames_ready", t_ready, ready=ready)
+                    if ready <= 0:
+                        break
+                    t_pull = time.perf_counter()
+                    n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
+                    path_log.span("pull_ready", caller_line(), "pull_frames", t_pull, ready=ready, n_frames=n)
+                    if n <= 0:
+                        break
+                    t_copy = time.perf_counter()
+                    base = ctypes.addressof(pull_buf)
+                    held = []
+                    for i in range(n):
+                        frame = (ctypes.c_uint8 * frame_bytes)()
+                        ctypes.memmove(frame, base + i * frame_bytes, frame_bytes)
+                        held.append(frame)
+                    path_log.span("pull_ready", caller_line(), "copy_batch", t_copy, n_frames=n)
+                    frame_buffer.add_pulled(held)
+                    frame_count += n
+                    pulled += n
+                    depth, batches, _done = frame_buffer.snapshot()
+                    path_log.write("pull_ready", caller_line(), "buffer_store", 0.0, n_frames=depth, ready=batches)
+                path_log.flush()
+                return pulled
 
-        def step_one_block():
-            nonlocal step_count
-            while True:
-                check_deadline()
-                pull_ready()
-                t_step = time.perf_counter()
-                rc = lib.step(ctx, sess)
-                path_log.span("step_one_block", caller_line(), "avatarforcing_session_step", t_step)
-                if rc == AVATARFORCING_LIVE_QUEUE_FULL:
+            def step_one_block():
+                nonlocal step_count
+                while True:
+                    check_deadline()
+                    if stop_display.is_set():
+                        raise RuntimeError("live window closed")
                     pull_ready()
-                    continue
-                step_count += 1
-                pull_ready()
-                return rc
+                    t_step = time.perf_counter()
+                    rc = lib.step(ctx, sess)
+                    path_log.span("step_one_block", caller_line(), "avatarforcing_session_step", t_step)
+                    if rc == AVATARFORCING_LIVE_QUEUE_FULL:
+                        pull_ready()
+                        continue
+                    step_count += 1
+                    pull_ready()
+                    return rc
 
-        pending = bytearray()
+            pending = bytearray()
 
-        def feed_phrase(piece):
-            nonlocal speech_chunks, silent_chunks, pcm_bytes
-            if len(piece) != phrase_bytes:
-                raise RuntimeError(f"phrase is {len(piece)} bytes, expected {phrase_bytes}")
-            pcm_bytes += len(piece)
-            rms = pcm16_rms_dbfs(piece)
-            silent = rms < SILENCE_DBFS
-            if silent:
-                silent_chunks += 1
-                step_one_block()
-            else:
-                speech_chunks += 1
-                f32 = pcm16_bytes_to_f32(piece)
-                lib.push_phrase(ctx, sess, f32, SAMPLE_RATE, -1)
-                t_stats = time.perf_counter()
-                st = lib.stats(sess)
-                path_log.span("feed_phrase", caller_line(), "stats", t_stats)
-                while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+            def feed_phrase(piece):
+                nonlocal speech_chunks, silent_chunks, pcm_bytes
+                if len(piece) != phrase_bytes:
+                    raise RuntimeError(f"phrase is {len(piece)} bytes, expected {phrase_bytes}")
+                pcm_bytes += len(piece)
+                rms = pcm16_rms_dbfs(piece)
+                silent = rms < SILENCE_DBFS
+                if silent:
+                    silent_chunks += 1
                     step_one_block()
+                else:
+                    speech_chunks += 1
+                    f32 = pcm16_bytes_to_f32(piece)
+                    lib.push_phrase(ctx, sess, f32, SAMPLE_RATE, -1)
                     t_stats = time.perf_counter()
                     st = lib.stats(sess)
                     path_log.span("feed_phrase", caller_line(), "stats", t_stats)
-            if (speech_chunks + silent_chunks) % 25 == 0:
-                print(
-                    f"chunk {speech_chunks + silent_chunks} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks}",
-                    flush=True,
-                )
+                    while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+                        step_one_block()
+                        t_stats = time.perf_counter()
+                        st = lib.stats(sess)
+                        path_log.span("feed_phrase", caller_line(), "stats", t_stats)
+                if (speech_chunks + silent_chunks) % 25 == 0:
+                    depth, batches, _done = frame_buffer.snapshot()
+                    print(
+                        f"chunk {speech_chunks + silent_chunks} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks} buffer {depth} batches {batches}",
+                        flush=True,
+                    )
 
-        def take_ready_phrases():
-            while len(pending) >= phrase_bytes:
-                piece = bytes(pending[:phrase_bytes])
-                del pending[:phrase_bytes]
-                feed_phrase(piece)
+            def take_ready_phrases():
+                while len(pending) >= phrase_bytes:
+                    piece = bytes(pending[:phrase_bytes])
+                    del pending[:phrase_bytes]
+                    feed_phrase(piece)
 
-        def push_16k(wav_16k):
-            if wav_16k.size == 0:
-                return
-            pending.extend(f32_to_s16le(stream_gain_16k(wav_16k)))
-            take_ready_phrases()
+            def push_16k(wav_16k):
+                if wav_16k.size == 0:
+                    return
+                pending.extend(f32_to_s16le(stream_gain_16k(wav_16k)))
+                take_ready_phrases()
 
-        resampler = soxr.ResampleStream(POKKA_SAMPLE_RATE, SAMPLE_RATE, 1, dtype="float32")
-        emitted = 0
-        for pcm in tts.stream(
-            text,
-            lang="en",
-            voice=voice,
-            variety="en-US",
-            temp=0.25,
-            pause_seconds=0,
-            paragraph_pause_seconds=0,
-        ):
-            check_deadline()
-            arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-            if not arr.size:
-                continue
-            out = resampler.resample_chunk(arr, last=False)
-            if out.size:
-                emitted += int(np.asarray(out).size)
-                push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
-        flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
-        if flushed.size:
-            emitted += int(np.asarray(flushed).size)
-            push_16k(np.asarray(flushed, dtype=np.float32).reshape(-1))
-        if emitted == 0:
-            raise RuntimeError("Pokka produced 0 samples")
-        if pending:
-            pad = phrase_bytes - len(pending)
-            if pad:
-                pending.extend(b"\x00" * pad)
-            take_ready_phrases()
-        if pcm_bytes == 0:
-            raise RuntimeError("no 16 kHz PCM entered the model")
+            resampler = soxr.ResampleStream(POKKA_SAMPLE_RATE, SAMPLE_RATE, 1, dtype="float32")
+            emitted = 0
+            for pcm in tts.stream(
+                text,
+                lang="en",
+                voice=voice,
+                variety="en-US",
+                temp=0.25,
+                pause_seconds=0,
+                paragraph_pause_seconds=0,
+            ):
+                check_deadline()
+                arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+                if not arr.size:
+                    continue
+                out = resampler.resample_chunk(arr, last=False)
+                if out.size:
+                    emitted += int(np.asarray(out).size)
+                    push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
+            flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
+            if flushed.size:
+                emitted += int(np.asarray(flushed).size)
+                push_16k(np.asarray(flushed, dtype=np.float32).reshape(-1))
+            if emitted == 0:
+                raise RuntimeError("Pokka produced 0 samples")
+            if pending:
+                pad = phrase_bytes - len(pending)
+                if pad:
+                    pending.extend(b"\x00" * pad)
+                take_ready_phrases()
+            if pcm_bytes == 0:
+                raise RuntimeError("no 16 kHz PCM entered the model")
 
-        st = lib.stats(sess)
-        while st.get("next_frame", 0) < st.get("speech_end", 0):
-            step_one_block()
             st = lib.stats(sess)
-        drain_deadline = time.time() + 30.0
-        while time.time() < drain_deadline:
+            while st.get("next_frame", 0) < st.get("speech_end", 0):
+                step_one_block()
+                st = lib.stats(sess)
+            drain_deadline = time.time() + 30.0
+            while time.time() < drain_deadline:
+                pull_ready()
+                st = lib.stats(sess)
+                if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
+                    break
             pull_ready()
-            st = lib.stats(sess)
-            if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
-                break
-        pull_ready()
+            producer_info.update({
+                "frames": frame_count,
+                "steps": step_count,
+                "speech_chunks": speech_chunks,
+                "silent_chunks": silent_chunks,
+                "pcm_bytes": pcm_bytes,
+                "pokka_backend": pokka_backend,
+            })
+        except Exception as exc:
+            producer_error.append(exc)
+            info_ready.set()
+        finally:
+            if frame_buffer is not None:
+                frame_buffer.mark_done()
+            if sess is not None and lib is not None:
+                lib.lib.avatarforcing_session_close(sess)
+            if ctx is not None and lib is not None:
+                lib.lib.avatarforcing_free(ctx)
+
+    worker = threading.Thread(target=producer, name="nvidia-live-produce", daemon=True)
+    worker.start()
+    info_ready.wait()
+    if producer_error:
+        path_log.close()
+        raise producer_error[0]
+
+    try:
+        live = LiveScreen(producer_info["width"], producer_info["height"], path_log)
+        last_frame = None
+        started = False
+        next_present = None
+        while True:
+            if producer_error:
+                raise producer_error[0]
+            depth, batches, produced_done = frame_buffer.snapshot()
+            if not started:
+                live._pump()
+                if batches >= PREFILL_BATCHES or (produced_done and depth > 0):
+                    started = True
+                    next_present = time.perf_counter()
+                    path_log.write("display", caller_line(), "prefill_ready", 0.0, n_frames=depth, ready=batches)
+                elif produced_done:
+                    break
+                else:
+                    time.sleep(0.005)
+                    continue
+            frame = frame_buffer.pop()
+            held = 0
+            if frame is None:
+                if last_frame is None:
+                    if produced_done:
+                        break
+                    time.sleep(0.005)
+                    continue
+                if produced_done:
+                    break
+                frame = last_frame
+                held = 1
+            path_log.frame = shown_count
+            t_show = time.perf_counter()
+            live.show_rgb(ctypes.addressof(frame))
+            path_log.span("display", caller_line(), "show_rgb", t_show, n_frames=depth, ready=batches)
+            path_log.write("display", caller_line(), "hold_last" if held else "show_stored", 0.0, n_frames=depth, ready=held)
+            last_frame = frame
+            shown_count += 1
+            if held:
+                held_count += 1
+            next_present += FRAME_INTERVAL_S
+            delay = next_present - time.perf_counter()
+            t_wait = time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            path_log.span("display", caller_line(), "pace_40ms", t_wait)
+            path_log.flush()
     finally:
+        stop_display.set()
         if live is not None:
             live.close()
-        if path_log is not None:
-            path_log.close()
-        if sess is not None and lib is not None:
-            lib.lib.avatarforcing_session_close(sess)
-        if ctx is not None and lib is not None:
-            lib.lib.avatarforcing_free(ctx)
+        worker.join()
+        path_log.close()
+
+    if producer_error:
+        raise producer_error[0]
 
     run_end = time.time()
+    pcm_bytes = int(producer_info.get("pcm_bytes", 0))
     print(json.dumps({
-        "frames": frame_count,
-        "steps": step_count,
-        "speech_chunks": speech_chunks,
-        "silent_chunks": silent_chunks,
-        "audio_duration_s": round((pcm_bytes // 2) / float(SAMPLE_RATE), 3),
+        "frames": producer_info.get("frames", 0),
+        "shown": shown_count,
+        "held": held_count,
+        "steps": producer_info.get("steps", 0),
+        "speech_chunks": producer_info.get("speech_chunks", 0),
+        "silent_chunks": producer_info.get("silent_chunks", 0),
+        "audio_duration_s": round((pcm_bytes // 2) / float(SAMPLE_RATE), 3) if pcm_bytes else 0.0,
         "text_length": len(text),
         "elapsed_s": round(run_end - run_start, 3),
-        "pokka_backend": pokka_backend,
+        "pokka_backend": producer_info.get("pokka_backend"),
         "timing_log": timing_path,
+        "prefill_batches": PREFILL_BATCHES,
+        "frame_interval_s": FRAME_INTERVAL_S,
     }, indent=2))
 
 
