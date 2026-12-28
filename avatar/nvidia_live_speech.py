@@ -3,13 +3,16 @@
 
 Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
 it is produced. After audio enters the avatar model, that audio journey ends.
-Each raw RGB frame from the model goes straight to the screen. No MP4, no frame
-log, no conversion, no wait, and no display buffer. No TCP server, no HTTP
+Each raw RGB frame from the model goes straight to a plain Win32 window. GDI
+24-bit DIBs are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the
+model bytes with no channel swap. No pygame, no OpenCV, no ffplay, no MP4, no
+frame log, no conversion, no wait, and no display buffer. No TCP server, no HTTP
 viewer, no browser. The live server stays in avatar_live_stream.py.
 """
 import argparse
 import array
 import ctypes
+from ctypes import wintypes
 import glob
 import hashlib
 import json
@@ -330,24 +333,246 @@ def load_text(args):
     return text
 
 
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+WS_OVERLAPPEDWINDOW = 0x00CF0000
+WS_VISIBLE = 0x10000000
+WS_CLIPCHILDREN = 0x02000000
+WS_CLIPSIBLINGS = 0x04000000
+CS_OWNDC = 0x0020
+SW_SHOW = 5
+PM_REMOVE = 0x0001
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_QUIT = 0x0012
+PFD_DRAW_TO_WINDOW = 0x00000004
+PFD_SUPPORT_OPENGL = 0x00000020
+PFD_DOUBLEBUFFER = 0x00000001
+PFD_TYPE_RGBA = 0
+GL_RGB = 0x1907
+GL_UNSIGNED_BYTE = 0x1401
+GL_PROJECTION = 0x1701
+GL_MODELVIEW = 0x1700
+GL_UNPACK_ALIGNMENT = 0x0CF5
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class PIXELFORMATDESCRIPTOR(ctypes.Structure):
+    _fields_ = [
+        ("nSize", wintypes.WORD),
+        ("nVersion", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("iPixelType", ctypes.c_byte),
+        ("cColorBits", ctypes.c_byte),
+        ("cRedBits", ctypes.c_byte),
+        ("cRedShift", ctypes.c_byte),
+        ("cGreenBits", ctypes.c_byte),
+        ("cGreenShift", ctypes.c_byte),
+        ("cBlueBits", ctypes.c_byte),
+        ("cBlueShift", ctypes.c_byte),
+        ("cAlphaBits", ctypes.c_byte),
+        ("cAlphaShift", ctypes.c_byte),
+        ("cAccumBits", ctypes.c_byte),
+        ("cAccumRedBits", ctypes.c_byte),
+        ("cAccumGreenBits", ctypes.c_byte),
+        ("cAccumBlueBits", ctypes.c_byte),
+        ("cAccumAlphaBits", ctypes.c_byte),
+        ("cDepthBits", ctypes.c_byte),
+        ("cStencilBits", ctypes.c_byte),
+        ("cAuxBuffers", ctypes.c_byte),
+        ("iLayerType", ctypes.c_byte),
+        ("bReserved", ctypes.c_byte),
+        ("dwLayerMask", wintypes.DWORD),
+        ("dwVisibleMask", wintypes.DWORD),
+        ("dwDamageMask", wintypes.DWORD),
+    ]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", wintypes.POINT),
+    ]
+
+
 class LiveScreen:
     def __init__(self, width, height):
-        import pygame
-
         self.width = int(width)
         self.height = int(height)
-        pygame.init()
-        self.screen = pygame.display.set_mode((self.width, self.height))
-        pygame.display.set_caption("nvidia-live-speech")
-        self.pygame = pygame
+        self.closed = False
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.opengl32 = ctypes.WinDLL("opengl32", use_last_error=True)
+        self._bind()
+        self.user32.SetProcessDPIAware()
+        self._wndproc = WNDPROC(self._wnd_proc)
+        self.hinstance = self.kernel32.GetModuleHandleW(None)
+        self.class_name = "nvidia_live_speech_hwnd"
+        wndclass = WNDCLASSW()
+        wndclass.style = CS_OWNDC
+        wndclass.lpfnWndProc = self._wndproc
+        wndclass.hInstance = self.hinstance
+        wndclass.lpszClassName = self.class_name
+        if not self.user32.RegisterClassW(ctypes.byref(wndclass)):
+            raise RuntimeError(f"RegisterClassW failed: {ctypes.get_last_error()}")
+        style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+        rect = wintypes.RECT(0, 0, self.width, self.height)
+        self.user32.AdjustWindowRect(ctypes.byref(rect), style, False)
+        self.hwnd = self.user32.CreateWindowExW(
+            0,
+            self.class_name,
+            "nvidia-live-speech",
+            style | WS_VISIBLE,
+            80,
+            80,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            None,
+            None,
+            self.hinstance,
+            None,
+        )
+        if not self.hwnd:
+            raise RuntimeError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
+        self.user32.ShowWindow(self.hwnd, SW_SHOW)
+        self.user32.UpdateWindow(self.hwnd)
+        self.hdc = self.user32.GetDC(self.hwnd)
+        if not self.hdc:
+            raise RuntimeError(f"GetDC failed: {ctypes.get_last_error()}")
+        pfd = PIXELFORMATDESCRIPTOR()
+        pfd.nSize = ctypes.sizeof(PIXELFORMATDESCRIPTOR)
+        pfd.nVersion = 1
+        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+        pfd.iPixelType = PFD_TYPE_RGBA
+        pfd.cColorBits = 24
+        pixel_format = self.gdi32.ChoosePixelFormat(self.hdc, ctypes.byref(pfd))
+        if pixel_format == 0:
+            raise RuntimeError(f"ChoosePixelFormat failed: {ctypes.get_last_error()}")
+        if not self.gdi32.SetPixelFormat(self.hdc, pixel_format, ctypes.byref(pfd)):
+            raise RuntimeError(f"SetPixelFormat failed: {ctypes.get_last_error()}")
+        self.glrc = self.opengl32.wglCreateContext(self.hdc)
+        if not self.glrc:
+            raise RuntimeError(f"wglCreateContext failed: {ctypes.get_last_error()}")
+        if not self.opengl32.wglMakeCurrent(self.hdc, self.glrc):
+            raise RuntimeError(f"wglMakeCurrent failed: {ctypes.get_last_error()}")
+        self.opengl32.glViewport(0, 0, self.width, self.height)
+        self.opengl32.glMatrixMode(GL_PROJECTION)
+        self.opengl32.glLoadIdentity()
+        self.opengl32.glOrtho(0.0, float(self.width), 0.0, float(self.height), -1.0, 1.0)
+        self.opengl32.glMatrixMode(GL_MODELVIEW)
+        self.opengl32.glLoadIdentity()
+        self.opengl32.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        self.opengl32.glRasterPos2i(0, self.height)
+        self.opengl32.glPixelZoom(1.0, -1.0)
+        print(f"hwnd={int(self.hwnd)}", flush=True)
 
-    def show_rgb(self, rgb):
-        self.screen.blit(self.pygame.image.frombuffer(rgb, (self.width, self.height), "RGB"), (0, 0))
-        self.pygame.display.flip()
-        self.pygame.event.pump()
+    def _bind(self):
+        user32 = self.user32
+        gdi32 = self.gdi32
+        kernel32 = self.kernel32
+        opengl32 = self.opengl32
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.UpdateWindow.argtypes = [wintypes.HWND]
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.AdjustWindowRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL]
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(MSG)]
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
+        user32.DispatchMessageW.restype = LRESULT
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        gdi32.ChoosePixelFormat.argtypes = [wintypes.HDC, ctypes.POINTER(PIXELFORMATDESCRIPTOR)]
+        gdi32.ChoosePixelFormat.restype = ctypes.c_int
+        gdi32.SetPixelFormat.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.POINTER(PIXELFORMATDESCRIPTOR)]
+        gdi32.SetPixelFormat.restype = wintypes.BOOL
+        gdi32.SwapBuffers.argtypes = [wintypes.HDC]
+        gdi32.SwapBuffers.restype = wintypes.BOOL
+        opengl32.wglCreateContext.argtypes = [wintypes.HDC]
+        opengl32.wglCreateContext.restype = wintypes.HANDLE
+        opengl32.wglMakeCurrent.argtypes = [wintypes.HDC, wintypes.HANDLE]
+        opengl32.wglMakeCurrent.restype = wintypes.BOOL
+        opengl32.wglDeleteContext.argtypes = [wintypes.HANDLE]
+        opengl32.wglDeleteContext.restype = wintypes.BOOL
+        opengl32.glViewport.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        opengl32.glMatrixMode.argtypes = [ctypes.c_uint]
+        opengl32.glLoadIdentity.argtypes = []
+        opengl32.glOrtho.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double]
+        opengl32.glPixelStorei.argtypes = [ctypes.c_uint, ctypes.c_int]
+        opengl32.glRasterPos2i.argtypes = [ctypes.c_int, ctypes.c_int]
+        opengl32.glPixelZoom.argtypes = [ctypes.c_float, ctypes.c_float]
+        opengl32.glDrawPixels.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+
+    def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_CLOSE:
+            self.user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_DESTROY:
+            self.closed = True
+            self.user32.PostQuitMessage(0)
+            return 0
+        return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _pump(self):
+        msg = MSG()
+        while self.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+            if msg.message == WM_QUIT:
+                self.closed = True
+                break
+            self.user32.TranslateMessage(ctypes.byref(msg))
+            self.user32.DispatchMessageW(ctypes.byref(msg))
+        if self.closed:
+            raise RuntimeError("live window closed")
+
+    def show_rgb(self, rgb_ptr):
+        self._pump()
+        self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
+        self.gdi32.SwapBuffers(self.hdc)
 
     def close(self):
-        self.pygame.quit()
+        if getattr(self, "glrc", None):
+            self.opengl32.wglMakeCurrent(None, None)
+            self.opengl32.wglDeleteContext(self.glrc)
+            self.glrc = None
+        if getattr(self, "hdc", None) and getattr(self, "hwnd", None):
+            self.user32.ReleaseDC(self.hwnd, self.hdc)
+            self.hdc = None
+        if getattr(self, "hwnd", None):
+            self.user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
 
 
 def main():
@@ -422,9 +647,9 @@ def main():
                 n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
                 if n <= 0:
                     break
-                raw = memoryview(pull_buf)
+                base = ctypes.addressof(pull_buf)
                 for i in range(n):
-                    live.show_rgb(raw[i * frame_bytes:(i + 1) * frame_bytes])
+                    live.show_rgb(base + i * frame_bytes)
                     frame_count += 1
                 pulled += n
             return pulled
