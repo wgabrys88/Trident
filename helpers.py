@@ -37,6 +37,7 @@ AVATAR_PEAK_CEILING_DBFS = -1.5
 AVATAR_STREAM_GAIN = float(10 ** (3.0 / 20.0))
 AVATAR_STREAM_CEILING = float(10 ** (AVATAR_PEAK_CEILING_DBFS / 20.0))
 AVATAR_STREAM_PREROLL_CHUNKS = 30
+AVATAR_CONSUMED_DELAY_CHUNKS = 6
 
 PRESENTER_DEMO_SCRIPT = [
     ('Good morning everyone, and welcome back to our live broadcast today. Today we are testing a clean voice stream from this laptop to the avatar.', 1.5),
@@ -734,6 +735,7 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
     try:
         if not pacer.connected.wait(3.0):
             raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable') from pacer.failed
+        chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(AVATAR_CONSUMED_DELAY_CHUNKS))
         ready = _synth_chunks(tts, voice, units[0][0], units[0][0], AVATAR_STREAM_PREROLL_CHUNKS, lang, variety)
         if len(units) > 1:
             ready.extend(_synth_chunks(tts, voice, units[1][0], units[1][0], 0, lang, variety))
@@ -823,6 +825,7 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, a
     def say_stream(phrases, queue_out, abort):
         first = True
         try:
+            queue_out.extend((AVATAR_ZERO_CHUNK, '') for _ in range(AVATAR_CONSUMED_DELAY_CHUNKS))
             for phrase in phrases:
                 if abort.is_set(): break
                 cleaned = _normalize_speech(phrase)

@@ -31,6 +31,7 @@ AF_GGUF_SHA256 = "273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a
 AF_GGUF_BYTES = 703_769_248
 AVATARFORCING_ABI_VERSION = 1
 AVATARFORCING_LIVE_QUEUE_FULL = -2
+CONSUMED_AUDIO_DELAY_S = 0.12
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 
@@ -591,7 +592,7 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
                 st = lib.stats(sess)
                 if next_is_silence:
                     while (
-                        st.get("next_frame", 0) + block_frames <= target
+                        st.get("next_frame", 0) + block_frames < target
                         and st.get("next_frame", 0) < st.get("speech_end", 0)
                     ):
                         step_block("speech")
@@ -721,6 +722,8 @@ def main():
     synth = synthesize_raw(text, voice_path, args.max_ref_seconds, pause_seconds=args.pause_seconds)
     raw = synth["samples"]
     raw_sr = synth["sample_rate"]
+    delay_samples = int(round(CONSUMED_AUDIO_DELAY_S * float(raw_sr)))
+    raw = np.concatenate([np.zeros(delay_samples, dtype=np.float32), raw])
     raw_f32_path = os.path.join(out_dir, "raw_audio.f32")
     raw_wav_path = os.path.join(out_dir, "raw_audio.wav")
     raw.astype("<f4").tofile(raw_f32_path)

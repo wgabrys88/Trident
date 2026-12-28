@@ -85,7 +85,7 @@ The viewer is a muted autoplay MSE player for the live fMP4 stream. Captions arr
 
 The live session reanchors so a long call does not drift away from the portrait. On `--listen-tcp` the defaults are:
 
-- Idle reanchor after 38 steady blocks, when no phrase covers the block
+- Idle reanchor after 12 steady blocks, when no phrase covers the block
 - Forced reanchor after 75 steady blocks, including during continuous speech
 - Pixel fade of 10 frames after the reanchor
 

@@ -2608,7 +2608,7 @@ def parse_args():
     p.add_argument("--backend", default="cuda", help="Backend: cuda, cpu, vulkan (default: cuda)")
     p.add_argument("--no-overlap", dest="overlap", action="store_false", default=True, help="Disable overlapped GPU decode thread")
     p.add_argument("--no-pink-floor", dest="pink_floor", action="store_false", default=True, help="Disable -50 dBFS pink-noise mix on speech chunks")
-    p.add_argument("--reanchor-every", type=int, default=None, help="Blocks before idle reanchor (default: 0 for file/stdin, 38 for --listen-tcp with max defer 75)")
+    p.add_argument("--reanchor-every", type=int, default=None, help="Blocks before idle reanchor (default: 0 for file/stdin, 12 for --listen-tcp with max defer 75)")
     p.add_argument("--crf", type=int, default=14, help="x264 CRF for --out MP4 (default: 14)")
 
     # Raw TCP receiver tuning (--listen-tcp)
@@ -2856,7 +2856,7 @@ def main():
 
     # 2. Open live session ONCE (runs hidden 50-frame idle primer -> warm!)
     if args.reanchor_every is None:
-        reanchor_every = 38 if args.listen_tcp else 0
+        reanchor_every = 12 if args.listen_tcp else 0
         reanchor_max_defer = 75 if args.listen_tcp else 0
     else:
         reanchor_every = int(args.reanchor_every)
@@ -3313,6 +3313,13 @@ def main():
             }
         else:
             in_speech = False
+            delay_bytes = max(160, int(round(sample_rate * 0.12))) * 2
+            pcm_accum.extend(b"\x00" * delay_bytes)
+            if http_streamer is not None:
+                http_pcm_accum.extend(b"\x00" * delay_bytes)
+            if wav_writer is not None:
+                wav_writer.writeframes(b"\x00" * delay_bytes)
+            total_audio_samples += delay_bytes // 2
             for raw_chunk in iter_pcm_chunks(args, sample_rate=sample_rate):
                 if http_streamer is not None:
                     http_pcm_accum.extend(raw_chunk)
