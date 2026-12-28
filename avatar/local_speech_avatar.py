@@ -234,6 +234,8 @@ class AvatarForcingLib:
         lib.avatarforcing_session_frames_ready.restype = ctypes.c_int
         lib.avatarforcing_session_pull_frames.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         lib.avatarforcing_session_pull_frames.restype = ctypes.c_int
+        lib.avatarforcing_session_reanchor.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_session_reanchor.restype = ctypes.c_int64
         lib.avatarforcing_session_stats_json.argtypes = [ctypes.c_void_p]
         lib.avatarforcing_session_stats_json.restype = ctypes.c_void_p
         lib.avatarforcing_session_close.argtypes = [ctypes.c_void_p]
@@ -300,6 +302,12 @@ class AvatarForcingLib:
             raise RuntimeError(f"avatarforcing_session_pull_frames failed: {self.last_error(ctx)}")
         return rc
 
+    def reanchor(self, ctx, sess):
+        rc = int(self.lib.avatarforcing_session_reanchor(sess))
+        if rc == -1:
+            raise RuntimeError(f"avatarforcing_session_reanchor failed: {self.last_error(ctx)}")
+        return rc
+
     def stats(self, sess):
         s = self.take_string(self.lib.avatarforcing_session_stats_json(sess))
         return json.loads(s) if s else {}
@@ -310,6 +318,79 @@ def split_sentences(text):
     if not parts:
         raise RuntimeError("text has no sentences")
     return parts
+
+
+def collapse_internal_silence(samples, sample_rate, min_s=0.12, keep_s=0.04, thresh_dbfs=-45.0):
+    wav = np.asarray(samples, dtype=np.float32).reshape(-1)
+    hop = max(1, int(round(float(sample_rate) * 0.010)))
+    win = max(hop, int(round(float(sample_rate) * 0.025)))
+    if wav.size < win:
+        return wav
+    thr = 10.0 ** (float(thresh_dbfs) / 20.0)
+    n = 1 + max(0, (wav.size - win) // hop)
+    silent = np.empty(n, dtype=bool)
+    for i in range(n):
+        sl = wav[i * hop:i * hop + win]
+        silent[i] = float(np.sqrt(np.mean(np.square(sl)))) < thr
+    keep = max(1, int(round(float(keep_s) * float(sample_rate))))
+    min_samples = max(keep + 1, int(round(float(min_s) * float(sample_rate))))
+    pieces = []
+    cursor = 0
+    start = None
+    for i, flag in enumerate(silent):
+        if flag and start is None:
+            start = i
+        elif (not flag) and start is not None:
+            a = start * hop
+            b = min(wav.size, i * hop + win)
+            if a > 0 and b < wav.size and (b - a) >= min_samples:
+                pieces.append(wav[cursor:a])
+                mid = a + max(0, ((b - a) - keep) // 2)
+                pieces.append(wav[mid:mid + keep])
+                cursor = b
+            start = None
+    pieces.append(wav[cursor:])
+    return np.concatenate(pieces).astype(np.float32, copy=False)
+
+
+def speech_silence_segments(samples, sample_rate, min_silence_s=0.20, thresh_dbfs=-45.0):
+    wav = np.asarray(samples, dtype=np.float32).reshape(-1)
+    hop = max(1, int(round(float(sample_rate) * 0.010)))
+    win = max(hop, int(round(float(sample_rate) * 0.025)))
+    if wav.size == 0:
+        raise RuntimeError("avatar audio has no samples")
+    if wav.size < win:
+        return [("speech", wav)]
+    thr = 10.0 ** (float(thresh_dbfs) / 20.0)
+    n = 1 + max(0, (wav.size - win) // hop)
+    silent = np.empty(n, dtype=bool)
+    for i in range(n):
+        sl = wav[i * hop:i * hop + win]
+        silent[i] = float(np.sqrt(np.mean(np.square(sl)))) < thr
+    min_hops = max(1, int(round(float(min_silence_s) / 0.010)))
+    labels = np.zeros(wav.size, dtype=np.int8)
+    start = None
+    for i, flag in enumerate(list(silent) + [False]):
+        if flag and start is None:
+            start = i
+        elif (not flag) and start is not None:
+            if (i - start) >= min_hops:
+                a = start * hop
+                b = min(wav.size, (i - 1) * hop + win)
+                labels[a:b] = 1
+            start = None
+    segments = []
+    cursor = 0
+    current = int(labels[0])
+    for i in range(1, wav.size):
+        if int(labels[i]) != current:
+            kind = "silence" if current == 1 else "speech"
+            segments.append((kind, wav[cursor:i]))
+            cursor = i
+            current = int(labels[i])
+    kind = "silence" if current == 1 else "speech"
+    segments.append((kind, wav[cursor:]))
+    return segments
 
 
 def synthesize_raw(text, voice_path, max_ref_seconds, pause_seconds=0.0):
@@ -326,13 +407,13 @@ def synthesize_raw(text, voice_path, max_ref_seconds, pause_seconds=0.0):
     voice = tts.encode_voice(voice_path, max_seconds=seconds)
     sample_rate = int(getattr(tts, "SAMPLE_RATE", PokkaTTS.SAMPLE_RATE))
     pause_seconds = float(pause_seconds)
-    units = split_sentences(text) if pause_seconds > 0 else [text]
+    units = split_sentences(text)
     pieces = []
     chunk_rows = []
     pause_rows = []
     t_synth0 = time.time()
     for index, unit in enumerate(units):
-        unit_samples = 0
+        unit_parts = []
         for pcm in tts.stream(
             unit,
             lang="en",
@@ -346,8 +427,7 @@ def synthesize_raw(text, voice_path, max_ref_seconds, pause_seconds=0.0):
             if not arr.size:
                 continue
             unix = time.time()
-            pieces.append(arr)
-            unit_samples += int(arr.size)
+            unit_parts.append(arr)
             chunk_rows.append({
                 "unix": unix,
                 "samples": int(arr.size),
@@ -355,8 +435,12 @@ def synthesize_raw(text, voice_path, max_ref_seconds, pause_seconds=0.0):
                 "sentence_index": index,
                 "text": unit,
             })
-        if unit_samples == 0:
+        if not unit_parts:
             raise RuntimeError(f"Pokka produced 0 samples for {unit!r}")
+        unit_wav = collapse_internal_silence(np.concatenate(unit_parts), sample_rate)
+        if unit_wav.size == 0:
+            raise RuntimeError(f"Pokka produced 0 samples for {unit!r}")
+        pieces.append(unit_wav)
         if pause_seconds > 0 and index + 1 < len(units):
             n_pause = int(round(pause_seconds * sample_rate))
             if n_pause <= 0:
@@ -443,25 +527,25 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
         "live_max_ahead_seconds": 30,
         "live_reanchor_every": int(reanchor_every),
         "live_reanchor_max_defer": int(reanchor_max_defer),
+        "live_reanchor_fade": str(reanchor_fade),
+        "live_reanchor_fade_frames": int(reanchor_fade_frames),
     }
-    if int(reanchor_every) > 0:
-        session_opts["live_reanchor_fade"] = str(reanchor_fade)
-        session_opts["live_reanchor_fade_frames"] = int(reanchor_fade_frames)
     t_open0 = time.time()
     sess = lib.open_session(ctx, os.path.abspath(portrait), session_opts)
     t_open1 = time.time()
-    samples_f32 = array.array("f", np.asarray(raw_samples, dtype=np.float32).reshape(-1).tolist())
+    raw = np.asarray(raw_samples, dtype=np.float32).reshape(-1)
+    segments = speech_silence_segments(raw, int(raw_sample_rate))
     pull_cap = block_frames * 2
     pull_buf = (ctypes.c_uint8 * (pull_cap * frame_bytes))()
     frame_rows = []
     step_rows = []
     t_push = time.time()
-    start_frame = lib.push_phrase(ctx, sess, samples_f32, sample_rate=int(raw_sample_rate), at_frame=-1)
+    start_frame = 0
     speech_frame_count = 0
     idle_frame_count = 0
-    try:
-        st = lib.stats(sess)
-        while st.get("next_frame", 0) < st.get("speech_end", 0):
+
+    def step_block(phase):
+        while True:
             pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
             t_step0 = time.time()
             rc = lib.step(ctx, sess)
@@ -469,20 +553,42 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
             if rc == AVATARFORCING_LIVE_QUEUE_FULL:
                 if pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height) == 0:
                     time.sleep(0.005)
-                st = lib.stats(sess)
                 continue
-            st = lib.stats(sess)
+            st_now = lib.stats(sess)
             step_rows.append({
                 "unix_start": t_step0,
                 "unix_end": t_step1,
                 "step_ms": round((t_step1 - t_step0) * 1000.0, 3),
                 "rc": rc,
-                "phase": "speech",
-                "reanchors": st.get("reanchors", 0),
-                "next_frame": st.get("next_frame", 0),
+                "phase": phase,
+                "reanchors": st_now.get("reanchors", 0),
+                "next_frame": st_now.get("next_frame", 0),
             })
             pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
-            st = lib.stats(sess)
+            return rc
+
+    try:
+        consumed = 0
+        pushed = False
+        for kind, segment in segments:
+            consumed += int(segment.size)
+            target = int(round(consumed / float(raw_sample_rate) * float(fps)))
+            if kind == "speech":
+                samples_f32 = array.array("f", segment.tolist())
+                phrase_start = lib.push_phrase(ctx, sess, samples_f32, sample_rate=int(raw_sample_rate), at_frame=-1)
+                if not pushed:
+                    start_frame = phrase_start
+                    pushed = True
+                st = lib.stats(sess)
+                while st.get("next_frame", 0) < st.get("speech_end", 0):
+                    step_block("speech")
+                    st = lib.stats(sess)
+            else:
+                lib.reanchor(ctx, sess)
+                st = lib.stats(sess)
+                while st.get("next_frame", 0) < target:
+                    step_block("idle")
+                    st = lib.stats(sess)
         drain_deadline = time.time() + 30.0
         while time.time() < drain_deadline:
             pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
@@ -494,26 +600,10 @@ def run_avatar(raw_samples, raw_sample_rate, portrait, home, frames_dir, cfg_sca
         speech_frame_count = len(frame_rows)
         idle_seconds = float(idle_seconds)
         if idle_seconds > 0:
+            lib.reanchor(ctx, sess)
             idle_blocks = int(math.ceil(idle_seconds * float(fps) / float(block_frames)))
             for _ in range(idle_blocks):
-                t_step0 = time.time()
-                rc = lib.step(ctx, sess)
-                t_step1 = time.time()
-                if rc == AVATARFORCING_LIVE_QUEUE_FULL:
-                    if pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height) == 0:
-                        time.sleep(0.005)
-                    continue
-                st = lib.stats(sess)
-                step_rows.append({
-                    "unix_start": t_step0,
-                    "unix_end": t_step1,
-                    "step_ms": round((t_step1 - t_step0) * 1000.0, 3),
-                    "rc": rc,
-                    "phase": "idle",
-                    "reanchors": st.get("reanchors", 0),
-                    "next_frame": st.get("next_frame", 0),
-                })
-                pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
+                step_block("idle")
             drain_deadline = time.time() + 30.0
             while time.time() < drain_deadline:
                 pull_ready_frames(lib, ctx, sess, pull_buf, pull_cap, frame_bytes, frames_dir, frame_rows, fps, width, height)
@@ -566,9 +656,9 @@ def parse_args():
     parser.add_argument("--voice", default=None, help="reference.wav for Pokka cloning")
     parser.add_argument("--home", default=default_home_dir(), help="Ready avatar home")
     parser.add_argument("--max-ref-seconds", type=float, default=5.0, help="Seconds of reference.wav to encode (default 5.0; <=0 uses the full clip)")
-    parser.add_argument("--cfg-scale", type=float, default=1.0)
+    parser.add_argument("--cfg-scale", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=108)
-    parser.add_argument("--nfe", type=int, default=3)
+    parser.add_argument("--nfe", type=int, default=6)
     parser.add_argument("--backend", default="cuda")
     parser.add_argument("--no-overlap", dest="overlap", action="store_false", default=True)
     parser.add_argument("--pause-seconds", type=float, default=0.0, help="Insert this many seconds of digital silence between sentences")
@@ -603,6 +693,10 @@ def main():
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.join(AVATAR_DIR, "logs", f"local_speech_{stamp}")
     frames_dir = os.path.join(out_dir, "frames")
+    if os.path.isdir(frames_dir):
+        for name in os.listdir(frames_dir):
+            if name.endswith(".png"):
+                os.remove(os.path.join(frames_dir, name))
     os.makedirs(frames_dir, exist_ok=True)
     run_start = time.time()
 

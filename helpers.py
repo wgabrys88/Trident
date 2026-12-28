@@ -584,6 +584,39 @@ def _init_pokka(max_ref_seconds=5.0):
     voice = tts.encode_voice(str(ref), max_seconds=seconds)
     return tts, voice
 
+def _collapse_internal_silence(samples, sample_rate, min_s=0.12, keep_s=0.04, thresh_dbfs=-45.0):
+    import numpy as np
+    wav = np.asarray(samples, dtype=np.float32).reshape(-1)
+    hop = max(1, int(round(float(sample_rate) * 0.010)))
+    win = max(hop, int(round(float(sample_rate) * 0.025)))
+    if wav.size < win:
+        return wav
+    thr = 10.0 ** (float(thresh_dbfs) / 20.0)
+    n = 1 + max(0, (wav.size - win) // hop)
+    silent = np.empty(n, dtype=bool)
+    for i in range(n):
+        sl = wav[i * hop:i * hop + win]
+        silent[i] = float(np.sqrt(np.mean(np.square(sl)))) < thr
+    keep = max(1, int(round(float(keep_s) * float(sample_rate))))
+    min_samples = max(keep + 1, int(round(float(min_s) * float(sample_rate))))
+    pieces = []
+    cursor = 0
+    start = None
+    for i, flag in enumerate(silent):
+        if flag and start is None:
+            start = i
+        elif (not flag) and start is not None:
+            a = start * hop
+            b = min(wav.size, i * hop + win)
+            if a > 0 and b < wav.size and (b - a) >= min_samples:
+                pieces.append(wav[cursor:a])
+                mid = a + max(0, ((b - a) - keep) // 2)
+                pieces.append(wav[mid:mid + keep])
+                cursor = b
+            start = None
+    pieces.append(wav[cursor:])
+    return np.concatenate(pieces).astype(np.float32, copy=False)
+
 def _stream_gain_16k(wav):
     import numpy as np
     if wav.size == 0: return wav
@@ -637,14 +670,16 @@ def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None
             emitted += len(chunks)
 
     eff_lang, eff_variety = _resolve_pokka_lang(lang, variety)
+    parts = []
     for pcm in tts.stream(text, lang=eff_lang, voice=voice, variety=eff_variety, pause_seconds=0, paragraph_pause_seconds=0):
         if abort is not None and abort.is_set(): return emitted
         arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-        if not arr.size: continue
-        out = resampler.resample_chunk(arr, last=False)
-        if out.size: push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
-
+        if arr.size: parts.append(arr)
     if abort is not None and abort.is_set(): return emitted
+    if not parts: raise RuntimeError(f'Pokka produced 0 samples for {text!r}')
+    collapsed = _collapse_internal_silence(np.concatenate(parts), 24000)
+    out = resampler.resample_chunk(collapsed, last=False)
+    if out.size: push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
     flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
     if flushed.size: push_16k(np.asarray(flushed, dtype=np.float32).reshape(-1))
     if tail.size:

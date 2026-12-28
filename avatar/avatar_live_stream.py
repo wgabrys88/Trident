@@ -2596,9 +2596,9 @@ def parse_args():
     p.add_argument("--phrase-ms", type=int, default=400, help="Audio accumulation before push_phrase in ms (default: 400 = 1 block)")
     p.add_argument("--realtime", action="store_true", help="Pace --stream-wav at 1x real-time wall clock")
     p.add_argument("--loop", action="store_true", help="Repeat --stream-wav continuously until the process is stopped")
-    p.add_argument("--cfg-scale", type=float, default=1.0, help="Audio CFG scale (default: 1.0)")
+    p.add_argument("--cfg-scale", type=float, default=2.0, help="Audio CFG scale (default: 2.0)")
     p.add_argument("--seed", type=int, default=108, help="Motion noise seed (default: 108)")
-    p.add_argument("--nfe", type=int, default=3, help="Sampler NFE steps (default: 3)")
+    p.add_argument("--nfe", type=int, default=6, help="Sampler NFE steps (default: 6)")
     p.add_argument("--backend", default="cuda", help="Backend: cuda, cpu, vulkan (default: cuda)")
     p.add_argument("--no-overlap", dest="overlap", action="store_false", default=True, help="Disable overlapped GPU decode thread")
     p.add_argument("--no-pink-floor", dest="pink_floor", action="store_false", default=True, help="Disable -50 dBFS pink-noise mix on speech chunks")
@@ -2867,9 +2867,8 @@ def main():
         "live_reanchor_every": reanchor_every,
         "live_reanchor_max_defer": reanchor_max_defer,
     }
-    if args.listen_tcp or reanchor_every > 0:
-        session_opts["live_reanchor_fade"] = "pixel"
-        session_opts["live_reanchor_fade_frames"] = 10
+    session_opts["live_reanchor_fade"] = "pixel"
+    session_opts["live_reanchor_fade_frames"] = 10
     t_open0 = time.perf_counter()
     sess = lib.open_session(ctx, os.path.abspath(args.ref), session_opts)
     warm_primer_ms = (time.perf_counter() - t_open0) * 1000.0
@@ -3110,6 +3109,7 @@ def main():
             silence_idle_blocks = 0
             reanchor_requests = 0
             next_idle_tick = time.perf_counter()
+            in_speech = False
 
             try:
                 while True:
@@ -3158,12 +3158,17 @@ def main():
                         prev_reanchors = st_before.get("reanchors", 0)
                         stepped_now = 0
                         if is_silent:
-                            # Connected pause: step 1 block on LiveSchedule idle so pause reanchor
-                            # fires smoothly between sentences (with 10-frame pixel crossfade).
+                            # Connected pause: reanchor once on the speech-to-silence edge, then
+                            # step native idle so the mouth closes and the face returns toward the portrait.
+                            if in_speech:
+                                lib.reanchor(ctx, sess)
+                                reanchor_requests += 1
+                                in_speech = False
                             step_one_block()
                             stepped_now = 1
                             st = lib.stats(sess)
                         else:
+                            in_speech = True
                             f32 = pcm16_bytes_to_f32(piece)
                             if pink is not None:
                                 f32 = pink.apply_if_silent(f32)
@@ -3225,6 +3230,10 @@ def main():
                                 break
                             time.sleep(0.005)
                         emit_ready_frames()
+                        if in_speech:
+                            lib.reanchor(ctx, sess)
+                            reanchor_requests += 1
+                            in_speech = False
                         rem_pcm = len(http_pcm_accum)
                         rem_rgb = len(http_rgb_accum)
                         if rem_pcm or rem_rgb:
@@ -3295,6 +3304,7 @@ def main():
                 "tcp_max_queue_chunks": max_chunks,
             }
         else:
+            in_speech = False
             for raw_chunk in iter_pcm_chunks(args, sample_rate=sample_rate):
                 if http_streamer is not None:
                     http_pcm_accum.extend(raw_chunk)
@@ -3307,17 +3317,26 @@ def main():
                     piece = bytes(pcm_accum[:phrase_bytes_target])
                     del pcm_accum[:phrase_bytes_target]
                     f32 = pcm16_bytes_to_f32(piece)
-                    if pink is not None:
-                        f32 = pink.apply_if_silent(f32)
-                    if first_push_t is None:
-                        first_push_t = time.perf_counter()
-                    lib.push_phrase(ctx, sess, f32, sample_rate=sample_rate, at_frame=-1)
-
-                    # Step blocks as audio covers them
-                    st = lib.stats(sess)
-                    while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+                    if pcm16_rms_dbfs(piece) < args.silence_dbfs:
+                        if first_push_t is None:
+                            first_push_t = time.perf_counter()
+                        if in_speech:
+                            lib.reanchor(ctx, sess)
+                            in_speech = False
                         step_one_block()
+                    else:
+                        in_speech = True
+                        if pink is not None:
+                            f32 = pink.apply_if_silent(f32)
+                        if first_push_t is None:
+                            first_push_t = time.perf_counter()
+                        lib.push_phrase(ctx, sess, f32, sample_rate=sample_rate, at_frame=-1)
+
+                        # Step blocks as audio covers them
                         st = lib.stats(sess)
+                        while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+                            step_one_block()
+                            st = lib.stats(sess)
 
             # Flush final partial audio chunk
             if len(pcm_accum) >= 2:
