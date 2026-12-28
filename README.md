@@ -79,7 +79,7 @@ The HTTP pacer emits one 400 ms fMP4 block every 400 ms on a monotonic clock. Na
 
 On the laptop, open the viewer at `http://127.0.0.1:8080/` while `helpers.py` is running. That laptop viewer logs each received fMP4 packet, then the audio and video track packets, before Chrome displays them. Check the NVIDIA server at `http://<nvidia-lan-ip>:8080/health`.
 
-Each live server run writes `avatar/logs/avatar_live_<run_id>/`. That directory holds arrived and played 16 kHz PCM flushed packet by packet, generated and played WebP frames, per-frame media time and Unix time, operational events, and `manifest.json`. WAV copies of the PCM streams are written on a clean close.
+Each live server run writes `avatar/logs/avatar_live_<run_id>/`. That directory holds arrived and played 16 kHz PCM flushed packet by packet, the float32 phrases that enter `push_phrase` with sample count and start frame, interrupt and reanchor calls, generated and played WebP frames, per-frame media time and Unix time, operational events, and `manifest.json`. WAV copies of the PCM streams are written on a clean close.
 
 The viewer is a muted autoplay MSE player for the live fMP4 stream. Captions arrive as `POST /caption` with JSON `{"text":"..."}`. `GET /caption` returns `{"text","seq","media_time"}`. The page shows each caption when `video.currentTime` reaches that media time.
 

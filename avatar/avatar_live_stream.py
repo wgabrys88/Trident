@@ -36,7 +36,8 @@ Laptop contract:
   Speech audio stays queued until an open-mouth utterance frame exists, then
   leading quiet samples are dropped so playback starts with that mouth motion.
   Each live run writes avatar/logs/avatar_live_<run_id>/ with arrived and played
-  PCM/WAV, generated and played RGB frames, per-frame timestamps, and manifest.json.
+  PCM/WAV, the float32 phrases that enter push_phrase, interrupt and reanchor
+  calls, generated and played RGB frames, per-frame timestamps, and manifest.json.
   --time-limit stops the process after 300 seconds by default, including ffmpeg
   children, and still closes the run log.
 
@@ -954,7 +955,20 @@ class AvatarForcingLib:
         rc = self.lib.avatarforcing_session_push_phrase(sess, c_ptr, n, sample_rate, at_frame)
         if rc == -1:
             raise RuntimeError(f"avatarforcing_session_push_phrase failed: {self.last_error(ctx)}")
-        return int(rc)
+        start_frame = int(rc)
+        RUN.write_model_phrase(samples_f32, start_frame, sample_rate, at_frame)
+        log(
+            f"push_phrase samples={n} sample_rate={sample_rate} at_frame={at_frame} start_frame={start_frame}",
+            tag="MODEL",
+            event="model_push_phrase",
+            data={
+                "sample_count": n,
+                "sample_rate": int(sample_rate),
+                "at_frame": int(at_frame),
+                "start_frame": start_frame,
+            },
+        )
+        return start_frame
 
     def step(self, ctx, sess):
         rc = int(self.lib.avatarforcing_session_step(sess))
@@ -975,12 +989,26 @@ class AvatarForcingLib:
         rc = int(self.lib.avatarforcing_session_interrupt(sess, int(at_frame)))
         if rc == -1:
             raise RuntimeError(f"avatarforcing_session_interrupt failed: {self.last_error(ctx)}")
+        RUN.write_model_reset("interrupt", at_frame, rc)
+        log(
+            f"interrupt at_frame={int(at_frame)} result_frame={rc}",
+            tag="MODEL",
+            event="model_interrupt",
+            data={"at_frame": int(at_frame), "result_frame": rc},
+        )
         return rc
 
     def reanchor(self, ctx, sess):
         rc = int(self.lib.avatarforcing_session_reanchor(sess))
         if rc == -1:
             raise RuntimeError(f"avatarforcing_session_reanchor failed: {self.last_error(ctx)}")
+        RUN.write_model_reset("reanchor", -1, rc)
+        log(
+            f"reanchor result_frame={rc}",
+            tag="MODEL",
+            event="model_reanchor_request",
+            data={"result_frame": rc},
+        )
         return rc
 
     def stats(self, sess):
@@ -3146,7 +3174,9 @@ def main():
             if first_frame_latency_ms is None and first_push_t is not None:
                 first_frame_latency_ms = (time.perf_counter() - first_push_t) * 1000.0
             raw = memoryview(pull_buf)[: n * frame_bytes]
-            RUN.write_generated_frames(raw, n)
+            pull_unix = time.time()
+            RUN.write_model_pull(n, total_frames, unix=pull_unix)
+            RUN.write_generated_frames(raw, n, unix=pull_unix)
             if ff_proc is not None:
                 ff_proc.stdin.write(raw)
             if raw_ff_proc is not None and raw_ff_proc.stdin is not None:

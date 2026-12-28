@@ -4,7 +4,9 @@
 A run writes the streams the measurement tools consume:
   - arrived PCM and played PCM, flushed packet by packet with timestamps
   - optional WAV copies of those PCM streams, written only on close()
-  - every generated frame as WebP, in order
+  - the float32 phrases that enter the avatar model, with sample count and start frame
+  - interrupt and reanchor calls at the model boundary
+  - every generated frame as WebP, in order, plus each pull from the model
   - every played frame as WebP, in order
   - per-frame media time and Unix time
   - laptop sent PCM, plus received fMP4, audio, and video packets with timestamps
@@ -20,6 +22,7 @@ import datetime
 import json
 import os
 import queue
+import struct
 import threading
 import time
 import traceback
@@ -32,6 +35,8 @@ from PIL import Image
 AUDIO_CHANNELS = 1
 AUDIO_SAMPLE_WIDTH = 2
 AUDIO_ENCODING = "s16le"
+MODEL_PHRASE_ENCODING = "f32le"
+MODEL_PHRASE_SAMPLE_WIDTH = 4
 VIDEO_PIXEL_FORMAT = "rgb24"
 VIDEO_STORAGE_FORMAT = "webp"
 VIDEO_STORAGE_EXT = ".webp"
@@ -52,6 +57,31 @@ def write_wav_s16le(wav_path, pcm_path, sample_rate):
         wav.setframerate(int(sample_rate))
         wav.writeframes(pcm)
     return len(pcm) // AUDIO_SAMPLE_WIDTH
+
+
+def write_wav_f32le(wav_path, pcm_path, sample_rate):
+    with open(pcm_path, "rb") as src:
+        pcm = src.read()
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(pcm),
+        b"WAVE",
+        b"fmt ",
+        16,
+        3,
+        AUDIO_CHANNELS,
+        int(sample_rate),
+        int(sample_rate) * MODEL_PHRASE_SAMPLE_WIDTH,
+        MODEL_PHRASE_SAMPLE_WIDTH,
+        32,
+        b"data",
+        len(pcm),
+    )
+    with open(wav_path, "wb") as wav:
+        wav.write(header)
+        wav.write(pcm)
+    return len(pcm) // MODEL_PHRASE_SAMPLE_WIDTH
 
 
 def encode_frame_webp(rgb_bytes, width, height):
@@ -92,6 +122,7 @@ class RunLog:
         self._event_jsonl = None
         self._arrived_pcm = None
         self._played_pcm = None
+        self._model_phrase_pcm = None
         self._sent_pcm = None
         self._recv_mp4 = None
         self._recv_audio = None
@@ -100,6 +131,9 @@ class RunLog:
         self._played_dir = None
         self._arrived_csv = None
         self._played_csv = None
+        self._model_phrase_csv = None
+        self._model_reset_csv = None
+        self._model_pull_csv = None
         self._sent_csv = None
         self._recv_csv = None
         self._recv_audio_csv = None
@@ -108,6 +142,9 @@ class RunLog:
         self._played_frames_csv = None
         self._arrived_csv_writer = None
         self._played_csv_writer = None
+        self._model_phrase_csv_writer = None
+        self._model_reset_csv_writer = None
+        self._model_pull_csv_writer = None
         self._sent_csv_writer = None
         self._recv_csv_writer = None
         self._recv_audio_csv_writer = None
@@ -116,6 +153,7 @@ class RunLog:
         self._played_frames_csv_writer = None
         self._arrived_samples = 0
         self._played_samples = 0
+        self._model_phrase_samples = 0
         self._sent_samples = 0
         self._recv_bytes = 0
         self._recv_audio_bytes = 0
@@ -124,6 +162,9 @@ class RunLog:
         self._played_frames = 0
         self._arrived_chunks = 0
         self._played_chunks = 0
+        self._model_phrase_chunks = 0
+        self._model_resets = 0
+        self._model_pulls = 0
         self._sent_chunks = 0
         self._recv_packets = 0
         self._recv_audio_packets = 0
@@ -223,29 +264,53 @@ class RunLog:
                     "generated_frames_index": "generated_frames.csv",
                     "played_frames_dir": "played_frames",
                     "played_frames_index": "played_frames.csv",
+                    "model_phrase_pcm": "model_phrases.f32le",
+                    "model_phrase_wav": "model_phrases.wav",
+                    "model_phrase_index": "model_phrases.csv",
+                    "model_reset_index": "model_resets.csv",
+                    "model_pull_index": "model_pulls.csv",
                 })
                 self._arrived_pcm = open(os.path.join(self.run_dir, "arrived.s16le"), "wb")
                 self._played_pcm = open(os.path.join(self.run_dir, "played.s16le"), "wb")
+                self._model_phrase_pcm = open(os.path.join(self.run_dir, "model_phrases.f32le"), "wb")
                 self._generated_dir = os.path.join(self.run_dir, "generated_frames")
                 self._played_dir = os.path.join(self.run_dir, "played_frames")
                 os.makedirs(self._generated_dir, exist_ok=True)
                 os.makedirs(self._played_dir, exist_ok=True)
                 self._arrived_csv = open(os.path.join(self.run_dir, "arrived.csv"), "w", encoding="utf-8", newline="")
                 self._played_csv = open(os.path.join(self.run_dir, "played.csv"), "w", encoding="utf-8", newline="")
+                self._model_phrase_csv = open(os.path.join(self.run_dir, "model_phrases.csv"), "w", encoding="utf-8", newline="")
+                self._model_reset_csv = open(os.path.join(self.run_dir, "model_resets.csv"), "w", encoding="utf-8", newline="")
+                self._model_pull_csv = open(os.path.join(self.run_dir, "model_pulls.csv"), "w", encoding="utf-8", newline="")
                 self._generated_csv = open(os.path.join(self.run_dir, "generated_frames.csv"), "w", encoding="utf-8", newline="")
                 self._played_frames_csv = open(os.path.join(self.run_dir, "played_frames.csv"), "w", encoding="utf-8", newline="")
                 self._arrived_csv_writer = csv.writer(self._arrived_csv)
                 self._played_csv_writer = csv.writer(self._played_csv)
+                self._model_phrase_csv_writer = csv.writer(self._model_phrase_csv)
+                self._model_reset_csv_writer = csv.writer(self._model_reset_csv)
+                self._model_pull_csv_writer = csv.writer(self._model_pull_csv)
                 self._generated_csv_writer = csv.writer(self._generated_csv)
                 self._played_frames_csv_writer = csv.writer(self._played_frames_csv)
                 audio_header = ["index", "unix", "sample_offset", "sample_count", "media_time_s"]
+                phrase_header = [
+                    "index", "unix", "sample_offset", "sample_count", "media_time_s",
+                    "start_frame", "sample_rate", "at_frame",
+                ]
+                reset_header = ["index", "unix", "kind", "at_frame", "result_frame"]
+                pull_header = ["index", "unix", "n_frames", "first_frame_index"]
                 frame_header = ["index", "unix", "media_time_s", "filename"]
                 self._arrived_csv_writer.writerow(audio_header)
                 self._played_csv_writer.writerow(audio_header)
+                self._model_phrase_csv_writer.writerow(phrase_header)
+                self._model_reset_csv_writer.writerow(reset_header)
+                self._model_pull_csv_writer.writerow(pull_header)
                 self._generated_csv_writer.writerow(frame_header)
                 self._played_frames_csv_writer.writerow(frame_header)
                 self._arrived_csv.flush()
                 self._played_csv.flush()
+                self._model_phrase_csv.flush()
+                self._model_reset_csv.flush()
+                self._model_pull_csv.flush()
                 self._generated_csv.flush()
                 self._played_frames_csv.flush()
             self._media_started = True
@@ -267,6 +332,33 @@ class RunLog:
 
     def write_played_audio(self, pcm_bytes, unix=None):
         self._enqueue(("played_audio", bytes(pcm_bytes), float(unix if unix is not None else time.time())))
+
+    def write_model_phrase(self, samples_f32, start_frame, sample_rate, at_frame, unix=None):
+        self._enqueue((
+            "model_phrase",
+            samples_f32.tobytes(),
+            int(start_frame),
+            int(sample_rate),
+            int(at_frame),
+            float(unix if unix is not None else time.time()),
+        ))
+
+    def write_model_reset(self, kind, at_frame, result_frame, unix=None):
+        self._enqueue((
+            "model_reset",
+            str(kind),
+            int(at_frame),
+            int(result_frame),
+            float(unix if unix is not None else time.time()),
+        ))
+
+    def write_model_pull(self, n_frames, first_frame_index, unix=None):
+        self._enqueue((
+            "model_pull",
+            int(n_frames),
+            int(first_frame_index),
+            float(unix if unix is not None else time.time()),
+        ))
 
     def write_sent(self, pcm_bytes, unix=None):
         self._enqueue(("sent", bytes(pcm_bytes), float(unix if unix is not None else time.time())))
@@ -367,6 +459,12 @@ class RunLog:
                 self._append_audio("played", item[1], item[2])
             elif kind == "sent":
                 self._append_audio("sent", item[1], item[2])
+            elif kind == "model_phrase":
+                self._append_model_phrase(item[1], item[2], item[3], item[4], item[5])
+            elif kind == "model_reset":
+                self._append_model_reset(item[1], item[2], item[3], item[4])
+            elif kind == "model_pull":
+                self._append_model_pull(item[1], item[2], item[3])
             elif kind == "generated_frames":
                 self._append_frames("generated", item[1], item[2], item[3])
             elif kind == "played_frames":
@@ -406,6 +504,50 @@ class RunLog:
             self._played_csv.flush()
         else:
             self._sent_csv.flush()
+
+    def _append_model_phrase(self, pcm_bytes, start_frame, sample_rate, at_frame, unix):
+        samples = len(pcm_bytes) // MODEL_PHRASE_SAMPLE_WIDTH
+        offset = self._model_phrase_samples
+        index = self._model_phrase_chunks
+        self._model_phrase_pcm.write(pcm_bytes)
+        self._model_phrase_samples += samples
+        self._model_phrase_chunks += 1
+        media_time_s = offset / float(sample_rate)
+        self._model_phrase_csv_writer.writerow([
+            index,
+            f"{unix:.6f}",
+            offset,
+            samples,
+            f"{media_time_s:.6f}",
+            start_frame,
+            sample_rate,
+            at_frame,
+        ])
+        self._model_phrase_pcm.flush()
+        self._model_phrase_csv.flush()
+
+    def _append_model_reset(self, kind, at_frame, result_frame, unix):
+        index = self._model_resets
+        self._model_resets += 1
+        self._model_reset_csv_writer.writerow([
+            index,
+            f"{unix:.6f}",
+            kind,
+            at_frame,
+            result_frame,
+        ])
+        self._model_reset_csv.flush()
+
+    def _append_model_pull(self, n_frames, first_frame_index, unix):
+        index = self._model_pulls
+        self._model_pulls += 1
+        self._model_pull_csv_writer.writerow([
+            index,
+            f"{unix:.6f}",
+            n_frames,
+            first_frame_index,
+        ])
+        self._model_pull_csv.flush()
 
     def _append_frames(self, which, rgb_bytes, n_frames, unix):
         frame_bytes = self.frame_bytes
@@ -468,7 +610,22 @@ class RunLog:
                 os.path.join(self.run_dir, pcm_name),
                 self.sample_rate,
             )
-        for handle in (self._generated_csv, self._played_frames_csv):
+        if self._model_phrase_pcm is not None:
+            self._model_phrase_pcm.flush()
+            self._model_phrase_pcm.close()
+            self._model_phrase_csv.flush()
+            self._model_phrase_csv.close()
+            write_wav_f32le(
+                os.path.join(self.run_dir, "model_phrases.wav"),
+                os.path.join(self.run_dir, "model_phrases.f32le"),
+                self.sample_rate,
+            )
+        for handle in (
+            self._generated_csv,
+            self._played_frames_csv,
+            self._model_reset_csv,
+            self._model_pull_csv,
+        ):
             if handle is not None:
                 handle.flush()
                 handle.close()
@@ -481,8 +638,12 @@ class RunLog:
         self._recv_video_csv = None
         self._arrived_pcm = None
         self._played_pcm = None
+        self._model_phrase_pcm = None
         self._generated_dir = None
         self._played_dir = None
+        self._model_phrase_csv = None
+        self._model_reset_csv = None
+        self._model_pull_csv = None
 
     def _manifest_dict(self, ended_unix):
         audio = None
@@ -528,6 +689,10 @@ class RunLog:
                 "played_samples": self._played_samples,
                 "generated_frames": self._generated_frames,
                 "played_frames": self._played_frames,
+                "model_phrase_chunks": self._model_phrase_chunks,
+                "model_phrase_samples": self._model_phrase_samples,
+                "model_resets": self._model_resets,
+                "model_pulls": self._model_pulls,
             }
         return {
             "run_id": self.run_id,
