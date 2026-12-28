@@ -2,8 +2,10 @@
 """Synthesize speech on this NVIDIA computer and feed it live into the avatar model.
 
 Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
-it is produced. Frames and the same PCM are muxed to one MP4. No TCP server, no
-HTTP viewer, no browser. The live server stays in avatar_live_stream.py.
+it is produced. Each RGB frame is shown in a window, the matching 16 kHz audio
+is played to the Windows default playback device, and the same frames and PCM
+are muxed to one MP4. No TCP server, no HTTP viewer, no browser. The live
+server stays in avatar_live_stream.py.
 """
 import argparse
 import array
@@ -16,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 AVATAR_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -329,6 +332,69 @@ def load_text(args):
     return text
 
 
+class LivePlayback:
+    def __init__(self):
+        import cv2
+        import sounddevice as sd
+
+        self.window = "nvidia-live-speech"
+        self._lock = threading.Lock()
+        self._pcm = bytearray()
+        cv2.namedWindow(self.window, cv2.WINDOW_AUTOSIZE)
+        self.stream = sd.RawOutputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="int16",
+            callback=self._on_audio,
+        )
+        self.stream.start()
+
+    def _on_audio(self, outdata, frames, time_info, status):
+        need = frames * 2
+        with self._lock:
+            take = bytes(self._pcm[:need])
+            del self._pcm[:need]
+        if len(take) < need:
+            take += b"\x00" * (need - len(take))
+        outdata[:] = take
+
+    def show_frame(self, rgb, width, height):
+        import cv2
+        import numpy as np
+
+        frame = np.frombuffer(rgb, dtype=np.uint8).reshape((height, width, 3))
+        cv2.imshow(self.window, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        cv2.waitKey(1)
+
+    def play_pcm(self, piece):
+        import cv2
+
+        with self._lock:
+            self._pcm.extend(piece)
+        cv2.waitKey(1)
+
+    def drain(self):
+        import cv2
+
+        while True:
+            with self._lock:
+                left = len(self._pcm)
+            if left == 0:
+                break
+            cv2.waitKey(1)
+            time.sleep(0.005)
+        time.sleep(float(self.stream.latency))
+
+    def close(self):
+        import cv2
+
+        self.drain()
+        self.stream.stop()
+        self.stream.close()
+        cv2.destroyWindow(self.window)
+        cv2.waitKey(1)
+
+
 def write_run_log(path, payload):
     lines = [
         f"text_length={payload.get('text_length', 0)}",
@@ -393,6 +459,7 @@ def main():
     steps_csv = None
     chunks_csv = None
     pcm_file = None
+    live = None
 
     def check_deadline():
         if time.time() >= deadline:
@@ -435,6 +502,7 @@ def main():
             video_path,
         ]
         ff_proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, **_NO_WINDOW)
+        live = LivePlayback()
         frames_csv = open(frames_csv_path, "w", encoding="utf-8", newline="")
         steps_csv = open(steps_csv_path, "w", encoding="utf-8", newline="")
         chunks_csv = open(chunks_csv_path, "w", encoding="utf-8", newline="")
@@ -458,6 +526,7 @@ def main():
                 for i in range(n):
                     rgb = bytes(raw[i * frame_bytes:(i + 1) * frame_bytes])
                     ff_proc.stdin.write(rgb)
+                    live.show_frame(rgb, width, height)
                     frames_csv.write(f"{frame_count},{unix:.6f},{frame_count / float(fps):.6f}\n")
                     frame_count += 1
                 pulled += n
@@ -497,6 +566,7 @@ def main():
             pcm_file.write(piece)
             pcm_file.flush()
             pcm_bytes += len(piece)
+            live.play_pcm(piece)
             rms = pcm16_rms_dbfs(piece)
             silent = rms < SILENCE_DBFS
             start_frame = -1
@@ -586,6 +656,8 @@ def main():
         error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
+        if live is not None:
+            live.close()
         if pcm_file is not None:
             pcm_file.close()
         if frames_csv is not None:
