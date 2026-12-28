@@ -27,9 +27,9 @@ the Jarvis folder beside this repository. Any other size is rejected.
 Laptop contract:
   TCP 1234, bind 0.0.0.0. Headerless 16000 Hz mono signed 16-bit little-endian PCM.
   20 ms / 640-byte frames. Silent chunks and a disconnected sender step the
-  model's native idle. Speech is gathered until a silent chunk ends the
-  utterance, then that whole utterance goes through one push_phrase. Pink
-  noise is mixed on that utterance only. A quiet gap does not interrupt or
+  model's native idle. Each 400 ms speech chunk goes through push_phrase at
+  once, then the loop steps while that speech covers the next block. Pink
+  noise is mixed on speech chunks only. A quiet gap does not interrupt or
   reanchor.
   HTTP 8080 viewer at /, GET /health, POST /caption JSON {"text":"..."}.
   Captions follow the fMP4 media clock so text appears with the matching speech.
@@ -2772,7 +2772,7 @@ def parse_args():
 
     # Streaming & calmer 4/5 defaults
     p.add_argument("--chunk-ms", type=int, default=400, help="Incoming audio read chunk size in ms (default: 400)")
-    p.add_argument("--phrase-ms", type=int, default=400, help="TCP and file gather size in ms (default: 400 = 1 block). Live push_phrase waits for the whole utterance.")
+    p.add_argument("--phrase-ms", type=int, default=400, help="Audio accumulation before push_phrase in ms (default: 400 = 1 block)")
     p.add_argument("--realtime", action="store_true", help="Pace --stream-wav at 1x real-time wall clock")
     p.add_argument("--loop", action="store_true", help="Repeat --stream-wav continuously until the process is stopped")
     p.add_argument("--cfg-scale", type=float, default=1.0, help="Audio CFG scale (default: 1.0)")
@@ -2781,12 +2781,12 @@ def parse_args():
     p.add_argument("--backend", default="cuda", help="Backend: cuda, cpu, vulkan (default: cuda)")
     p.add_argument("--no-overlap", dest="overlap", action="store_false", default=True, help="Disable overlapped GPU decode thread")
     p.add_argument("--no-pink-floor", dest="pink_floor", action="store_false", default=True, help="Disable -50 dBFS pink-noise mix on speech chunks")
-    p.add_argument("--reanchor-every", type=int, default=None, help="Blocks before idle reanchor (default: 0 for file/stdin, 112 for --listen-tcp with max defer 162)")
+    p.add_argument("--reanchor-every", type=int, default=None, help="Blocks before idle reanchor (default: 0 for file/stdin, 38 for --listen-tcp with max defer 75)")
     p.add_argument("--crf", type=int, default=14, help="x264 CRF for --out MP4 (default: 14)")
 
     # Raw TCP receiver tuning (--listen-tcp)
     p.add_argument("--tcp-timeout", type=float, default=5.0, help="TCP socket read timeout in seconds to detect dead sender (default: 5.0)")
-    p.add_argument("--tcp-max-queue-s", type=float, default=1200.0, help="Bounded TCP audio receive queue cap in seconds (default: 1200.0 so a bursted utterance is not dropped)")
+    p.add_argument("--tcp-max-queue-s", type=float, default=60.0, help="Bounded TCP audio receive queue cap in seconds (default: 60.0)")
     p.add_argument("--realtime-pacer", dest="realtime_pacer", action="store_true", default=True, help="Emit one 400 ms HTTP block every 400 ms (default: on)")
     p.add_argument("--no-realtime-pacer", dest="realtime_pacer", action="store_false", help="Disable the wall-clock pacer and emit HTTP blocks in lockstep with the model")
     p.add_argument("--dec-skip-levels", type=int, default=0, help="Skip top N decoder resolution levels (0=512x512, 1=256x256->512, 2=128x128->512)")
@@ -3041,8 +3041,8 @@ def main():
 
     # 2. Open live session ONCE (runs hidden 50-frame idle primer -> warm!)
     if args.reanchor_every is None:
-        reanchor_every = 112 if args.listen_tcp else 0
-        reanchor_max_defer = 162 if args.listen_tcp else 0
+        reanchor_every = 38 if args.listen_tcp else 0
+        reanchor_max_defer = 75 if args.listen_tcp else 0
     else:
         reanchor_every = int(args.reanchor_every)
         reanchor_max_defer = (reanchor_every + 50) if reanchor_every > 0 else 0
@@ -3054,13 +3054,13 @@ def main():
         "nfe": int(args.nfe),
         "audio_mode": "raw",
         "live_queue_blocks": 6,
-        "live_max_ahead_seconds": 1200,
+        "live_max_ahead_seconds": 30,
         "live_reanchor_every": reanchor_every,
         "live_reanchor_max_defer": reanchor_max_defer,
     }
-    if args.listen_tcp:
-        session_opts["live_reanchor_fade"] = "latent"
-        session_opts["live_reanchor_fade_frames"] = 25
+    if args.listen_tcp or reanchor_every > 0:
+        session_opts["live_reanchor_fade"] = "pixel"
+        session_opts["live_reanchor_fade_frames"] = 10
     else:
         session_opts["live_reanchor_fade"] = "none"
         session_opts["live_reanchor_fade_frames"] = 0
@@ -3344,33 +3344,6 @@ def main():
             silence_idle_blocks = 0
             reanchor_requests = 0
             next_idle_tick = time.perf_counter()
-            in_speech = False
-            utterance_pcm = bytearray()
-
-            def push_utterance():
-                nonlocal in_speech, mux_speech, speech_chunks, first_push_t
-                if not utterance_pcm:
-                    return 0
-                if first_push_t is None:
-                    first_push_t = time.perf_counter()
-                f32 = pcm16_bytes_to_f32(bytes(utterance_pcm))
-                utterance_pcm.clear()
-                if pink is not None:
-                    f32 = pink.apply_if_silent(f32)
-                in_speech = True
-                mux_speech = True
-                lib.push_phrase(ctx, sess, f32, sample_rate=sample_rate, at_frame=-1)
-                stepped = 0
-                st_now = lib.stats(sess)
-                while st_now.get("next_frame", 0) < st_now.get("speech_end", 0):
-                    step_one_block()
-                    stepped += 1
-                    st_now = lib.stats(sess)
-                in_speech = False
-                mux_speech = False
-                if pacer is not None:
-                    pacer.note_utterance_end()
-                return stepped
 
             try:
                 while True:
@@ -3388,8 +3361,7 @@ def main():
                         if receiver.finished:
                             break
                         if not receiver.is_connected:
-                            if utterance_pcm:
-                                push_utterance()
+                            mux_speech = False
                             if pacer is not None:
                                 step_one_block()
                                 silence_idle_blocks += 1
@@ -3427,18 +3399,26 @@ def main():
                         prev_reanchors = st_before.get("reanchors", 0)
                         stepped_now = 0
                         if is_silent:
-                            # A silent gather ends the utterance. Push the whole
-                            # phrase, step it, then native idle. Do not interrupt
-                            # or reanchor: a quiet gap is not barge-in.
-                            stepped_now += push_utterance()
+                            # Connected pause: step native idle so pause reanchor
+                            # can fire. Do not interrupt or reanchor: a quiet
+                            # gap is not barge-in.
+                            mux_speech = False
                             step_one_block()
-                            stepped_now += 1
+                            stepped_now = 1
                             silence_idle_blocks += 1
                             st = lib.stats(sess)
                         else:
-                            utterance_pcm.extend(piece)
+                            f32 = pcm16_bytes_to_f32(piece)
+                            if pink is not None:
+                                f32 = pink.apply_if_silent(f32)
+                            mux_speech = True
+                            lib.push_phrase(ctx, sess, f32, sample_rate=sample_rate, at_frame=-1)
                             speech_chunks += 1
                             st = lib.stats(sess)
+                            while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+                                step_one_block()
+                                stepped_now += 1
+                                st = lib.stats(sess)
                         new_reanchors = st.get("reanchors", 0)
                         if new_reanchors > prev_reanchors:
                             log(
@@ -3474,31 +3454,18 @@ def main():
                                 "rgb_accum_bytes": len(http_rgb_accum),
                                 "is_silent": is_silent,
                                 "mux_speech": mux_speech,
-                                "utterance_bytes": len(utterance_pcm),
                             },
                         )
                     elif kind == "DISCONNECT":
                         dinfo = ev[1]
-                        if utterance_pcm:
-                            push_utterance()
                         if pacer is not None:
                             pacer.note_utterance_end()
-                        # Pair remaining speech video only while speech audio is still queued.
-                        if pacer is None or pacer.has_speech_audio():
+                        mux_speech = True
+                        st = lib.stats(sess)
+                        while st.get("next_frame", 0) < st.get("speech_end", 0):
+                            step_one_block()
                             st = lib.stats(sess)
-                            while st.get("next_frame", 0) < st.get("speech_end", 0):
-                                step_one_block()
-                                st = lib.stats(sess)
-                            disc_drain_deadline = time.perf_counter() + 15.0
-                            while time.perf_counter() < disc_drain_deadline:
-                                emit_ready_frames()
-                                st = lib.stats(sess)
-                                if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
-                                    break
-                                time.sleep(0.005)
-                            emit_ready_frames()
                         mux_speech = False
-                        in_speech = False
                         disc_drain_deadline = time.perf_counter() + 15.0
                         while time.perf_counter() < disc_drain_deadline:
                             emit_ready_frames()
@@ -3579,8 +3546,6 @@ def main():
                 "tcp_max_queue_chunks": max_chunks,
             }
         else:
-            in_speech = False
-            utterance_pcm = bytearray()
             delay_bytes = max(160, int(round(sample_rate * 0.12))) * 2
             delay_pcm = b"\x00" * delay_bytes
             pcm_accum.extend(delay_pcm)
@@ -3592,26 +3557,6 @@ def main():
                 if http_streamer is None:
                     RUN.write_played_audio(delay_pcm)
             total_audio_samples += delay_bytes // 2
-
-            def push_file_utterance():
-                nonlocal in_speech, mux_speech, first_push_t
-                if not utterance_pcm:
-                    return
-                if first_push_t is None:
-                    first_push_t = time.perf_counter()
-                f32 = pcm16_bytes_to_f32(bytes(utterance_pcm))
-                utterance_pcm.clear()
-                if pink is not None:
-                    f32 = pink.apply_if_silent(f32)
-                in_speech = True
-                mux_speech = True
-                lib.push_phrase(ctx, sess, f32, sample_rate=sample_rate, at_frame=-1)
-                st_now = lib.stats(sess)
-                while st_now.get("next_frame", 0) < st_now.get("speech_end", 0):
-                    step_one_block()
-                    st_now = lib.stats(sess)
-                in_speech = False
-                mux_speech = False
 
             for raw_chunk in iter_pcm_chunks(args, sample_rate=sample_rate):
                 if _time_limit_hit():
@@ -3630,22 +3575,40 @@ def main():
                 while len(pcm_accum) >= phrase_bytes_target:
                     piece = bytes(pcm_accum[:phrase_bytes_target])
                     del pcm_accum[:phrase_bytes_target]
+                    if first_push_t is None:
+                        first_push_t = time.perf_counter()
                     if pcm16_rms_dbfs(piece) < args.silence_dbfs:
-                        if first_push_t is None:
-                            first_push_t = time.perf_counter()
-                        push_file_utterance()
+                        mux_speech = False
                         step_one_block()
                     else:
-                        utterance_pcm.extend(piece)
+                        f32 = pcm16_bytes_to_f32(piece)
+                        if pink is not None:
+                            f32 = pink.apply_if_silent(f32)
+                        mux_speech = True
+                        lib.push_phrase(ctx, sess, f32, sample_rate=sample_rate, at_frame=-1)
+                        st = lib.stats(sess)
+                        while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+                            step_one_block()
+                            st = lib.stats(sess)
 
             if len(pcm_accum) >= 2:
                 tail = bytes(pcm_accum)
                 pcm_accum.clear()
-                if pcm16_rms_dbfs(tail) < args.silence_dbfs:
-                    push_file_utterance()
-                else:
-                    utterance_pcm.extend(tail)
-            push_file_utterance()
+                if pcm16_rms_dbfs(tail) >= args.silence_dbfs:
+                    f32 = pcm16_bytes_to_f32(tail)
+                    if pink is not None:
+                        f32 = pink.apply_if_silent(f32)
+                    mux_speech = True
+                    if first_push_t is None:
+                        first_push_t = time.perf_counter()
+                    lib.push_phrase(ctx, sess, f32, sample_rate=sample_rate, at_frame=-1)
+
+            mux_speech = True
+            st = lib.stats(sess)
+            while st.get("next_frame", 0) < st.get("speech_end", 0):
+                step_one_block()
+                st = lib.stats(sess)
+            mux_speech = False
 
         # Drain overlapped decoder queue cleanly
         if not _time_limit_hit():

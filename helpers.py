@@ -656,18 +656,17 @@ class _AvatarTcpPacer:
             last_caption = None
             try:
                 while not self.stop_event.is_set():
+                    now = time.perf_counter()
+                    wait = next_tick - now
+                    if wait > 0:
+                        if wait > 0.003: time.sleep(wait - 0.002)
+                        while time.perf_counter() < next_tick: pass
+                    elif wait < -0.25:
+                        next_tick = time.perf_counter()
+                    next_tick += AVATAR_CHUNK_DT
                     if self.queue:
                         payload, caption = self.queue.popleft()
-                        next_tick = time.perf_counter()
                     else:
-                        now = time.perf_counter()
-                        wait = next_tick - now
-                        if wait > 0:
-                            if wait > 0.003: time.sleep(wait - 0.002)
-                            while time.perf_counter() < next_tick: pass
-                        elif wait < -0.25:
-                            next_tick = time.perf_counter()
-                        next_tick += AVATAR_CHUNK_DT
                         payload, caption = AVATAR_ZERO_CHUNK, ''
                     if self.captions is not None and caption != last_caption:
                         last_caption = caption
@@ -707,39 +706,6 @@ def _init_pokka(max_ref_seconds=5.0):
     voice = tts.encode_voice(str(ref), max_seconds=seconds)
     return tts, voice
 
-def _collapse_internal_silence(samples, sample_rate, min_s=0.12, keep_s=0.04, thresh_dbfs=-45.0):
-    import numpy as np
-    wav = np.asarray(samples, dtype=np.float32).reshape(-1)
-    hop = max(1, int(round(float(sample_rate) * 0.010)))
-    win = max(hop, int(round(float(sample_rate) * 0.025)))
-    if wav.size < win:
-        return wav
-    thr = 10.0 ** (float(thresh_dbfs) / 20.0)
-    n = 1 + max(0, (wav.size - win) // hop)
-    silent = np.empty(n, dtype=bool)
-    for i in range(n):
-        sl = wav[i * hop:i * hop + win]
-        silent[i] = float(np.sqrt(np.mean(np.square(sl)))) < thr
-    keep = max(1, int(round(float(keep_s) * float(sample_rate))))
-    min_samples = max(keep + 1, int(round(float(min_s) * float(sample_rate))))
-    pieces = []
-    cursor = 0
-    start = None
-    for i, flag in enumerate(silent):
-        if flag and start is None:
-            start = i
-        elif (not flag) and start is not None:
-            a = start * hop
-            b = min(wav.size, i * hop + win)
-            if a > 0 and b < wav.size and (b - a) >= min_samples:
-                pieces.append(wav[cursor:a])
-                mid = a + max(0, ((b - a) - keep) // 2)
-                pieces.append(wav[mid:mid + keep])
-                cursor = b
-            start = None
-    pieces.append(wav[cursor:])
-    return np.concatenate(pieces).astype(np.float32, copy=False)
-
 def _stream_gain_16k(wav):
     import numpy as np
     if wav.size == 0: return wav
@@ -760,6 +726,7 @@ def _resolve_pokka_lang(lang='en', variety=None):
     return code, var
 
 def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None, preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS, lang='en', variety=None):
+    """Stream Pokka Q8 24 kHz live chunks through stateful soxr (24->16 kHz) straight into the 20 ms TCP queue."""
     import numpy as np, soxr
     resampler = soxr.ResampleStream(24000, 16000, 1, dtype='float32')
     label = text if caption is None else caption
@@ -793,16 +760,13 @@ def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None
             emitted += len(chunks)
 
     eff_lang, eff_variety = _resolve_pokka_lang(lang, variety)
-    parts = []
     for pcm in tts.stream(text, lang=eff_lang, voice=voice, variety=eff_variety, pause_seconds=0, paragraph_pause_seconds=0):
         if abort is not None and abort.is_set(): return emitted
         arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-        if arr.size: parts.append(arr)
+        if not arr.size: continue
+        out = resampler.resample_chunk(arr, last=False)
+        if out.size: push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
     if abort is not None and abort.is_set(): return emitted
-    if not parts: raise RuntimeError(f'Pokka produced 0 samples for {text!r}')
-    collapsed = _collapse_internal_silence(np.concatenate(parts), 24000)
-    out = resampler.resample_chunk(collapsed, last=False)
-    if out.size: push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
     flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
     if flushed.size: push_16k(np.asarray(flushed, dtype=np.float32).reshape(-1))
     if tail.size:
@@ -817,15 +781,11 @@ def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None
         queue_out.extend(pending)
         emitted += len(pending)
         pending.clear()
+    if emitted == 0: raise RuntimeError(f'Pokka produced 0 samples for {text!r}')
     return emitted
 
 def _sentences(text):
     return [part for part in re.split(r'(?<=[.!?])\s+', text.strip()) if part]
-
-def _synth_chunks(tts, voice, text, caption, preroll_chunks, lang, variety, abort=None):
-    ready = collections.deque()
-    _pokka_stream_to_queue(tts, voice, text, ready, caption=caption, abort=abort, preroll_chunks=preroll_chunks, lang=lang, variety=variety)
-    return ready
 
 def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None, time_limit=0.0):
     """Stream text through Pokka Q8 to the Avatar TCP server without starting Trident."""
@@ -867,21 +827,11 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
         if not pacer.connected.wait(3.0):
             raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable') from pacer.failed
         chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(AVATAR_CONSUMED_DELAY_CHUNKS))
-        ready = [_synth_chunks(tts, voice, units[0][0], units[0][0], AVATAR_STREAM_PREROLL_CHUNKS, lang, variety, abort=expired)]
-        if expired.is_set(): return
-        if len(units) > 1:
-            ready.append(_synth_chunks(tts, voice, units[1][0], units[1][0], 0, lang, variety, abort=expired))
-        if expired.is_set(): return
-        for index, chunks in enumerate(ready):
-            chunk_queue.extend(chunks)
-            pause_s = units[index][1]
-            if pause_s > 0:
-                gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
-                chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
-        for index in range(2, len(units)):
+        for index, (text, pause_s) in enumerate(units):
             if expired.is_set(): break
-            chunk_queue.extend(_synth_chunks(tts, voice, units[index][0], units[index][0], 0, lang, variety, abort=expired))
-            pause_s = units[index][1]
+            _pokka_stream_to_queue(tts, voice, text, chunk_queue, caption=text, abort=expired,
+                                   preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS if index == 0 else 0,
+                                   lang=lang, variety=variety)
             if pause_s > 0:
                 gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
                 chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
