@@ -2,9 +2,11 @@
 """Synthesize speech on this NVIDIA computer and feed it live into the avatar model.
 
 Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
-it is produced. A pygame presenter shows the original RGB frames. Live audio is
-not sent to the speakers. The same frames and PCM are muxed to one MP4. No TCP server, no HTTP
-viewer, no browser. The live server stays in avatar_live_stream.py.
+it is produced. A pygame presenter shows the original RGB frames. After audio enters the
+avatar model, that audio journey ends: it is not played to the speakers and it
+is not muxed into the watched MP4. The smoke output is avatar video only. No
+TCP server, no HTTP viewer, no browser. The live server stays in
+avatar_live_stream.py.
 """
 import argparse
 import array
@@ -352,10 +354,6 @@ class LivePlayback:
         with self._lock:
             self._frames.append(rgb)
 
-    def play_pcm(self, piece):
-        if self._error is not None:
-            raise RuntimeError(self._error)
-
     def _present(self):
         import pygame
 
@@ -454,7 +452,6 @@ def main():
     pokka_backend = None
     final_stats = {}
     ff_rc = None
-    mux_rc = None
     lib = None
     ctx = None
     sess = None
@@ -584,7 +581,6 @@ def main():
                 while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
                     step_one_block()
                     st = lib.stats(sess)
-            live.play_pcm(piece)
             chunks_csv.write(
                 f"{chunk_index},{time.time():.6f},{sample_offset},{rms:.3f},{int(silent)},{start_frame}\n"
             )
@@ -694,33 +690,7 @@ def main():
         raise RuntimeError(f"ffmpeg video encode failed with exit {ff_rc}")
     if not os.path.isfile(video_path):
         raise RuntimeError(f"video MP4 was not written: {video_path}")
-    if not os.path.isfile(pcm_path):
-        raise RuntimeError(f"PCM was not written: {pcm_path}")
-
-    mux_cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", video_path,
-        "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", pcm_path,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "96k", "-ar", "48000", "-ac", "1",
-        "-shortest",
-        out_path,
-    ]
-    mux = subprocess.run(mux_cmd, **_NO_WINDOW)
-    mux_rc = mux.returncode
-    if mux_rc != 0:
-        write_run_log(
-            run_log_path,
-            {
-                "text_length": len(text),
-                "audio_duration_s": round((pcm_bytes // 2) / float(SAMPLE_RATE), 3),
-                "frames": frame_count,
-                "failed": True,
-                "error": f"ffmpeg mux failed with exit {mux_rc}",
-            },
-        )
-        raise RuntimeError(f"ffmpeg mux failed with exit {mux_rc}")
+    shutil.copyfile(video_path, out_path)
     if not os.path.isfile(out_path):
         raise RuntimeError(f"MP4 was not written: {out_path}")
 
