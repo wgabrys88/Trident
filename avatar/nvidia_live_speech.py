@@ -2,13 +2,14 @@
 """Synthesize speech on this NVIDIA computer and feed it live into the avatar model.
 
 Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
-it is produced. Each original RGB frame is piped to ffplay, the matching 16 kHz
-audio is played to the Windows default playback device after those frames are
-handed to the display, and the same frames and PCM are muxed to one MP4. No TCP
-server, no HTTP viewer, no browser. The live server stays in avatar_live_stream.py.
+it is produced. A pygame presenter shows the original RGB frames on one media
+clock and plays the matching 16 kHz audio to the Windows default playback
+device. The same frames and PCM are muxed to one MP4. No TCP server, no HTTP
+viewer, no browser. The live server stays in avatar_live_stream.py.
 """
 import argparse
 import array
+import collections
 import ctypes
 import glob
 import hashlib
@@ -336,21 +337,19 @@ class LivePlayback:
     def __init__(self, width, height, fps):
         import sounddevice as sd
 
+        if SAMPLE_RATE % fps:
+            raise RuntimeError(f"sample rate {SAMPLE_RATE} is not divisible by fps {fps}")
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = int(fps)
+        self.samples_per_frame = SAMPLE_RATE // self.fps
+        self.bytes_per_frame = self.samples_per_frame * 2
         self._lock = threading.Lock()
-        self._pcm = bytearray()
-        self.ffplay = subprocess.Popen(
-            [
-                "ffplay", "-hide_banner", "-loglevel", "error", "-autoexit",
-                "-fflags", "nobuffer", "-flags", "low_delay",
-                "-probesize", "32", "-analyzeduration", "0",
-                "-f", "rawvideo", "-pixel_format", "rgb24",
-                "-video_size", f"{width}x{height}", "-framerate", str(fps),
-                "-sync", "video", "-an",
-                "-window_title", "nvidia-live-speech",
-                "-i", "pipe:0",
-            ],
-            stdin=subprocess.PIPE,
-        )
+        self._frames = collections.deque()
+        self._pcm_in = bytearray()
+        self._pcm_out = bytearray()
+        self._stop = threading.Event()
+        self._error = None
         self.stream = sd.RawOutputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
@@ -358,41 +357,80 @@ class LivePlayback:
             callback=self._on_audio,
         )
         self.stream.start()
+        self._thread = threading.Thread(target=self._present, name="nvidia-live-speech", daemon=True)
+        self._thread.start()
 
     def _on_audio(self, outdata, frames, time_info, status):
         need = frames * 2
         with self._lock:
-            take = bytes(self._pcm[:need])
-            del self._pcm[:need]
+            take = bytes(self._pcm_out[:need])
+            del self._pcm_out[:need]
         if len(take) < need:
             take += b"\x00" * (need - len(take))
         outdata[:] = take
 
     def show_frame(self, rgb):
-        self.ffplay.stdin.write(rgb)
+        if self._error is not None:
+            raise RuntimeError(self._error)
+        with self._lock:
+            self._frames.append(rgb)
 
     def play_pcm(self, piece):
+        if self._error is not None:
+            raise RuntimeError(self._error)
         with self._lock:
-            self._pcm.extend(piece)
+            self._pcm_in.extend(piece)
+
+    def _present(self):
+        import pygame
+
+        try:
+            pygame.init()
+            screen = pygame.display.set_mode((self.width, self.height))
+            pygame.display.set_caption("nvidia-live-speech")
+            clock = pygame.time.Clock()
+            last = None
+            while not self._stop.is_set():
+                pygame.event.pump()
+                frame = None
+                audio = None
+                with self._lock:
+                    if self._frames and len(self._pcm_in) >= self.bytes_per_frame:
+                        frame = self._frames.popleft()
+                        audio = bytes(self._pcm_in[: self.bytes_per_frame])
+                        del self._pcm_in[: self.bytes_per_frame]
+                        self._pcm_out.extend(audio)
+                if frame is not None:
+                    last = frame
+                if last is not None:
+                    screen.blit(pygame.image.frombuffer(last, (self.width, self.height), "RGB"), (0, 0))
+                    pygame.display.flip()
+                clock.tick(self.fps)
+            pygame.quit()
+        except Exception as exc:
+            self._error = f"{type(exc).__name__}: {exc}"
 
     def drain(self):
         while True:
+            if self._error is not None:
+                raise RuntimeError(self._error)
             with self._lock:
-                left = len(self._pcm)
-            if left == 0:
+                frames_left = len(self._frames)
+                pcm_in_left = len(self._pcm_in)
+                pcm_out_left = len(self._pcm_out)
+            if frames_left == 0 and pcm_in_left == 0 and pcm_out_left == 0:
                 break
             time.sleep(0.005)
         time.sleep(float(self.stream.latency))
 
     def close(self):
         self.drain()
+        self._stop.set()
+        self._thread.join()
         self.stream.stop()
         self.stream.close()
-        if self.ffplay.stdin:
-            self.ffplay.stdin.close()
-        ffplay_rc = self.ffplay.wait()
-        if ffplay_rc != 0:
-            raise RuntimeError(f"ffplay exited with {ffplay_rc}")
+        if self._error is not None:
+            raise RuntimeError(self._error)
 
 
 def write_run_log(path, payload):
