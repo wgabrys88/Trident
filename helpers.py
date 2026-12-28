@@ -16,11 +16,6 @@ from ctypes import wintypes as W
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-_AVATAR_DIR = ROOT / 'avatar'
-if str(_AVATAR_DIR) not in sys.path:
-    sys.path.insert(0, str(_AVATAR_DIR))
-from run_log import RUN
-from laptop_receive import LaptopReceiveLogger
 
 def _need_venv():
     env = ROOT / '.venv'
@@ -28,6 +23,15 @@ def _need_venv():
     if not python.is_file(): raise SystemExit('Run python -B setup_trident.py first.')
     if Path(sys.prefix).resolve() != env.resolve():
         raise SystemExit(subprocess.call([str(python), *sys.orig_argv[1:]]))
+
+if __name__ == '__main__':
+    _need_venv()
+
+_AVATAR_DIR = ROOT / 'avatar'
+if str(_AVATAR_DIR) not in sys.path:
+    sys.path.insert(0, str(_AVATAR_DIR))
+from run_log import RUN
+from laptop_receive import LaptopReceiveLogger
 
 KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
             pageup=0x21, pagedown=0x22, left=0x25, up=0x26, right=0x27, down=0x28, **{f'f{number}': 0x6F + number for number in range(1, 13)})
@@ -1255,5 +1259,4 @@ def _cli():
            max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
 
 if __name__ == '__main__':
-    _need_venv()
     _cli()
