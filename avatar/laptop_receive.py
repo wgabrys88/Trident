@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.request
 
-from run_log import RUN
+from run_log import RUN, log
 
 LAPTOP_VIEWER_HOST = "127.0.0.1"
 LAPTOP_VIEWER_PORT = 8080
@@ -252,6 +252,8 @@ class LaptopReceiveLogger:
         self.video_track_id = None
         self.audio_track_id = None
         self.failed = None
+        self.last_fragment_unix = None
+        self._logged_first_fragment = False
         self._lock = threading.Lock()
         self._viewers = set()
         self._stop = threading.Event()
@@ -262,6 +264,12 @@ class LaptopReceiveLogger:
         self._http_thread = None
 
     def start(self):
+        log(
+            f"Laptop receive pulling {self.upstream}/stream.mp4",
+            tag="RECV",
+            event="receive_start",
+            data={"upstream": self.upstream, "viewer_port": self.viewer_port},
+        )
         self._thread = threading.Thread(target=self._run, name="LaptopReceive", daemon=True)
         self._thread.start()
         if not self._ready.wait(10.0):
@@ -273,9 +281,16 @@ class LaptopReceiveLogger:
         self._httpd = http.server.ThreadingHTTPServer((LAPTOP_VIEWER_HOST, self.viewer_port), self._handler())
         self._http_thread = threading.Thread(target=self._httpd.serve_forever, name="LaptopViewer", daemon=True)
         self._http_thread.start()
+        log(
+            f"Laptop viewer http://{LAPTOP_VIEWER_HOST}:{self.viewer_port}/",
+            tag="RECV",
+            event="receive_viewer_ready",
+            data={"viewer": f"http://{LAPTOP_VIEWER_HOST}:{self.viewer_port}/"},
+        )
         print(f"Laptop viewer http://{LAPTOP_VIEWER_HOST}:{self.viewer_port}/", flush=True)
 
     def stop(self):
+        log("Laptop receive stopping", tag="RECV", event="receive_stop")
         self._stop.set()
         resp = self._resp
         if resp is not None:
@@ -376,7 +391,25 @@ class LaptopReceiveLogger:
                 self.init_packet = packet
             elif kind == "fragment":
                 self.latest_fragment = packet
+                self.last_fragment_unix = unix
             viewers = list(self._viewers)
+            first_fragment = kind == "fragment" and not self._logged_first_fragment
+            if first_fragment:
+                self._logged_first_fragment = True
+        if kind == "init":
+            log(
+                "Laptop receive init packet",
+                tag="RECV",
+                event="receive_init",
+                data={"unix": unix, "bytes": len(packet)},
+            )
+        elif first_fragment:
+            log(
+                f"Laptop receive first fragment media_time_s={media_time_s}",
+                tag="RECV",
+                event="receive_first_fragment",
+                data={"unix": unix, "media_time_s": media_time_s, "bytes": len(packet)},
+            )
         if kind == "fragment":
             for viewer in viewers:
                 viewer.push(packet)
@@ -389,6 +422,12 @@ class LaptopReceiveLogger:
         try:
             self._resp = urllib.request.urlopen(self.upstream + "/stream.mp4", timeout=5.0)
             self.codecs = self._resp.headers.get("X-Avatar-Codecs")
+            log(
+                f"Laptop receive stream opened codecs={self.codecs}",
+                tag="RECV",
+                event="receive_stream_open",
+                data={"codecs": self.codecs},
+            )
             if not self.codecs:
                 raise RuntimeError("NVIDIA /stream.mp4 is missing X-Avatar-Codecs")
             while not self._stop.is_set():
@@ -427,6 +466,13 @@ class LaptopReceiveLogger:
         except Exception as error:
             if not self._stop.is_set():
                 self.failed = error
+                log(
+                    f"Laptop receive failed: {type(error).__name__}: {error}",
+                    level="ERROR",
+                    tag="RECV",
+                    event="receive_failed",
+                    data={"error": f"{type(error).__name__}: {error}"},
+                )
                 self._ready.set()
         finally:
             if self._resp is not None:

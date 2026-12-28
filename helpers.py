@@ -30,8 +30,8 @@ if __name__ == '__main__':
 _AVATAR_DIR = ROOT / 'avatar'
 if str(_AVATAR_DIR) not in sys.path:
     sys.path.insert(0, str(_AVATAR_DIR))
-from run_log import RUN
-from laptop_receive import LaptopReceiveLogger
+from run_log import LOGGER, RUN, log
+from laptop_receive import AVATAR_HTTP_PORT, LaptopReceiveLogger
 
 KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
             pageup=0x21, pagedown=0x22, left=0x25, up=0x26, right=0x27, down=0x28, **{f'f{number}': 0x6F + number for number in range(1, 13)})
@@ -502,7 +502,9 @@ class _CaptionClient:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
     def post(self, text):
-        if self.url: self._q.put(text)
+        if self.url:
+            log(f'Caption post {text!r}', tag='CAPTION', event='caption_post', data={'text': text, 'url': self.url})
+            self._q.put(text)
     def _send_once(self, text):
         body = json.dumps({'text': text}).encode('utf-8')
         req = urllib.request.Request(self.url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
@@ -525,7 +527,13 @@ _RECEIVER = None
 
 def _start_laptop_run_log(host):
     global _RECEIVER
-    RUN.start(log_dir=str(ROOT / 'avatar' / 'logs'), role='laptop-helpers')
+    LOGGER.init(log_dir=str(ROOT / 'avatar' / 'logs'), role='laptop-helpers')
+    log(
+        f'helpers argv {sys.argv}',
+        tag='STARTUP',
+        event='startup_argv',
+        data={'argv': list(sys.argv), 'pid': os.getpid(), 'host': host},
+    )
     RUN.start_media(sample_rate=16000)
     _RECEIVER = LaptopReceiveLogger(host)
     try:
@@ -539,7 +547,62 @@ def _stop_laptop_run_log():
     if _RECEIVER is not None:
         _RECEIVER.stop()
         _RECEIVER = None
-    RUN.close()
+    LOGGER.close()
+
+def _read_nvidia_health(host):
+    url = f'http://{host}:{AVATAR_HTTP_PORT}/health'
+    with urllib.request.urlopen(url, timeout=5.0) as resp:
+        return json.load(resp)
+
+def _wait_for_nvidia_drain(host, expired):
+    log(
+        f'Laptop send queue empty; waiting for NVIDIA stream drain from {host}',
+        tag='DRAIN',
+        event='receive_drain_wait',
+        data={'host': host},
+    )
+    saw_speech = False
+    while not expired.is_set():
+        health = _read_nvidia_health(host)
+        pacer = health['pacer']
+        in_speech = bool(pacer['in_speech'])
+        audio_q = int(pacer['audio_queue_depth'])
+        speech_blocks = int(pacer['speech_blocks_emitted'])
+        if in_speech or speech_blocks > 0:
+            if not saw_speech:
+                log(
+                    f'NVIDIA speech playback observed in_speech={in_speech} audio_q={audio_q} speech_blocks={speech_blocks}',
+                    tag='DRAIN',
+                    event='receive_drain_speech',
+                    data={'in_speech': in_speech, 'audio_q': audio_q, 'speech_blocks': speech_blocks},
+                )
+            saw_speech = True
+        if saw_speech and not in_speech:
+            break
+        time.sleep(0.05)
+    if expired.is_set():
+        log('NVIDIA drain wait stopped by time limit', tag='DRAIN', event='receive_drain_expired')
+        return
+    drain_unix = time.time()
+    log(
+        'NVIDIA pacer drained; waiting for in-flight receive fragment',
+        tag='DRAIN',
+        event='receive_drain_pacer_idle',
+        data={'drain_unix': drain_unix},
+    )
+    while not expired.is_set():
+        if _RECEIVER.failed is not None:
+            raise ConnectionError('NVIDIA viewer stream failed during drain') from _RECEIVER.failed
+        last_unix = _RECEIVER.last_fragment_unix
+        if last_unix is not None and last_unix >= drain_unix:
+            log(
+                'Laptop receive caught the drained NVIDIA stream',
+                tag='DRAIN',
+                event='receive_drain_complete',
+                data={'drain_unix': drain_unix, 'last_fragment_unix': last_unix},
+            )
+            return
+        time.sleep(0.05)
 
 def _arm_speech_time_limit(seconds, on_expire):
     limit = float(seconds or 0.0)
@@ -822,7 +885,8 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
             gap = max(1, int(round(units[-1][1] / AVATAR_CHUNK_DT)))
             chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
         while chunk_queue and not expired.is_set(): time.sleep(0.05)
-        if not expired.is_set(): time.sleep(0.3)
+        if not expired.is_set():
+            _wait_for_nvidia_drain(target_host, expired)
     finally:
         cancel_limit.set()
         if pacer is not None: pacer.stop()
