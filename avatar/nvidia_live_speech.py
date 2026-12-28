@@ -6,8 +6,9 @@ it is produced. After audio enters the avatar model, that audio journey ends.
 Each raw RGB frame from the model goes straight to a plain Win32 window. GDI
 24-bit DIBs are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the
 model bytes with no channel swap. No pygame, no OpenCV, no ffplay, no MP4, no
-frame log, no conversion, no wait, and no display buffer. No TCP server, no HTTP
-viewer, no browser. The live server stays in avatar_live_stream.py.
+pixel log, no conversion, no wait, and no display buffer. Timing logs record
+which function and line take time from model frame to window. No TCP server, no
+HTTP viewer, no browser. The live server stays in avatar_live_stream.py.
 """
 import argparse
 import array
@@ -15,6 +16,7 @@ import ctypes
 from ctypes import wintypes
 import glob
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -323,6 +325,44 @@ def parse_args():
     return parser.parse_args()
 
 
+def caller_line():
+    return inspect.currentframe().f_back.f_lineno
+
+
+class PathLog:
+    def __init__(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.path = path
+        self.handle = open(path, "w", encoding="utf-8", newline="")
+        self.handle.write("unix,frame,func,line,event,ms,ready,n_frames,gap_ms\n")
+        self.frame = -1
+        self.last_present = None
+
+    def write(self, func, line, event, ms, ready="", n_frames="", gap_ms=""):
+        self.handle.write(
+            f"{time.time():.6f},{self.frame},{func},{line},{event},{ms:.3f},{ready},{n_frames},{gap_ms}\n"
+        )
+
+    def span(self, func, line, event, t0, ready="", n_frames="", gap_ms=""):
+        ms = (time.perf_counter() - t0) * 1000.0
+        self.write(func, line, event, ms, ready, n_frames, gap_ms)
+        return ms
+
+    def mark_present(self):
+        now = time.perf_counter()
+        gap_ms = ""
+        if self.last_present is not None:
+            gap_ms = f"{(now - self.last_present) * 1000.0:.3f}"
+        self.last_present = now
+        return gap_ms
+
+    def flush(self):
+        self.handle.flush()
+
+    def close(self):
+        self.handle.close()
+
+
 def load_text(args):
     if args.say is not None:
         text = str(args.say).strip()
@@ -414,9 +454,10 @@ class MSG(ctypes.Structure):
 
 
 class LiveScreen:
-    def __init__(self, width, height):
+    def __init__(self, width, height, path_log):
         self.width = int(width)
         self.height = int(height)
+        self.path_log = path_log
         self.closed = False
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -547,20 +588,36 @@ class LiveScreen:
         return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _pump(self):
+        t0 = time.perf_counter()
         msg = MSG()
+        n_msg = 0
         while self.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+            n_msg += 1
             if msg.message == WM_QUIT:
                 self.closed = True
                 break
+            t_tr = time.perf_counter()
             self.user32.TranslateMessage(ctypes.byref(msg))
+            self.path_log.span("_pump", caller_line(), "TranslateMessage", t_tr)
+            t_di = time.perf_counter()
             self.user32.DispatchMessageW(ctypes.byref(msg))
+            self.path_log.span("_pump", caller_line(), "DispatchMessageW", t_di)
+        self.path_log.span("_pump", caller_line(), "PeekMessage_loop", t0, n_frames=n_msg)
         if self.closed:
             raise RuntimeError("live window closed")
 
     def show_rgb(self, rgb_ptr):
+        t_pump = time.perf_counter()
         self._pump()
+        self.path_log.span("show_rgb", caller_line(), "_pump", t_pump)
+        t_draw = time.perf_counter()
         self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
+        self.path_log.span("show_rgb", caller_line(), "glDrawPixels", t_draw)
+        t_swap = time.perf_counter()
         self.gdi32.SwapBuffers(self.hdc)
+        self.path_log.span("show_rgb", caller_line(), "SwapBuffers", t_swap)
+        gap_ms = self.path_log.mark_present()
+        self.path_log.write("show_rgb", caller_line(), "present_gap", 0.0, gap_ms=gap_ms)
 
     def close(self):
         if getattr(self, "glrc", None):
@@ -603,6 +660,8 @@ def main():
     lib = None
     ctx = None
     sess = None
+    path_log = None
+    timing_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "frame_to_window_timing.csv")
 
     def check_deadline():
         if time.time() >= deadline:
@@ -635,23 +694,34 @@ def main():
         sess = lib.open_session(ctx, portrait, session_opts)
         pull_cap = block_frames * 2
         pull_buf = (ctypes.c_uint8 * (pull_cap * frame_bytes))()
-        live = LiveScreen(width, height)
+        path_log = PathLog(timing_path)
+        live = LiveScreen(width, height, path_log)
 
         def pull_ready():
             nonlocal frame_count
             pulled = 0
             while True:
+                t_ready = time.perf_counter()
                 ready = lib.frames_ready(sess)
+                path_log.span("pull_ready", caller_line(), "frames_ready", t_ready, ready=ready)
                 if ready <= 0:
                     break
+                t_pull = time.perf_counter()
                 n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
+                path_log.span("pull_ready", caller_line(), "pull_frames", t_pull, ready=ready, n_frames=n)
                 if n <= 0:
                     break
+                t_addr = time.perf_counter()
                 base = ctypes.addressof(pull_buf)
+                path_log.span("pull_ready", caller_line(), "addressof", t_addr, n_frames=n)
                 for i in range(n):
+                    path_log.frame = frame_count
+                    t_show = time.perf_counter()
                     live.show_rgb(base + i * frame_bytes)
+                    path_log.span("pull_ready", caller_line(), "show_rgb", t_show)
                     frame_count += 1
                 pulled += n
+            path_log.flush()
             return pulled
 
         def step_one_block():
@@ -659,7 +729,9 @@ def main():
             while True:
                 check_deadline()
                 pull_ready()
+                t_step = time.perf_counter()
                 rc = lib.step(ctx, sess)
+                path_log.span("step_one_block", caller_line(), "avatarforcing_session_step", t_step)
                 if rc == AVATARFORCING_LIVE_QUEUE_FULL:
                     pull_ready()
                     continue
@@ -683,10 +755,14 @@ def main():
                 speech_chunks += 1
                 f32 = pcm16_bytes_to_f32(piece)
                 lib.push_phrase(ctx, sess, f32, SAMPLE_RATE, -1)
+                t_stats = time.perf_counter()
                 st = lib.stats(sess)
+                path_log.span("feed_phrase", caller_line(), "stats", t_stats)
                 while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
                     step_one_block()
+                    t_stats = time.perf_counter()
                     st = lib.stats(sess)
+                    path_log.span("feed_phrase", caller_line(), "stats", t_stats)
             if (speech_chunks + silent_chunks) % 25 == 0:
                 print(
                     f"chunk {speech_chunks + silent_chunks} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks}",
@@ -752,6 +828,8 @@ def main():
     finally:
         if live is not None:
             live.close()
+        if path_log is not None:
+            path_log.close()
         if sess is not None and lib is not None:
             lib.lib.avatarforcing_session_close(sess)
         if ctx is not None and lib is not None:
@@ -767,6 +845,7 @@ def main():
         "text_length": len(text),
         "elapsed_s": round(run_end - run_start, 3),
         "pokka_backend": pokka_backend,
+        "timing_log": timing_path,
     }, indent=2))
 
 
