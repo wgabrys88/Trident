@@ -77,7 +77,7 @@ When no speech is arriving, the server steps AvatarForcing native idle. Frames t
 
 The HTTP pacer emits one 400 ms fMP4 block every 400 ms on a monotonic clock. Native idle and speech frames are spaced across each block so the viewer stays at 25 fps when the GPU is slower than real time. Live TCP audio is queued and played with those blocks. If no new model frame is ready, the pacer holds the last frame for that block.
 
-Open the viewer at `http://<nvidia-lan-ip>:8080/`. Check `http://<nvidia-lan-ip>:8080/health`.
+On the laptop, open the viewer at `http://127.0.0.1:8080/` while `helpers.py` is running. That laptop viewer logs each received fMP4 packet, then the audio and video track packets, before Chrome displays them. Check the NVIDIA server at `http://<nvidia-lan-ip>:8080/health`.
 
 Each live server run writes `avatar/logs/avatar_live_<run_id>/`. That directory holds arrived and played 16 kHz PCM flushed packet by packet, generated and played WebP frames, per-frame media time and Unix time, operational events, and `manifest.json`. WAV copies of the PCM streams are written on a clean close.
 
@@ -107,7 +107,7 @@ A life is:
 python -B main.py
 ```
 
-`helpers.py` synthesizes with Pokka Q8 (`from_pretrained()`, `temp=0.25`, `lang=en`, `variety=en-US`) and streams PCM to the avatar server. Each speech run writes the sent 16 kHz PCM flushed packet by packet, chunk timestamps, and `manifest.json` under `avatar/logs/helpers_<run_id>/`. A WAV copy is written on a clean close. `encode_voice` uses 5.0 s of `reference.wav`, or the full clip when `--max-ref-seconds <= 0`. Live `say_stream()` uses preroll 30 on the first phrase and 0 after that. Standalone `--say` synthesizes the first sentence, then the next sentence, before sending, so the TCP clock stays filled. Hearing uses WASAPI, Silero, and Parakeet. Captions go to `http://<avatar-host>:8080/caption` unless `TRIDENT_AVATAR_CAPTION_URL` is set.
+`helpers.py` synthesizes with Pokka Q8 (`from_pretrained()`, `temp=0.25`, `lang=en`, `variety=en-US`) and streams PCM to the avatar server. Each speech run writes the sent 16 kHz PCM flushed packet by packet, the received fMP4 stream packets, the split audio and video track packets, chunk timestamps, and `manifest.json` under `avatar/logs/helpers_<run_id>/`. Receive files are flushed as packets arrive, so a hang still leaves them. A WAV copy of the sent PCM is written on a clean close. `encode_voice` uses 5.0 s of `reference.wav`, or the full clip when `--max-ref-seconds <= 0`. Live `say_stream()` uses preroll 30 on the first phrase and 0 after that. Standalone `--say` synthesizes the first sentence, then the next sentence, before sending, so the TCP clock stays filled. Hearing uses WASAPI, Silero, and Parakeet. Captions go to `http://<avatar-host>:8080/caption` unless `TRIDENT_AVATAR_CAPTION_URL` is set.
 
 `helpers.py` defaults the avatar host from `TRIDENT_AVATAR_HOST` and the port from `TRIDENT_AVATAR_PORT`. Point those at the NVIDIA computer's LAN address.
 
@@ -124,6 +124,7 @@ A life also needs `reference.wav`, `.env`, and Cursor's command-line agent. Star
 | `helpers.py` | Pokka Q8 voice stack, hearing, TCP sender, captions. Independently runnable after setup |
 | `avatar/avatar_live_stream.py` | NVIDIA avatar server |
 | `avatar/run_log.py` | Live-run media logger used by the avatar server and helpers.py |
+| `avatar/laptop_receive.py` | Laptop receive logger and viewer for the NVIDIA fMP4 stream |
 | `avatar/pokka_tcp_sender.py` | Archive standalone sender |
 | `avatar/ebw-requirements-lock.txt` | Archive laptop package lock |
 | `README.md` | This file |

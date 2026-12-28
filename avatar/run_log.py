@@ -7,12 +7,13 @@ A run writes the streams the measurement tools consume:
   - every generated frame as WebP, in order
   - every played frame as WebP, in order
   - per-frame media time and Unix time
+  - laptop sent PCM, plus received fMP4, audio, and video packets with timestamps
   - a manifest that names those files
 
-PCM and WebP files are the records that survive a hang or kill. WAV is not
-the only audio record. Operational text events go into the same run directory.
-This module is the logging path for the NVIDIA avatar server and for helpers.py
-on the laptop.
+PCM, WebP, and laptop receive packets are the records that survive a hang or
+kill. WAV is not the only audio record. Operational text events go into the
+same run directory. This module is the logging path for the NVIDIA avatar
+server and for helpers.py on the laptop.
 """
 import csv
 import datetime
@@ -92,26 +93,41 @@ class RunLog:
         self._arrived_pcm = None
         self._played_pcm = None
         self._sent_pcm = None
+        self._recv_mp4 = None
+        self._recv_audio = None
+        self._recv_video = None
         self._generated_dir = None
         self._played_dir = None
         self._arrived_csv = None
         self._played_csv = None
         self._sent_csv = None
+        self._recv_csv = None
+        self._recv_audio_csv = None
+        self._recv_video_csv = None
         self._generated_csv = None
         self._played_frames_csv = None
         self._arrived_csv_writer = None
         self._played_csv_writer = None
         self._sent_csv_writer = None
+        self._recv_csv_writer = None
+        self._recv_audio_csv_writer = None
+        self._recv_video_csv_writer = None
         self._generated_csv_writer = None
         self._played_frames_csv_writer = None
         self._arrived_samples = 0
         self._played_samples = 0
         self._sent_samples = 0
+        self._recv_bytes = 0
+        self._recv_audio_bytes = 0
+        self._recv_video_bytes = 0
         self._generated_frames = 0
         self._played_frames = 0
         self._arrived_chunks = 0
         self._played_chunks = 0
         self._sent_chunks = 0
+        self._recv_packets = 0
+        self._recv_audio_packets = 0
+        self._recv_video_packets = 0
         self.files = {}
 
     def start(self, log_dir=None, role="nvidia-avatar"):
@@ -164,6 +180,12 @@ class RunLog:
                     "sent_pcm": "sent.s16le",
                     "sent_wav": "sent.wav",
                     "sent_index": "sent.csv",
+                    "recv_mp4": "recv.mp4",
+                    "recv_index": "recv.csv",
+                    "recv_audio": "recv_audio.bin",
+                    "recv_audio_index": "recv_audio.csv",
+                    "recv_video": "recv_video.bin",
+                    "recv_video_index": "recv_video.csv",
                 })
                 self._sent_pcm = open(os.path.join(self.run_dir, "sent.s16le"), "wb")
                 self._sent_csv = open(os.path.join(self.run_dir, "sent.csv"), "w", encoding="utf-8", newline="")
@@ -172,6 +194,23 @@ class RunLog:
                     ["index", "unix", "sample_offset", "sample_count", "media_time_s"]
                 )
                 self._sent_csv.flush()
+                self._recv_mp4 = open(os.path.join(self.run_dir, "recv.mp4"), "wb")
+                self._recv_audio = open(os.path.join(self.run_dir, "recv_audio.bin"), "wb")
+                self._recv_video = open(os.path.join(self.run_dir, "recv_video.bin"), "wb")
+                self._recv_csv = open(os.path.join(self.run_dir, "recv.csv"), "w", encoding="utf-8", newline="")
+                self._recv_audio_csv = open(os.path.join(self.run_dir, "recv_audio.csv"), "w", encoding="utf-8", newline="")
+                self._recv_video_csv = open(os.path.join(self.run_dir, "recv_video.csv"), "w", encoding="utf-8", newline="")
+                self._recv_csv_writer = csv.writer(self._recv_csv)
+                self._recv_audio_csv_writer = csv.writer(self._recv_audio_csv)
+                self._recv_video_csv_writer = csv.writer(self._recv_video_csv)
+                recv_header = ["index", "unix", "byte_offset", "byte_count", "kind", "media_time_s"]
+                track_header = ["index", "unix", "byte_offset", "byte_count", "media_time_s"]
+                self._recv_csv_writer.writerow(recv_header)
+                self._recv_audio_csv_writer.writerow(track_header)
+                self._recv_video_csv_writer.writerow(track_header)
+                self._recv_csv.flush()
+                self._recv_audio_csv.flush()
+                self._recv_video_csv.flush()
             else:
                 self.files.update({
                     "arrived_pcm": "arrived.s16le",
@@ -231,6 +270,48 @@ class RunLog:
 
     def write_sent(self, pcm_bytes, unix=None):
         self._enqueue(("sent", bytes(pcm_bytes), float(unix if unix is not None else time.time())))
+
+    def write_recv_packet(self, packet, kind, unix=None, media_time_s=None):
+        self._write_recv("packet", bytes(packet), kind, unix, media_time_s)
+
+    def write_recv_audio(self, packet, unix=None, media_time_s=None):
+        self._write_recv("audio", bytes(packet), "audio", unix, media_time_s)
+
+    def write_recv_video(self, packet, unix=None, media_time_s=None):
+        self._write_recv("video", bytes(packet), "video", unix, media_time_s)
+
+    def _write_recv(self, which, packet, kind, unix, media_time_s):
+        unix = float(unix if unix is not None else time.time())
+        media_txt = "" if media_time_s is None else f"{float(media_time_s):.6f}"
+        with self._lock:
+            if self.run_dir is None or not self._media_started or self._closed:
+                return
+            if which == "packet":
+                handle, csv_writer, csv_handle = self._recv_mp4, self._recv_csv_writer, self._recv_csv
+                offset = self._recv_bytes
+                index = self._recv_packets
+                self._recv_mp4.write(packet)
+                self._recv_bytes += len(packet)
+                self._recv_packets += 1
+                csv_writer.writerow([index, f"{unix:.6f}", offset, len(packet), kind, media_txt])
+            elif which == "audio":
+                handle, csv_writer, csv_handle = self._recv_audio, self._recv_audio_csv_writer, self._recv_audio_csv
+                offset = self._recv_audio_bytes
+                index = self._recv_audio_packets
+                self._recv_audio.write(packet)
+                self._recv_audio_bytes += len(packet)
+                self._recv_audio_packets += 1
+                csv_writer.writerow([index, f"{unix:.6f}", offset, len(packet), media_txt])
+            else:
+                handle, csv_writer, csv_handle = self._recv_video, self._recv_video_csv_writer, self._recv_video_csv
+                offset = self._recv_video_bytes
+                index = self._recv_video_packets
+                self._recv_video.write(packet)
+                self._recv_video_bytes += len(packet)
+                self._recv_video_packets += 1
+                csv_writer.writerow([index, f"{unix:.6f}", offset, len(packet), media_txt])
+            handle.flush()
+            csv_handle.flush()
 
     def write_generated_frames(self, rgb_bytes, n_frames, unix=None):
         self._enqueue((
@@ -368,6 +449,10 @@ class RunLog:
         pairs = []
         if self.role == "laptop-helpers" and self._sent_pcm is not None:
             pairs.append(("sent.s16le", "sent.wav", self._sent_pcm, self._sent_csv))
+            for handle in (self._recv_mp4, self._recv_audio, self._recv_video, self._recv_csv, self._recv_audio_csv, self._recv_video_csv):
+                if handle is not None:
+                    handle.flush()
+                    handle.close()
         elif self._arrived_pcm is not None:
             pairs.extend([
                 ("arrived.s16le", "arrived.wav", self._arrived_pcm, self._arrived_csv),
@@ -388,6 +473,12 @@ class RunLog:
                 handle.flush()
                 handle.close()
         self._sent_pcm = None
+        self._recv_mp4 = None
+        self._recv_audio = None
+        self._recv_video = None
+        self._recv_csv = None
+        self._recv_audio_csv = None
+        self._recv_video_csv = None
         self._arrived_pcm = None
         self._played_pcm = None
         self._generated_dir = None
@@ -422,6 +513,12 @@ class RunLog:
             counts = {
                 "sent_chunks": self._sent_chunks,
                 "sent_samples": self._sent_samples,
+                "recv_packets": self._recv_packets,
+                "recv_bytes": self._recv_bytes,
+                "recv_audio_packets": self._recv_audio_packets,
+                "recv_audio_bytes": self._recv_audio_bytes,
+                "recv_video_packets": self._recv_video_packets,
+                "recv_video_bytes": self._recv_video_bytes,
             }
         elif self._media_started:
             counts = {
