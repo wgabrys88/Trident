@@ -35,6 +35,8 @@ Laptop contract:
   steps the model; the pacer spaces those frames onto the 25 fps media clock.
   Each live run writes avatar/logs/avatar_live_<run_id>/ with arrived and played
   PCM/WAV, generated and played RGB frames, per-frame timestamps, and manifest.json.
+  --time-limit stops the process after 300 seconds by default, including ffmpeg
+  children, and still closes the run log.
 
 Other inputs: --stream-wav, --stdin-pcm. Other outputs: --out, --stdout-rgb.
 """
@@ -440,6 +442,92 @@ def find_vcvars64():
 
 # Windows: never flash a console window for background helper processes (nvidia-smi, ffmpeg, ffprobe, ...).
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+
+_CHILD_PROCS = []
+_CHILD_PROCS_LOCK = threading.Lock()
+_TIME_LIMIT_EVENT = threading.Event()
+_TIME_LIMIT_ARMED = threading.Event()
+
+
+def _track_child(proc):
+    with _CHILD_PROCS_LOCK:
+        _CHILD_PROCS.append(proc)
+    return proc
+
+
+def _popen(*args, **kwargs):
+    return _track_child(subprocess.Popen(*args, **kwargs))
+
+
+def _stop_child_processes():
+    with _CHILD_PROCS_LOCK:
+        procs = list(_CHILD_PROCS)
+    for proc in procs:
+        if proc.poll() is not None:
+            continue
+        for stream_name in ("stdin", "stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is None:
+                continue
+            try:
+                stream.close()
+            except OSError:
+                pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+
+def _time_limit_hit():
+    return _TIME_LIMIT_EVENT.is_set()
+
+
+def _arm_time_limit(seconds):
+    limit = float(seconds or 0.0)
+    if limit <= 0 or _TIME_LIMIT_ARMED.is_set():
+        return
+    _TIME_LIMIT_ARMED.set()
+
+    def _watch():
+        if _TIME_LIMIT_EVENT.wait(limit):
+            return
+        _TIME_LIMIT_EVENT.set()
+        try:
+            log(
+                f"Reached --time-limit ({limit:.2f}s); stopping the process and child subprocesses.",
+                level="WARN",
+                tag="SHUTDOWN",
+                event="time_limit",
+                data={"time_limit_s": limit},
+            )
+        except Exception:
+            pass
+        cooperative_deadline = time.monotonic() + 15.0
+        while time.monotonic() < cooperative_deadline:
+            time.sleep(0.2)
+        _stop_child_processes()
+        close_deadline = time.monotonic() + 45.0
+        while time.monotonic() < close_deadline:
+            time.sleep(0.2)
+        try:
+            LOGGER.close()
+        except Exception:
+            pass
+        os._exit(0)
+
+    threading.Thread(target=_watch, name="TimeLimit", daemon=True).start()
 
 
 def detect_cuda_arch():
@@ -917,7 +1005,7 @@ def iter_pcm_chunks(args, sample_rate=16000):
         t_stream0 = time.perf_counter()
         sent_samples = 0
         while True:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_NO_WINDOW)
+            proc = _popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_NO_WINDOW)
             try:
                 while True:
                     data = proc.stdout.read(chunk_bytes)
@@ -1692,7 +1780,7 @@ class Fmp4HttpStreamer:
             "-flush_packets", "1",
             "pipe:1",
         ]
-        self._ff_proc = subprocess.Popen(
+        self._ff_proc = _popen(
             ff_cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -2433,7 +2521,8 @@ def parse_args():
             "Living launch: python -B avatar/avatar_live_stream.py\n"
             "Setup only: python -B avatar/avatar_live_stream.py --setup-only\n"
             "Portrait: --ref, or wojciech_portrait.png in the Jarvis folder beside the repo.\n"
-            "Laptop sends 16 kHz mono s16le PCM to TCP 1234 and POST /caption on HTTP 8080."
+            "Laptop sends 16 kHz mono s16le PCM to TCP 1234 and POST /caption on HTTP 8080.\n"
+            "Default --time-limit is 300 seconds (5 minutes); 0 disables the limit."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -2475,6 +2564,7 @@ def parse_args():
     p.add_argument("--dec-stride", type=int, default=1, help="Decode every Nth frame and blend in-between frames (1=all frames; default: 1)")
     p.add_argument("--max-connections", type=int, default=0, help="Exit cleanly after N TCP client connections (0=unlimited)")
     p.add_argument("--max-seconds", type=float, default=0.0, help="Stop cleanly after emitting S seconds of video in --listen-tcp mode (0=unlimited)")
+    p.add_argument("--time-limit", type=float, default=300.0, help="Stop the process after this many wall-clock seconds (default: 300 = 5 minutes; 0 disables)")
     p.add_argument("--silence-dbfs", type=float, default=-48.0, help="RMS dBFS threshold below which a TCP chunk is treated as silence (default: -48.0)")
 
     # Built-in synced fMP4 HTTP live viewer
@@ -2608,6 +2698,9 @@ def run_test_visualizer(args):
     try:
         while True:
             now = time.monotonic()
+            if _time_limit_hit():
+                log("Visualizer reached --time-limit; stopping cleanly.", tag="SHUTDOWN", event="vis_time_limit")
+                break
             if args.max_seconds > 0 and (now - t_start) >= args.max_seconds:
                 break
             delay = next_tick - now
@@ -2664,7 +2757,12 @@ def main():
                 pass
 
     if args.test_visualizer:
-        run_test_visualizer(args)
+        _arm_time_limit(args.time_limit)
+        try:
+            run_test_visualizer(args)
+        finally:
+            _stop_child_processes()
+            LOGGER.close()
         return
 
     home = os.path.abspath(args.home)
@@ -2677,7 +2775,10 @@ def main():
 
     if args.setup_only:
         log("Setup verified. Exiting (--setup-only).")
+        LOGGER.close()
         return
+
+    _arm_time_limit(args.time_limit)
 
     args.ref = resolve_ref(args.ref)
     if not (args.stream_wav or args.stdin_pcm or args.listen_tcp):
@@ -2750,7 +2851,7 @@ def main():
     wav_writer = None
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-        ff_proc = subprocess.Popen(
+        ff_proc = _popen(
             [
                 "ffmpeg", "-y", "-loglevel", "error",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
@@ -2791,7 +2892,7 @@ def main():
         else:
             raw_mp4_path = args.record_raw_mp4
             os.makedirs(os.path.dirname(os.path.abspath(raw_mp4_path)), exist_ok=True)
-        raw_ff_proc = subprocess.Popen(
+        raw_ff_proc = _popen(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
@@ -2925,9 +3026,13 @@ def main():
                     http_streamer.pacer_stats_fn = pacer.stats
                     t_idle0 = time.perf_counter()
                     while pacer.stats().get("speech_frames_pushed", 0) <= 0:
+                        if _time_limit_hit():
+                            break
                         step_one_block()
                     pacer.start()
                     while not http_streamer.init_ready.is_set():
+                        if _time_limit_hit():
+                            break
                         step_one_block()
                     log(
                         f"[live] Realtime pacer active with native idle "
@@ -2935,6 +3040,8 @@ def main():
                     )
                 else:
                     while not http_streamer.init_ready.is_set():
+                        if _time_limit_hit():
+                            break
                         http_pcm_accum.extend(zero_chunk_bytes)
                         step_one_block()
                     log("[live] Native idle active (GGUF audio.idle features, no cached RGB loop)")
@@ -2982,6 +3089,10 @@ def main():
 
             try:
                 while True:
+                    if _time_limit_hit():
+                        log("[tcp] Reached --time-limit; stopping cleanly.")
+                        receiver.stop()
+                        break
                     if args.max_seconds > 0 and (total_frames / float(fps)) >= args.max_seconds:
                         log(f"[tcp] Reached --max-seconds ({args.max_seconds:.2f}s); stopping cleanly.")
                         break
@@ -3190,6 +3301,9 @@ def main():
                     RUN.write_played_audio(delay_pcm)
             total_audio_samples += delay_bytes // 2
             for raw_chunk in iter_pcm_chunks(args, sample_rate=sample_rate):
+                if _time_limit_hit():
+                    log("[live] Reached --time-limit; stopping cleanly.")
+                    break
                 RUN.write_arrived(raw_chunk)
                 if http_streamer is not None:
                     http_pcm_accum.extend(raw_chunk)
@@ -3243,14 +3357,15 @@ def main():
                 st = lib.stats(sess)
 
         # Drain overlapped decoder queue cleanly
-        drain_deadline = time.perf_counter() + 30.0
-        while time.perf_counter() < drain_deadline:
+        if not _time_limit_hit():
+            drain_deadline = time.perf_counter() + 30.0
+            while time.perf_counter() < drain_deadline:
+                emit_ready_frames()
+                st = lib.stats(sess)
+                if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
+                    break
+                time.sleep(0.01)
             emit_ready_frames()
-            st = lib.stats(sess)
-            if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
-                break
-            time.sleep(0.01)
-        emit_ready_frames()
         final_session_stats = lib.stats(sess)
     finally:
         if heartbeat is not None:
@@ -3278,11 +3393,14 @@ def main():
                     raw_ff_proc.terminate()
                 except Exception:
                     pass
-        if ff_proc is not None:
-            ff_proc.stdin.close()
-            rc = ff_proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"ffmpeg video pipe failed with code {rc}")
+        try:
+            if ff_proc is not None:
+                ff_proc.stdin.close()
+                rc = ff_proc.wait()
+                if rc != 0 and not _time_limit_hit():
+                    raise RuntimeError(f"ffmpeg video pipe failed with code {rc}")
+        finally:
+            _stop_child_processes()
 
     stream_wall_s = time.perf_counter() - t_stream_start
 
@@ -3346,6 +3464,7 @@ def main():
         **out_info,
     }
     log("Clean shutdown complete.", level="INFO", tag="SHUTDOWN", event="final_summary", data=summary)
+    _stop_child_processes()
     LOGGER.close()
 
 

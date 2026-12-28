@@ -9,6 +9,7 @@ Each speech run writes avatar/logs/helpers_<run_id>/ with the PCM that was sent,
     python -B helpers.py --say "Hello from the laptop."
     python -B helpers.py --say-file script.txt
     python -B helpers.py --demo
+Each speech run stops itself after --time-limit seconds (default 300 = 5 minutes) and closes the run log.
 """
 import argparse, collections, ctypes, json, os, queue, re, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 from ctypes import wintypes as W
@@ -429,7 +430,7 @@ def _unlock_file(handle):
     handle.seek(0)
     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     handle.close()
-def _serve(listener, respond, limit):
+def _serve(listener, respond, limit, stop_all=None):
     one_at_a_time = threading.Lock()
     def answer(pipe):
         with pipe:
@@ -454,8 +455,12 @@ def _serve(listener, respond, limit):
                     worker.join(5)
                 reply = box.get_nowait() if not worker.is_alive() and not box.empty() else dict(error='the audio pipe was released')
             pipe.send_bytes(json.dumps(reply).encode())
-    while True:
-        threading.Thread(target=answer, args=(listener.accept(),), daemon=True).start()
+    while stop_all is None or not stop_all.is_set():
+        try:
+            pipe = listener.accept()
+        except (OSError, EOFError):
+            break
+        threading.Thread(target=answer, args=(pipe,), daemon=True).start()
 
 def speak(text):
     """Stream English speech using reference.wav beside the Trident folder. An interruption stops playback and the next listen() returns the words."""
@@ -531,6 +536,27 @@ def _stop_laptop_run_log():
         _RECEIVER.stop()
         _RECEIVER = None
     RUN.close()
+
+def _arm_speech_time_limit(seconds, on_expire):
+    limit = float(seconds or 0.0)
+    cancel = threading.Event()
+    if limit <= 0:
+        return cancel
+    def watch():
+        if cancel.wait(limit):
+            return
+        try:
+            on_expire()
+        finally:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                if cancel.is_set():
+                    return
+                time.sleep(0.2)
+            _stop_laptop_run_log()
+            os._exit(0)
+    threading.Thread(target=watch, name='SpeechTimeLimit', daemon=True).start()
+    return cancel
 
 class _AvatarTcpPacer:
     def __init__(self, host, port, chunk_queue, captions=None):
@@ -727,12 +753,12 @@ def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None
 def _sentences(text):
     return [part for part in re.split(r'(?<=[.!?])\s+', text.strip()) if part]
 
-def _synth_chunks(tts, voice, text, caption, preroll_chunks, lang, variety):
+def _synth_chunks(tts, voice, text, caption, preroll_chunks, lang, variety, abort=None):
     ready = collections.deque()
-    _pokka_stream_to_queue(tts, voice, text, ready, caption=caption, preroll_chunks=preroll_chunks, lang=lang, variety=variety)
+    _pokka_stream_to_queue(tts, voice, text, ready, caption=caption, abort=abort, preroll_chunks=preroll_chunks, lang=lang, variety=variety)
     return ready
 
-def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None):
+def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None, time_limit=0.0):
     """Stream text through Pokka Q8 to the Avatar TCP server without starting Trident."""
     if isinstance(items, str):
         pairs = [(_normalize_speech(items), 0.0)]
@@ -753,26 +779,37 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
         for index, part in enumerate(parts):
             units.append((part, pause_s if index + 1 == len(parts) else 0.0))
     target_host, target_port, target_cap = _resolve_avatar_target(host, port, caption_url)
-    tts, voice = _init_pokka(max_ref_seconds=max_ref_seconds)
+    expired = threading.Event()
+    cancel_limit = _arm_speech_time_limit(time_limit, expired.set)
+    tts = voice = None
     chunk_queue = collections.deque()
-    captions = _CaptionClient(target_cap)
-    pacer = _AvatarTcpPacer(target_host, target_port, chunk_queue, captions=captions)
-    _start_laptop_run_log(target_host)
-    captions.start()
-    pacer.start()
+    captions = None
+    pacer = None
+    started_log = False
     try:
+        tts, voice = _init_pokka(max_ref_seconds=max_ref_seconds)
+        if expired.is_set(): return
+        captions = _CaptionClient(target_cap)
+        pacer = _AvatarTcpPacer(target_host, target_port, chunk_queue, captions=captions)
+        _start_laptop_run_log(target_host)
+        started_log = True
+        captions.start()
+        pacer.start()
         if not pacer.connected.wait(3.0):
             raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable') from pacer.failed
         chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(AVATAR_CONSUMED_DELAY_CHUNKS))
-        ready = _synth_chunks(tts, voice, units[0][0], units[0][0], AVATAR_STREAM_PREROLL_CHUNKS, lang, variety)
+        ready = _synth_chunks(tts, voice, units[0][0], units[0][0], AVATAR_STREAM_PREROLL_CHUNKS, lang, variety, abort=expired)
+        if expired.is_set(): return
         if len(units) > 1:
-            ready.extend(_synth_chunks(tts, voice, units[1][0], units[1][0], 0, lang, variety))
+            ready.extend(_synth_chunks(tts, voice, units[1][0], units[1][0], 0, lang, variety, abort=expired))
+        if expired.is_set(): return
         chunk_queue.extend(ready)
         if units[0][1] > 0 and len(units) == 1:
             gap = max(1, int(round(units[0][1] / AVATAR_CHUNK_DT)))
             chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
         for index in range(2, len(units)):
-            chunk_queue.extend(_synth_chunks(tts, voice, units[index][0], units[index][0], 0, lang, variety))
+            if expired.is_set(): break
+            chunk_queue.extend(_synth_chunks(tts, voice, units[index][0], units[index][0], 0, lang, variety, abort=expired))
             pause_s = units[index - 1][1]
             if pause_s > 0:
                 gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
@@ -780,14 +817,15 @@ def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5
         if len(units) > 1 and units[-1][1] > 0:
             gap = max(1, int(round(units[-1][1] / AVATAR_CHUNK_DT)))
             chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
-        while chunk_queue: time.sleep(0.05)
-        time.sleep(0.3)
+        while chunk_queue and not expired.is_set(): time.sleep(0.05)
+        if not expired.is_set(): time.sleep(0.3)
     finally:
-        pacer.stop()
-        captions.stop()
-        _stop_laptop_run_log()
+        cancel_limit.set()
+        if pacer is not None: pacer.stop()
+        if captions is not None: captions.stop()
+        if started_log: _stop_laptop_run_log()
 
-def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, avatar_port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None):
+def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, avatar_port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None, time_limit=0.0):
     """Warm voice server: mic ear, Jev/Luna reflex, Pokka Q8 TCP stream to the avatar. No local speakers."""
     lock = _lock_file('voice.server.lock', wait=False)
     if lock is None: return
@@ -817,12 +855,21 @@ def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, a
     captions = _CaptionClient(target_cap)
     pacer = _AvatarTcpPacer(target_host, target_port, play, captions=captions)
     _start_laptop_run_log(target_host)
+    def _expire_voice():
+        stop_all.set()
+        heard_event.set()
+        try:
+            listener.close()
+        except OSError:
+            pass
+    cancel_limit = _arm_speech_time_limit(time_limit, _expire_voice)
     try:
         _voice_serve(heard_path, hotkey, lock, target_host, target_port, captions, pacer, max_ref_seconds, lang, variety,
                      asr, tts, tts_voice, stop_all, valve, reflex_on, cut, speaking, heard_event,
                      speak_lock, voice_lock, state_lock, play, barge_queue, cond, ear_chunks, barge_ttl,
                      listener, crispasr, np, sd, vad, models)
     finally:
+        cancel_limit.set()
         _stop_laptop_run_log()
 
 def _voice_serve(heard_path, hotkey, lock, target_host, target_port, captions, pacer, max_ref_seconds, lang, variety,
@@ -1105,7 +1152,7 @@ def _voice_serve(heard_path, hotkey, lock, target_host, target_port, captions, p
         threading.Thread(target=ear_loop, args=(ear_asr,), daemon=True).start()
         threading.Thread(target=reflex_loop, daemon=True).start()
         if hotkey: set_hotkey(hotkey)
-        try: _serve(listener, respond, _hold)
+        try: _serve(listener, respond, _hold, stop_all)
         finally:
             stop_all.set()
             heard_event.set()
@@ -1188,23 +1235,24 @@ def _cli():
     parser.add_argument('--max-ref-seconds', type=float, default=5.0, help='Seconds of reference.wav to encode for voice cloning (default 5.0; <=0 uses full clip)')
     parser.add_argument('--lang', default='en', help='Pokka TTS language code (default en; e.g. pl, auto)')
     parser.add_argument('--variety', default=None, help='Pokka TTS accent/variety (default en-US when --lang en; e.g. en-GB)')
+    parser.add_argument('--time-limit', type=float, default=300.0, help='Stop this speech run after this many seconds (default 300 = 5 minutes; 0 disables)')
     chosen = parser.parse_args()
     if chosen.demo:
         stream_text(PRESENTER_DEMO_SCRIPT, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
-                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety)
+                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
         return
     if chosen.say_file:
         text_lines = [line.strip() for line in Path(chosen.say_file).read_text(encoding='utf-8').splitlines() if line.strip()]
         stream_text(text_lines, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
-                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety)
+                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
         return
     if chosen.say:
         stream_text(chosen.say, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
-                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety)
+                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
         return
     _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted, reflex=False,
            avatar_host=chosen.avatar_host, avatar_port=chosen.avatar_port, caption_url=chosen.caption_url,
-           max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety)
+           max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
 
 if __name__ == '__main__':
     _need_venv()
