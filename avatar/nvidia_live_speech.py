@@ -2,15 +2,13 @@
 """Synthesize speech on this NVIDIA computer and feed it live into the avatar model.
 
 Pokka runs on the CPU. Each 16 kHz chunk is pushed into AvatarForcing as soon as
-it is produced. A pygame presenter shows the original RGB frames. After audio enters the
-avatar model, that audio journey ends: it is not played to the speakers and it
-is not muxed into the watched MP4. The smoke output is avatar video only. No
-TCP server, no HTTP viewer, no browser. The live server stays in
-avatar_live_stream.py.
+it is produced. After audio enters the avatar model, that audio journey ends.
+Each raw RGB frame from the model goes straight to the screen. No MP4, no frame
+log, no conversion, no wait, and no display buffer. No TCP server, no HTTP
+viewer, no browser. The live server stays in avatar_live_stream.py.
 """
 import argparse
 import array
-import collections
 import ctypes
 import glob
 import hashlib
@@ -20,7 +18,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 
 AVATAR_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -305,12 +302,11 @@ def load_pokka_cpu(voice_path, max_ref_seconds):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Synthesize speech on CPU and stream it live into the avatar model, then mux one MP4."
+        description="Synthesize speech on CPU, feed it into the avatar model, and show each raw RGB frame."
     )
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--say", default=None, help="Text to synthesize")
     src.add_argument("--say-file", default=None, help="UTF-8 text file to synthesize")
-    parser.add_argument("--out", required=True, help="Output MP4 path")
     parser.add_argument("--ref", default=None, help="512x512 portrait")
     parser.add_argument("--voice", default=None, help="reference.wav for Pokka cloning")
     parser.add_argument("--home", default=default_home_dir(), help="Ready avatar home")
@@ -334,80 +330,24 @@ def load_text(args):
     return text
 
 
-class LivePlayback:
-    def __init__(self, width, height, fps):
-        if SAMPLE_RATE % fps:
-            raise RuntimeError(f"sample rate {SAMPLE_RATE} is not divisible by fps {fps}")
-        self.width = int(width)
-        self.height = int(height)
-        self.fps = int(fps)
-        self._lock = threading.Lock()
-        self._frames = collections.deque()
-        self._stop = threading.Event()
-        self._error = None
-        self._thread = threading.Thread(target=self._present, name="nvidia-live-speech", daemon=True)
-        self._thread.start()
-
-    def show_frame(self, rgb):
-        if self._error is not None:
-            raise RuntimeError(self._error)
-        with self._lock:
-            self._frames.append(rgb)
-
-    def _present(self):
+class LiveScreen:
+    def __init__(self, width, height):
         import pygame
 
-        try:
-            pygame.init()
-            screen = pygame.display.set_mode((self.width, self.height))
-            pygame.display.set_caption("nvidia-live-speech")
-            clock = pygame.time.Clock()
-            last = None
-            while not self._stop.is_set():
-                pygame.event.pump()
-                frame = None
-                with self._lock:
-                    if self._frames:
-                        frame = self._frames.popleft()
-                if frame is not None:
-                    last = frame
-                if last is not None:
-                    screen.blit(pygame.image.frombuffer(last, (self.width, self.height), "RGB"), (0, 0))
-                    pygame.display.flip()
-                clock.tick(self.fps)
-            pygame.quit()
-        except Exception as exc:
-            self._error = f"{type(exc).__name__}: {exc}"
+        self.width = int(width)
+        self.height = int(height)
+        pygame.init()
+        self.screen = pygame.display.set_mode((self.width, self.height))
+        pygame.display.set_caption("nvidia-live-speech")
+        self.pygame = pygame
 
-    def drain(self):
-        while True:
-            if self._error is not None:
-                raise RuntimeError(self._error)
-            with self._lock:
-                frames_left = len(self._frames)
-            if frames_left == 0:
-                break
-            time.sleep(0.005)
+    def show_rgb(self, rgb):
+        self.screen.blit(self.pygame.image.frombuffer(rgb, (self.width, self.height), "RGB"), (0, 0))
+        self.pygame.display.flip()
+        self.pygame.event.pump()
 
     def close(self):
-        self.drain()
-        self._stop.set()
-        self._thread.join()
-        if self._error is not None:
-            raise RuntimeError(self._error)
-
-
-def write_run_log(path, payload):
-    lines = [
-        f"text_length={payload.get('text_length', 0)}",
-        f"audio_duration_s={payload.get('audio_duration_s', 0)}",
-        f"frames={payload.get('frames', 0)}",
-        f"failed={int(bool(payload.get('failed')))}",
-    ]
-    if payload.get("error"):
-        lines.append(f"error={payload['error']}")
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
+        self.pygame.quit()
 
 
 def main():
@@ -418,49 +358,26 @@ def main():
 
     args = parse_args()
     text = load_text(args)
-    out_path = os.path.abspath(args.out)
     home = os.path.abspath(args.home)
     if not is_home_ready(home):
         raise SystemExit(f"avatar home is not ready: {home}")
     portrait = resolve_ref(args.ref)
     voice_path = os.path.abspath(args.voice) if args.voice else default_voice_path()
-    out_dir = os.path.dirname(out_path)
-    os.makedirs(out_dir, exist_ok=True)
-    log_dir = out_dir
-    pcm_path = os.path.join(log_dir, "synth.s16le")
-    video_path = os.path.join(log_dir, "video_only.mp4")
-    frames_csv_path = os.path.join(log_dir, "frames.csv")
-    steps_csv_path = os.path.join(log_dir, "steps.csv")
-    chunks_csv_path = os.path.join(log_dir, "chunks.csv")
-    summary_path = os.path.join(log_dir, "summary.json")
-    run_log_path = os.path.join(log_dir, "run.log")
-    text_path = os.path.join(log_dir, "text.txt")
-    with open(text_path, "w", encoding="utf-8") as handle:
-        handle.write(text)
 
     phrase_samples = int(SAMPLE_RATE * PHRASE_MS / 1000)
     phrase_bytes = phrase_samples * 2
     deadline = time.time() + float(args.time_limit)
     run_start = time.time()
-    failed = False
-    error = None
     frame_count = 0
     step_count = 0
     speech_chunks = 0
     silent_chunks = 0
     pcm_bytes = 0
     pokka_backend = None
-    final_stats = {}
-    ff_rc = None
+    live = None
     lib = None
     ctx = None
     sess = None
-    ff_proc = None
-    frames_csv = None
-    steps_csv = None
-    chunks_csv = None
-    pcm_file = None
-    live = None
 
     def check_deadline():
         if time.time() >= deadline:
@@ -475,7 +392,6 @@ def main():
         info = lib.info(ctx)
         width = int(info["width"])
         height = int(info["height"])
-        fps = int(info["fps"])
         block_frames = int(info["block_frames"])
         frame_bytes = width * height * 3
         session_opts = {
@@ -494,23 +410,7 @@ def main():
         sess = lib.open_session(ctx, portrait, session_opts)
         pull_cap = block_frames * 2
         pull_buf = (ctypes.c_uint8 * (pull_cap * frame_bytes))()
-
-        ff_cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0",
-            "-an",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-            video_path,
-        ]
-        ff_proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, **_NO_WINDOW)
-        live = LivePlayback(width, height, fps)
-        frames_csv = open(frames_csv_path, "w", encoding="utf-8", newline="")
-        steps_csv = open(steps_csv_path, "w", encoding="utf-8", newline="")
-        chunks_csv = open(chunks_csv_path, "w", encoding="utf-8", newline="")
-        pcm_file = open(pcm_path, "wb")
-        frames_csv.write("index,unix,media_time_s\n")
-        steps_csv.write("index,unix,step_ms,next_frame,speech_end,reanchors\n")
-        chunks_csv.write("index,unix,sample_offset,rms_dbfs,silent,start_frame\n")
+        live = LiveScreen(width, height)
 
         def pull_ready():
             nonlocal frame_count
@@ -522,17 +422,11 @@ def main():
                 n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
                 if n <= 0:
                     break
-                raw = memoryview(pull_buf)[: n * frame_bytes]
-                unix = time.time()
+                raw = memoryview(pull_buf)
                 for i in range(n):
-                    rgb = bytes(raw[i * frame_bytes:(i + 1) * frame_bytes])
-                    ff_proc.stdin.write(rgb)
-                    live.show_frame(rgb)
-                    frames_csv.write(f"{frame_count},{unix:.6f},{frame_count / float(fps):.6f}\n")
+                    live.show_rgb(raw[i * frame_bytes:(i + 1) * frame_bytes])
                     frame_count += 1
                 pulled += n
-            if pulled:
-                frames_csv.flush()
             return pulled
 
         def step_one_block():
@@ -540,56 +434,37 @@ def main():
             while True:
                 check_deadline()
                 pull_ready()
-                t0 = time.perf_counter()
                 rc = lib.step(ctx, sess)
-                step_ms = (time.perf_counter() - t0) * 1000.0
                 if rc == AVATARFORCING_LIVE_QUEUE_FULL:
-                    if pull_ready() == 0:
-                        time.sleep(0.005)
+                    pull_ready()
                     continue
-                st = lib.stats(sess)
-                steps_csv.write(
-                    f"{step_count},{time.time():.6f},{step_ms:.3f},{st.get('next_frame', 0)},{st.get('speech_end', 0)},{st.get('reanchors', 0)}\n"
-                )
-                steps_csv.flush()
                 step_count += 1
                 pull_ready()
                 return rc
 
         pending = bytearray()
-        chunk_index = 0
-        sample_offset = 0
 
         def feed_phrase(piece):
-            nonlocal chunk_index, sample_offset, speech_chunks, silent_chunks, pcm_bytes
+            nonlocal speech_chunks, silent_chunks, pcm_bytes
             if len(piece) != phrase_bytes:
                 raise RuntimeError(f"phrase is {len(piece)} bytes, expected {phrase_bytes}")
-            pcm_file.write(piece)
-            pcm_file.flush()
             pcm_bytes += len(piece)
             rms = pcm16_rms_dbfs(piece)
             silent = rms < SILENCE_DBFS
-            start_frame = -1
             if silent:
                 silent_chunks += 1
                 step_one_block()
             else:
                 speech_chunks += 1
                 f32 = pcm16_bytes_to_f32(piece)
-                start_frame = lib.push_phrase(ctx, sess, f32, SAMPLE_RATE, -1)
+                lib.push_phrase(ctx, sess, f32, SAMPLE_RATE, -1)
                 st = lib.stats(sess)
                 while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
                     step_one_block()
                     st = lib.stats(sess)
-            chunks_csv.write(
-                f"{chunk_index},{time.time():.6f},{sample_offset},{rms:.3f},{int(silent)},{start_frame}\n"
-            )
-            chunks_csv.flush()
-            chunk_index += 1
-            sample_offset += phrase_samples
-            if chunk_index % 25 == 0:
+            if (speech_chunks + silent_chunks) % 25 == 0:
                 print(
-                    f"chunk {chunk_index} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks}",
+                    f"chunk {speech_chunks + silent_chunks} frames {frame_count} steps {step_count} silent {silent_chunks} speech {speech_chunks}",
                     flush=True,
                 )
 
@@ -636,7 +511,7 @@ def main():
                 pending.extend(b"\x00" * pad)
             take_ready_phrases()
         if pcm_bytes == 0:
-            raise RuntimeError("no 16 kHz PCM was written")
+            raise RuntimeError("no 16 kHz PCM entered the model")
 
         st = lib.stats(sess)
         while st.get("next_frame", 0) < st.get("speech_end", 0):
@@ -648,104 +523,24 @@ def main():
             st = lib.stats(sess)
             if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
                 break
-            time.sleep(0.01)
         pull_ready()
-        final_stats = lib.stats(sess)
-    except Exception as exc:
-        failed = True
-        error = f"{type(exc).__name__}: {exc}"
-        raise
     finally:
         if live is not None:
             live.close()
-        if pcm_file is not None:
-            pcm_file.close()
-        if frames_csv is not None:
-            frames_csv.close()
-        if steps_csv is not None:
-            steps_csv.close()
-        if chunks_csv is not None:
-            chunks_csv.close()
-        if ff_proc is not None:
-            if ff_proc.stdin:
-                ff_proc.stdin.close()
-            ff_rc = ff_proc.wait()
         if sess is not None and lib is not None:
             lib.lib.avatarforcing_session_close(sess)
         if ctx is not None and lib is not None:
             lib.lib.avatarforcing_free(ctx)
-        audio_duration_s = (pcm_bytes // 2) / float(SAMPLE_RATE) if pcm_bytes else 0.0
-        write_run_log(
-            run_log_path,
-            {
-                "text_length": len(text),
-                "audio_duration_s": round(audio_duration_s, 3),
-                "frames": frame_count,
-                "failed": failed or (ff_rc not in (None, 0)),
-                "error": error,
-            },
-        )
-
-    if ff_rc != 0:
-        raise RuntimeError(f"ffmpeg video encode failed with exit {ff_rc}")
-    if not os.path.isfile(video_path):
-        raise RuntimeError(f"video MP4 was not written: {video_path}")
-    shutil.copyfile(video_path, out_path)
-    if not os.path.isfile(out_path):
-        raise RuntimeError(f"MP4 was not written: {out_path}")
 
     run_end = time.time()
-    audio_duration_s = (pcm_bytes // 2) / float(SAMPLE_RATE)
-    summary = {
-        "text_length": len(text),
-        "text_path": text_path,
-        "pcm": pcm_path,
-        "pcm_bytes": pcm_bytes,
-        "pcm_samples": pcm_bytes // 2,
-        "pcm_duration_s": audio_duration_s,
-        "video_only": video_path,
-        "out": out_path,
-        "out_bytes": os.path.getsize(out_path),
-        "portrait": portrait,
-        "voice": voice_path,
-        "home": home,
-        "pokka_backend": pokka_backend,
+    print(json.dumps({
         "frames": frame_count,
         "steps": step_count,
         "speech_chunks": speech_chunks,
         "silent_chunks": silent_chunks,
-        "fps": fps,
-        "width": width,
-        "height": height,
-        "block_frames": block_frames,
-        "stats": final_stats,
-        "failed": False,
-        "run_start_unix": run_start,
-        "run_end_unix": run_end,
-        "elapsed_s": round(run_end - run_start, 3),
-        "frames_csv": frames_csv_path,
-        "steps_csv": steps_csv_path,
-        "chunks_csv": chunks_csv_path,
-        "run_log": run_log_path,
-    }
-    with open(summary_path, "w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2)
-    write_run_log(
-        run_log_path,
-        {
-            "text_length": len(text),
-            "audio_duration_s": round(audio_duration_s, 3),
-            "frames": frame_count,
-            "failed": False,
-        },
-    )
-    print(json.dumps({
-        "out": out_path,
-        "bytes": summary["out_bytes"],
-        "frames": frame_count,
-        "audio_duration_s": round(audio_duration_s, 3),
+        "audio_duration_s": round((pcm_bytes // 2) / float(SAMPLE_RATE), 3),
         "text_length": len(text),
-        "elapsed_s": summary["elapsed_s"],
+        "elapsed_s": round(run_end - run_start, 3),
         "pokka_backend": pokka_backend,
     }, indent=2))
 
