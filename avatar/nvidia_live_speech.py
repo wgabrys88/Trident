@@ -4,8 +4,9 @@
 Pokka runs on the CPU. The whole text is one string. Pokka streams audio, and
 each spoken stretch is collected until Pokka's own pause ends it. That whole
 16 kHz stretch is pushed into AvatarForcing. Pokka keeps streaming while the
-avatar steps. Audio waits in memory only until its stretch is complete. After
-audio enters the avatar model, that audio journey ends.
+avatar steps. Audio waits in memory only until its stretch is complete. The
+same 16 kHz PCM stays in memory for playback. Display starts after 4 frame
+batches, so that audio is already waiting.
 Each raw RGB frame from the model is pulled straight into the buffer the window
 paints. There is no staging copy and no extra frame copy. GDI 24-bit DIBs are
 BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
@@ -14,11 +15,13 @@ stay in memory until 4 batches are ready, then frames are shown in order every
 40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
 last frame is held until the next batch arrives. Window painting runs on its own
 thread, started before speech begins, and that thread is pinned to one physical
-CPU core. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. Timing logs
-record a timestamp for speech audio out, stretch complete, audio into the
-avatar, batch out of the avatar, frame store, window blit, and display return.
-The path has no RGB conversion. The logs do not store audio samples or frame
-pixels.
+CPU core. When a frame is shown, the matching 40 ms chunk of synthesized audio
+is played to the Windows default playback device. One model frame is 40 ms, so
+at 16 kHz that chunk is 640 samples. No pygame, no OpenCV, no ffplay, no MP4,
+and no pixel log. Timing logs record a timestamp for speech audio out, stretch
+complete, audio into the avatar, batch out of the avatar, frame store, window
+blit, audio play, and display return. The path has no RGB conversion. The logs
+do not store audio samples or frame pixels.
 No TCP server, no HTTP viewer, no browser.
 The live server stays in avatar_live_stream.py.
 """
@@ -49,6 +52,7 @@ SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
+SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 
@@ -341,6 +345,76 @@ class FrameBuffer:
             if self._frames:
                 return self._frames.popleft()
             return None
+
+
+class PcmStore:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._parts = []
+        self._pcm = None
+        self.done = False
+
+    def append(self, wav_16k):
+        import numpy as np
+
+        samples = np.ascontiguousarray(wav_16k, dtype=np.float32).reshape(-1)
+        with self._lock:
+            self._parts.append(samples)
+            self._pcm = None
+
+    def mark_done(self):
+        with self._lock:
+            self.done = True
+
+    def take(self, start, n):
+        import numpy as np
+
+        with self._lock:
+            if self._pcm is None:
+                self._pcm = np.concatenate(self._parts) if self._parts else np.zeros(0, dtype=np.float32)
+            end = start + n
+            if end <= int(self._pcm.size):
+                return np.array(self._pcm[start:end], dtype=np.float32, copy=True)
+            if not self.done:
+                return None
+            out = np.zeros(n, dtype=np.float32)
+            if start < int(self._pcm.size):
+                have = int(self._pcm.size) - start
+                out[:have] = self._pcm[start:]
+            return out
+
+
+class FrameAudio:
+    def __init__(self):
+        import sounddevice as sd
+
+        self.sd = sd
+        self.stream = sd.OutputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=SAMPLES_PER_FRAME,
+        )
+        self.stream.start()
+        self.offset = 0
+
+    def play_next(self, pcm_store, stop_display):
+        while True:
+            chunk = pcm_store.take(self.offset, SAMPLES_PER_FRAME)
+            if chunk is not None:
+                break
+            if stop_display.is_set():
+                raise RuntimeError("live window closed")
+            time.sleep(0.005)
+        self.stream.write(chunk.reshape(-1, 1))
+        self.offset += SAMPLES_PER_FRAME
+        return int(chunk.size)
+
+    def close(self):
+        if getattr(self, "stream", None) is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
 
 
 def physical_core_masks():
@@ -686,6 +760,8 @@ def main():
     live = None
     frame_buffer = None
     frame_pool = None
+    pcm_store = PcmStore()
+    frame_audio = None
 
     def check_deadline():
         if time.time() >= deadline:
@@ -786,6 +862,7 @@ def main():
                 nonlocal pcm_samples
                 wav_16k = resample_stretch(parts_24k)
                 pcm_samples += int(wav_16k.size)
+                pcm_store.append(wav_16k)
                 t_push = time.perf_counter()
                 lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
                 push_ms = (time.perf_counter() - t_push) * 1000.0
@@ -880,6 +957,7 @@ def main():
             producer_error.append(exc)
             info_ready.set()
         finally:
+            pcm_store.mark_done()
             if frame_buffer is not None:
                 frame_buffer.mark_done()
             if sess is not None and lib is not None:
@@ -888,10 +966,11 @@ def main():
                 lib.lib.avatarforcing_free(ctx)
 
     def paint():
-        nonlocal live
+        nonlocal live, frame_audio
         try:
             pin_current_thread_to_physical_core(-1)
             live = LiveScreen(producer_info["width"], producer_info["height"], event_log)
+            frame_audio = FrameAudio()
             paint_ready.set()
             last_frame = None
             started = False
@@ -923,6 +1002,10 @@ def main():
                 elif last_frame is not None and last_frame is not frame:
                     frame_pool.release(last_frame)
                 live.show_rgb(ctypes.addressof(frame))
+                t_audio = time.perf_counter()
+                played = frame_audio.play_next(pcm_store, stop_display)
+                audio_ms = (time.perf_counter() - t_audio) * 1000.0
+                event_log.write("audio_play", duration_ms=f"{audio_ms:.3f}", n=played)
                 last_frame = frame
                 next_present += FRAME_INTERVAL_S
                 delay = next_present - time.perf_counter()
@@ -933,6 +1016,8 @@ def main():
             paint_ready.set()
         finally:
             stop_display.set()
+            if frame_audio is not None:
+                frame_audio.close()
             if live is not None:
                 live.close()
 
