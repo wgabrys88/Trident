@@ -14,10 +14,12 @@ stay in memory until 4 batches are ready, then frames are shown in order every
 last frame is held until the next batch arrives. Window painting runs on its own
 thread, started before speech begins, and that thread is pinned to one physical
 CPU core. Audio playback runs on its own thread, started once, and that thread
-is pinned to a separate physical CPU core. When playback starts, it plays the
-audio already waiting in memory to the Windows default playback device. The
-paint thread does not play audio. No pygame, no OpenCV, no ffplay, no MP4, and
-no pixel log. The path has no RGB conversion.
+is pinned to a separate physical CPU core. The Windows default playback device
+pulls 16 kHz samples on its own clock. That playback thread releases the next
+40 ms of the PCM that entered the model only when a new picture frame is shown.
+A held last frame does not release more audio. The paint thread does not play
+audio. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. The path has
+no RGB conversion.
 No TCP server, no HTTP viewer, no browser.
 The live server stays in avatar_live_stream.py.
 """
@@ -48,6 +50,7 @@ SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
+SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 
@@ -345,6 +348,69 @@ class PcmMemory:
             else:
                 pcm = np.zeros(0, dtype=np.float32)
             return pcm, self.done
+
+
+class ShownFrames:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.n = 0
+        self.done = False
+        self.changed = threading.Event()
+
+    def add(self):
+        with self._lock:
+            self.n += 1
+        self.changed.set()
+
+    def mark_done(self):
+        with self._lock:
+            self.done = True
+        self.changed.set()
+
+    def snapshot(self):
+        with self._lock:
+            return self.n, self.done
+
+
+class PlayQueue:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pcm = None
+        self._offset = 0
+
+    def push(self, samples):
+        import numpy as np
+
+        chunk = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
+        if chunk.size == 0:
+            return
+        with self._lock:
+            if self._pcm is None or self._offset >= int(self._pcm.size):
+                self._pcm = chunk
+                self._offset = 0
+            else:
+                self._pcm = np.concatenate((self._pcm[self._offset :], chunk))
+                self._offset = 0
+
+    def pull(self, n):
+        import numpy as np
+
+        out = np.zeros(n, dtype=np.float32)
+        with self._lock:
+            if self._pcm is None:
+                return out
+            available = int(self._pcm.size) - self._offset
+            take = n if available >= n else available
+            if take:
+                out[:take] = self._pcm[self._offset : self._offset + take]
+                self._offset += take
+            return out
+
+    def remaining(self):
+        with self._lock:
+            if self._pcm is None:
+                return 0
+            return int(self._pcm.size) - self._offset
 
 
 def physical_core_masks():
@@ -686,6 +752,8 @@ def main():
     frame_buffer = None
     frame_pool = None
     pcm_memory = PcmMemory()
+    shown_frames = ShownFrames()
+    play_queue = PlayQueue()
 
     def check_deadline():
         if time.time() >= deadline:
@@ -898,6 +966,7 @@ def main():
                         time.sleep(0.005)
                         continue
                 frame = frame_buffer.pop()
+                held = False
                 if frame is None:
                     if last_frame is None:
                         if produced_done:
@@ -907,9 +976,12 @@ def main():
                     if produced_done:
                         break
                     frame = last_frame
+                    held = True
                 elif last_frame is not None and last_frame is not frame:
                     frame_pool.release(last_frame)
                 live.show_rgb(ctypes.addressof(frame))
+                if not held:
+                    shown_frames.add()
                 last_frame = frame
                 next_present += FRAME_INTERVAL_S
                 delay = next_present - time.perf_counter()
@@ -919,6 +991,7 @@ def main():
             paint_error.append(exc)
             paint_ready.set()
         finally:
+            shown_frames.mark_done()
             stop_display.set()
             if live is not None:
                 live.close()
@@ -928,50 +1001,53 @@ def main():
             import sounddevice as sd
 
             pin_current_thread_to_physical_core(-2)
+
+            def on_audio(outdata, frames, time_info, status):
+                outdata[:, 0] = play_queue.pull(frames)
+
             audio_ready.set()
-            started = False
             while True:
                 if producer_error:
                     raise producer_error[0]
                 if paint_error:
                     raise paint_error[0]
-                if stop_display.is_set() and not started:
+                if stop_display.is_set():
                     return
                 depth, batches, produced_done = frame_buffer.snapshot()
                 pcm, pcm_done = pcm_memory.snapshot()
-                if not started:
-                    if (batches >= PREFILL_BATCHES or (produced_done and depth > 0)) and pcm.size:
-                        started = True
-                        break
-                    if produced_done and pcm_done and pcm.size == 0:
-                        return
-                    time.sleep(0.005)
-                    continue
+                if (batches >= PREFILL_BATCHES or (produced_done and depth > 0)) and pcm.size:
+                    break
+                if produced_done and pcm_done and pcm.size == 0:
+                    return
+                time.sleep(0.005)
             stream = sd.OutputStream(
                 samplerate=SAMPLE_RATE,
                 channels=1,
                 dtype="float32",
+                callback=on_audio,
             )
             stream.start()
-            offset = 0
+            queued = 0
             try:
                 while True:
-                    if stop_display.is_set() and frame_buffer.snapshot()[2]:
-                        pcm, pcm_done = pcm_memory.snapshot()
-                        if pcm_done and offset >= int(pcm.size):
-                            break
-                    pcm, pcm_done = pcm_memory.snapshot()
-                    available = int(pcm.size) - offset
-                    if available > 0:
-                        chunk = np.ascontiguousarray(pcm[offset:offset + available], dtype=np.float32)
-                        stream.write(chunk.reshape(-1, 1))
-                        offset += available
-                        continue
-                    if pcm_done:
-                        break
                     if producer_error:
                         raise producer_error[0]
-                    time.sleep(0.005)
+                    if paint_error:
+                        raise paint_error[0]
+                    shown, shown_done = shown_frames.snapshot()
+                    pcm, pcm_done = pcm_memory.snapshot()
+                    target = shown * SAMPLES_PER_FRAME
+                    if target > int(pcm.size):
+                        target = int(pcm.size)
+                    if shown_done and pcm_done:
+                        target = int(pcm.size)
+                    if target > queued:
+                        play_queue.push(pcm[queued:target])
+                        queued = target
+                    if shown_done and pcm_done and queued >= int(pcm.size) and play_queue.remaining() == 0:
+                        break
+                    shown_frames.changed.clear()
+                    shown_frames.changed.wait(0.001)
             finally:
                 stream.stop()
                 stream.close()
