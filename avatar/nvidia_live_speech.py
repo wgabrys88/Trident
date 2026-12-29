@@ -12,9 +12,10 @@ with no channel swap. The model still produces 10-frame batches. Those batches
 stay in memory until 4 batches are ready, then frames are shown in order every
 40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
 last frame is held until the next batch arrives. No pygame, no OpenCV, no
-ffplay, no MP4, and no pixel log. Timing logs record when Pokka yields audio,
-when a spoken stretch finishes, when that audio enters the avatar, and when
-frames come out. The logs do not store audio samples or frame pixels.
+ffplay, no MP4, and no pixel log. Timing logs record a timestamp for speech
+audio out, stretch complete, audio into the avatar, batch out of the avatar,
+frame copy, frame store, window blit, and display return. The path has no RGB
+conversion. The logs do not store audio samples or frame pixels.
 No TCP server, no HTTP viewer, no browser.
 The live server stays in avatar_live_stream.py.
 """
@@ -289,16 +290,16 @@ class EventLog:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.path = path
         self.handle = open(path, "w", encoding="utf-8", newline="")
-        self.handle.write("unix,t_s,event,samples,frames,stretch_s,pause\n")
+        self.handle.write("unix,t_s,step,duration_ms,n,note\n")
         self.t0 = time.perf_counter()
         self._lock = threading.Lock()
 
-    def write(self, event, samples="", frames="", stretch_s="", pause=""):
+    def write(self, step, duration_ms="", n="", note=""):
         now = time.time()
         t_s = time.perf_counter() - self.t0
         with self._lock:
             self.handle.write(
-                f"{now:.6f},{t_s:.6f},{event},{samples},{frames},{stretch_s},{pause}\n"
+                f"{now:.6f},{t_s:.6f},{step},{duration_ms},{n},{note}\n"
             )
             self.handle.flush()
 
@@ -430,9 +431,10 @@ class MSG(ctypes.Structure):
 
 
 class LiveScreen:
-    def __init__(self, width, height):
+    def __init__(self, width, height, event_log):
         self.width = int(width)
         self.height = int(height)
+        self.event_log = event_log
         self.closed = False
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -574,8 +576,12 @@ class LiveScreen:
 
     def show_rgb(self, rgb_ptr):
         self._pump()
+        t_blit = time.perf_counter()
         self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
         self.gdi32.SwapBuffers(self.hdc)
+        blit_ms = (time.perf_counter() - t_blit) * 1000.0
+        self.event_log.write("window_blit", duration_ms=f"{blit_ms:.3f}")
+        self.event_log.write("display_return", duration_ms=f"{blit_ms:.3f}")
 
     def close(self):
         if getattr(self, "glrc", None):
@@ -605,7 +611,7 @@ def main():
     voice_path = os.path.abspath(args.voice) if args.voice else default_voice_path()
 
     deadline = time.time() + float(args.time_limit)
-    log_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "handoff_timing.csv")
+    log_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "pipeline_timing.csv")
     event_log = EventLog(log_path)
     producer_error = []
     producer_info = {}
@@ -662,17 +668,25 @@ def main():
                     ready = lib.frames_ready(sess)
                     if ready <= 0:
                         break
+                    t_pull = time.perf_counter()
                     n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
+                    pull_ms = (time.perf_counter() - t_pull) * 1000.0
                     if n <= 0:
                         break
-                    event_log.write("frames_out", frames=n)
+                    event_log.write("batch_out", duration_ms=f"{pull_ms:.3f}", n=n)
+                    t_copy = time.perf_counter()
                     base = ctypes.addressof(pull_buf)
                     held = []
                     for i in range(n):
                         frame = (ctypes.c_uint8 * frame_bytes)()
                         ctypes.memmove(frame, base + i * frame_bytes, frame_bytes)
                         held.append(frame)
+                    copy_ms = (time.perf_counter() - t_copy) * 1000.0
+                    event_log.write("frame_copied", duration_ms=f"{copy_ms:.3f}", n=n)
+                    t_store = time.perf_counter()
                     frame_buffer.add_pulled(held)
+                    store_ms = (time.perf_counter() - t_store) * 1000.0
+                    event_log.write("frame_stored", duration_ms=f"{store_ms:.3f}", n=n)
 
             def step_one_block():
                 while True:
@@ -705,8 +719,10 @@ def main():
                 nonlocal pcm_samples
                 wav_16k = resample_stretch(parts_24k)
                 pcm_samples += int(wav_16k.size)
-                event_log.write("avatar_push", samples=int(wav_16k.size))
+                t_push = time.perf_counter()
                 lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
+                push_ms = (time.perf_counter() - t_push) * 1000.0
+                event_log.write("audio_into_avatar", duration_ms=f"{push_ms:.3f}", n=int(wav_16k.size))
                 st = lib.stats(sess)
                 while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
                     step_one_block()
@@ -719,7 +735,7 @@ def main():
 
             def finish_stretch(parts_24k, stretch_started):
                 stretch_s = time.perf_counter() - stretch_started
-                event_log.write("stretch_done", stretch_s=f"{stretch_s:.6f}")
+                event_log.write("stretch_complete", duration_ms=f"{stretch_s * 1000.0:.3f}")
                 stretch_queue.put(parts_24k)
 
             def speech_worker():
@@ -740,7 +756,7 @@ def main():
                         if not arr.size:
                             continue
                         pause = 0 if np.any(arr) else 1
-                        event_log.write("pokka_audio", samples=int(arr.size), pause=pause)
+                        event_log.write("speech_audio_out", n=int(arr.size), note="pause" if pause else "speech")
                         if pause:
                             if stretch:
                                 finish_stretch(stretch, stretch_started)
@@ -812,7 +828,7 @@ def main():
         raise producer_error[0]
 
     try:
-        live = LiveScreen(producer_info["width"], producer_info["height"])
+        live = LiveScreen(producer_info["width"], producer_info["height"], event_log)
         last_frame = None
         started = False
         next_present = None
