@@ -6,16 +6,19 @@ each spoken stretch is collected until Pokka's own pause ends it. That whole
 16 kHz stretch is pushed into AvatarForcing. Pokka keeps streaming while the
 avatar steps. Audio waits in memory only until its stretch is complete. After
 audio enters the avatar model, that audio journey ends.
-Each raw RGB frame from the model goes to a plain Win32 window. GDI 24-bit DIBs
-are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
+Each raw RGB frame from the model is pulled straight into the buffer the window
+paints. There is no staging copy and no extra frame copy. GDI 24-bit DIBs are
+BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
 with no channel swap. The model still produces 10-frame batches. Those batches
 stay in memory until 4 batches are ready, then frames are shown in order every
 40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
-last frame is held until the next batch arrives. No pygame, no OpenCV, no
-ffplay, no MP4, and no pixel log. Timing logs record a timestamp for speech
-audio out, stretch complete, audio into the avatar, batch out of the avatar,
-frame copy, frame store, window blit, and display return. The path has no RGB
-conversion. The logs do not store audio samples or frame pixels.
+last frame is held until the next batch arrives. Window painting runs on its own
+thread, started before speech begins, and that thread is pinned to one physical
+CPU core. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. Timing logs
+record a timestamp for speech audio out, stretch complete, audio into the
+avatar, batch out of the avatar, frame store, window blit, and display return.
+The path has no RGB conversion. The logs do not store audio samples or frame
+pixels.
 No TCP server, no HTTP viewer, no browser.
 The live server stays in avatar_live_stream.py.
 """
@@ -340,6 +343,67 @@ class FrameBuffer:
             return None
 
 
+def physical_core_masks():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetLogicalProcessorInformationEx.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetLogicalProcessorInformationEx.restype = wintypes.BOOL
+    length = wintypes.DWORD(0)
+    kernel32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(length))
+    if ctypes.get_last_error() != 122:
+        raise RuntimeError(f"GetLogicalProcessorInformationEx size query failed: {ctypes.get_last_error()}")
+    buf = (ctypes.c_byte * length.value)()
+    if not kernel32.GetLogicalProcessorInformationEx(0, ctypes.byref(buf), ctypes.byref(length)):
+        raise RuntimeError(f"GetLogicalProcessorInformationEx failed: {ctypes.get_last_error()}")
+    raw = bytes(buf)
+    masks = []
+    offset = 0
+    while offset < length.value:
+        size = int.from_bytes(raw[offset + 4:offset + 8], "little")
+        group_count = int.from_bytes(raw[offset + 30:offset + 32], "little")
+        if group_count != 1:
+            raise RuntimeError(f"physical core group count must be 1, got {group_count}")
+        masks.append(int.from_bytes(raw[offset + 32:offset + 40], "little"))
+        offset += size
+    if len(masks) < 2:
+        raise RuntimeError("need at least two physical CPU cores to pin the paint thread")
+    return masks
+
+
+def pin_current_thread_to_physical_core(core_index):
+    masks = physical_core_masks()
+    mask = masks[core_index]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    kernel32.SetThreadAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+    kernel32.SetThreadAffinityMask.restype = ctypes.c_size_t
+    previous = kernel32.SetThreadAffinityMask(kernel32.GetCurrentThread(), mask)
+    if previous == 0:
+        raise RuntimeError(f"SetThreadAffinityMask failed: {ctypes.get_last_error()}")
+    return mask
+
+
+class FramePool:
+    def __init__(self, frame_bytes):
+        self.frame_bytes = int(frame_bytes)
+        self._free = []
+        self._held = []
+        self._lock = threading.Lock()
+
+    def acquire(self):
+        with self._lock:
+            if self._free:
+                return self._free.pop()
+            slot = (ctypes.c_uint8 * self.frame_bytes)()
+            self._held.append(slot)
+            return slot
+
+    def release(self, slot):
+        with self._lock:
+            self._free.append(slot)
+
+
 def load_text(args):
     if args.say is not None:
         text = str(args.say).strip()
@@ -614,18 +678,21 @@ def main():
     log_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "pipeline_timing.csv")
     event_log = EventLog(log_path)
     producer_error = []
+    paint_error = []
     producer_info = {}
     info_ready = threading.Event()
+    paint_ready = threading.Event()
     stop_display = threading.Event()
     live = None
     frame_buffer = None
+    frame_pool = None
 
     def check_deadline():
         if time.time() >= deadline:
             raise RuntimeError(f"time limit {args.time_limit} s exceeded")
 
     def producer():
-        nonlocal frame_buffer
+        nonlocal frame_buffer, frame_pool
         pcm_samples = 0
         lib = None
         ctx = None
@@ -654,39 +721,39 @@ def main():
                 "live_reanchor_fade_frames": 10,
             }
             sess = lib.open_session(ctx, portrait, session_opts)
-            pull_cap = block_frames * 2
-            pull_buf = (ctypes.c_uint8 * (pull_cap * frame_bytes))()
+            frame_pool = FramePool(frame_bytes)
             frame_buffer = FrameBuffer(block_frames)
             producer_info.update({
                 "width": width,
                 "height": height,
             })
             info_ready.set()
+            paint_ready.wait()
+            if paint_error:
+                raise paint_error[0]
 
             def pull_ready():
+                pulled = 0
+                t_pull = time.perf_counter()
+                held = []
                 while True:
                     ready = lib.frames_ready(sess)
                     if ready <= 0:
                         break
-                    t_pull = time.perf_counter()
-                    n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
-                    pull_ms = (time.perf_counter() - t_pull) * 1000.0
+                    slot = frame_pool.acquire()
+                    n = lib.pull_frames(ctx, sess, slot, 1)
                     if n <= 0:
+                        frame_pool.release(slot)
                         break
-                    event_log.write("batch_out", duration_ms=f"{pull_ms:.3f}", n=n)
-                    t_copy = time.perf_counter()
-                    base = ctypes.addressof(pull_buf)
-                    held = []
-                    for i in range(n):
-                        frame = (ctypes.c_uint8 * frame_bytes)()
-                        ctypes.memmove(frame, base + i * frame_bytes, frame_bytes)
-                        held.append(frame)
-                    copy_ms = (time.perf_counter() - t_copy) * 1000.0
-                    event_log.write("frame_copied", duration_ms=f"{copy_ms:.3f}", n=n)
+                    held.append(slot)
+                    pulled += n
+                pull_ms = (time.perf_counter() - t_pull) * 1000.0
+                if pulled:
+                    event_log.write("batch_out", duration_ms=f"{pull_ms:.3f}", n=pulled)
                     t_store = time.perf_counter()
                     frame_buffer.add_pulled(held)
                     store_ms = (time.perf_counter() - t_store) * 1000.0
-                    event_log.write("frame_stored", duration_ms=f"{store_ms:.3f}", n=n)
+                    event_log.write("frame_stored", duration_ms=f"{store_ms:.3f}", n=pulled)
 
             def step_one_block():
                 while True:
@@ -820,6 +887,55 @@ def main():
             if ctx is not None and lib is not None:
                 lib.lib.avatarforcing_free(ctx)
 
+    def paint():
+        nonlocal live
+        try:
+            pin_current_thread_to_physical_core(-1)
+            live = LiveScreen(producer_info["width"], producer_info["height"], event_log)
+            paint_ready.set()
+            last_frame = None
+            started = False
+            next_present = None
+            while True:
+                if producer_error:
+                    raise producer_error[0]
+                depth, batches, produced_done = frame_buffer.snapshot()
+                if not started:
+                    live._pump()
+                    if batches >= PREFILL_BATCHES or (produced_done and depth > 0):
+                        started = True
+                        next_present = time.perf_counter()
+                    elif produced_done:
+                        break
+                    else:
+                        time.sleep(0.005)
+                        continue
+                frame = frame_buffer.pop()
+                if frame is None:
+                    if last_frame is None:
+                        if produced_done:
+                            break
+                        time.sleep(0.005)
+                        continue
+                    if produced_done:
+                        break
+                    frame = last_frame
+                elif last_frame is not None and last_frame is not frame:
+                    frame_pool.release(last_frame)
+                live.show_rgb(ctypes.addressof(frame))
+                last_frame = frame
+                next_present += FRAME_INTERVAL_S
+                delay = next_present - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+        except Exception as exc:
+            paint_error.append(exc)
+            paint_ready.set()
+        finally:
+            stop_display.set()
+            if live is not None:
+                live.close()
+
     worker = threading.Thread(target=producer, name="nvidia-live-produce", daemon=True)
     worker.start()
     info_ready.wait()
@@ -827,48 +943,15 @@ def main():
         event_log.close()
         raise producer_error[0]
 
-    try:
-        live = LiveScreen(producer_info["width"], producer_info["height"], event_log)
-        last_frame = None
-        started = False
-        next_present = None
-        while True:
-            if producer_error:
-                raise producer_error[0]
-            depth, batches, produced_done = frame_buffer.snapshot()
-            if not started:
-                live._pump()
-                if batches >= PREFILL_BATCHES or (produced_done and depth > 0):
-                    started = True
-                    next_present = time.perf_counter()
-                elif produced_done:
-                    break
-                else:
-                    time.sleep(0.005)
-                    continue
-            frame = frame_buffer.pop()
-            if frame is None:
-                if last_frame is None:
-                    if produced_done:
-                        break
-                    time.sleep(0.005)
-                    continue
-                if produced_done:
-                    break
-                frame = last_frame
-            live.show_rgb(ctypes.addressof(frame))
-            last_frame = frame
-            next_present += FRAME_INTERVAL_S
-            delay = next_present - time.perf_counter()
-            if delay > 0:
-                time.sleep(delay)
-    finally:
-        stop_display.set()
-        if live is not None:
-            live.close()
-        worker.join()
-        event_log.close()
+    painter = threading.Thread(target=paint, name="nvidia-live-paint", daemon=True)
+    painter.start()
+    paint_ready.wait()
+    painter.join()
+    worker.join()
+    event_log.close()
 
+    if paint_error:
+        raise paint_error[0]
     if producer_error:
         raise producer_error[0]
 
