@@ -11,7 +11,10 @@ with no channel swap. The model still produces 10-frame batches. Those batches
 stay in memory until 4 batches are ready, then frames are shown in order every
 40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
 last frame is held until the next batch arrives. No pygame, no OpenCV, no
-ffplay, no MP4, and no pixel log. No TCP server, no HTTP viewer, no browser.
+ffplay, no MP4, and no pixel log. Timing logs record when Pokka yields audio,
+when a spoken stretch finishes, when that audio enters the avatar, and when
+frames come out. The logs do not store audio samples or frame pixels.
+No TCP server, no HTTP viewer, no browser.
 The live server stays in avatar_live_stream.py.
 """
 import argparse
@@ -277,6 +280,29 @@ def parse_args():
     parser.add_argument("--no-overlap", dest="overlap", action="store_false", default=True)
     parser.add_argument("--time-limit", type=float, default=1200.0)
     return parser.parse_args()
+
+
+class EventLog:
+    def __init__(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.path = path
+        self.handle = open(path, "w", encoding="utf-8", newline="")
+        self.handle.write("unix,t_s,event,samples,frames,stretch_s,pause\n")
+        self.t0 = time.perf_counter()
+        self._lock = threading.Lock()
+
+    def write(self, event, samples="", frames="", stretch_s="", pause=""):
+        now = time.time()
+        t_s = time.perf_counter() - self.t0
+        with self._lock:
+            self.handle.write(
+                f"{now:.6f},{t_s:.6f},{event},{samples},{frames},{stretch_s},{pause}\n"
+            )
+            self.handle.flush()
+
+    def close(self):
+        with self._lock:
+            self.handle.close()
 
 
 class FrameBuffer:
@@ -577,6 +603,8 @@ def main():
     voice_path = os.path.abspath(args.voice) if args.voice else default_voice_path()
 
     deadline = time.time() + float(args.time_limit)
+    log_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "handoff_timing.csv")
+    event_log = EventLog(log_path)
     producer_error = []
     producer_info = {}
     info_ready = threading.Event()
@@ -635,6 +663,7 @@ def main():
                     n = lib.pull_frames(ctx, sess, pull_buf, min(ready, pull_cap))
                     if n <= 0:
                         break
+                    event_log.write("frames_out", frames=n)
                     base = ctypes.addressof(pull_buf)
                     held = []
                     for i in range(n):
@@ -670,10 +699,13 @@ def main():
                     raise RuntimeError("spoken stretch produced 0 samples at 16 kHz")
                 return np.concatenate(out_parts)
 
-            def push_spoken_stretch(parts_24k):
+            def push_spoken_stretch(parts_24k, stretch_started):
                 nonlocal pcm_samples
+                stretch_s = time.perf_counter() - stretch_started
+                event_log.write("stretch_done", stretch_s=f"{stretch_s:.6f}")
                 wav_16k = resample_stretch(parts_24k)
                 pcm_samples += int(wav_16k.size)
+                event_log.write("avatar_push", samples=int(wav_16k.size))
                 lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
                 st = lib.stats(sess)
                 while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
@@ -681,6 +713,7 @@ def main():
                     st = lib.stats(sess)
 
             stretch = []
+            stretch_started = None
             for pcm in tts.stream(
                 text,
                 lang="en",
@@ -692,14 +725,19 @@ def main():
                 arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
                 if not arr.size:
                     continue
-                if not np.any(arr):
+                pause = 0 if np.any(arr) else 1
+                event_log.write("pokka_audio", samples=int(arr.size), pause=pause)
+                if pause:
                     if stretch:
-                        push_spoken_stretch(stretch)
+                        push_spoken_stretch(stretch, stretch_started)
                         stretch = []
+                        stretch_started = None
                     continue
+                if stretch_started is None:
+                    stretch_started = time.perf_counter()
                 stretch.append(arr)
             if stretch:
-                push_spoken_stretch(stretch)
+                push_spoken_stretch(stretch, stretch_started)
             if pcm_samples == 0:
                 raise RuntimeError("no 16 kHz PCM entered the model")
 
@@ -729,6 +767,7 @@ def main():
     worker.start()
     info_ready.wait()
     if producer_error:
+        event_log.close()
         raise producer_error[0]
 
     try:
@@ -771,6 +810,7 @@ def main():
         if live is not None:
             live.close()
         worker.join()
+        event_log.close()
 
     if producer_error:
         raise producer_error[0]
