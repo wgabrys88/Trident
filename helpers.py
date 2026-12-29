@@ -1,1288 +1,1096 @@
-"""Trident voice: Pokka Q8 clones reference.wav from the Jarvis folder above this repo and streams 16 kHz mono s16le PCM over TCP to the NVIDIA avatar server. HTTP captions follow the same phrases. Hearing is WASAPI input, Silero VAD and Parakeet. No local speakers.
-The OpenRouter key is .env in that same Jarvis folder.
-Env: TRIDENT_AVATAR_HOST, TRIDENT_AVATAR_PORT, TRIDENT_AVATAR_CAPTION_URL. Defaults: 192.168.16.31, 1234, http://<host>:8080/caption. Empty caption URL disables captions.
-The NVIDIA server must already listen on TCP 1234 and HTTP 8080.
-main.py re-exports speak(), listen(), ensure_voice() and reflex().
-helpers.py can run without starting Trident. Run python -B setup_trident.py first. helpers.py does not create .venv.
-Each speech run writes avatar/logs/helpers_<run_id>/ with the PCM that was sent, the fMP4 audio and video packets received from the NVIDIA viewer stream before Chrome displays them, timestamps, and manifest.json. Packet files are flushed as they arrive. A WAV copy of the sent PCM is written on close. Open the laptop viewer at http://127.0.0.1:8080/.
-    python -B helpers.py
-    python -B helpers.py --say "Hello from the laptop."
-    python -B helpers.py --say "First part." --pause 3 --say "Second part." --pause 1 --say "Third part." --pause 0
-    python -B helpers.py --say-file script.txt
-    python -B helpers.py --demo
-Each speech run stops itself after --time-limit seconds (default 300 = 5 minutes) and closes the run log.
-"""
-import argparse, collections, ctypes, json, os, queue, re, socket, subprocess, sys, threading, time, urllib.error, urllib.request
-from ctypes import wintypes as W
-from pathlib import Path
+"""NVIDIA speech for Trident V2. Callers use speak().
 
-ROOT = Path(__file__).resolve().parent
+Pokka runs on the CPU. The whole text is one string. Pokka streams audio, and
+each spoken stretch is collected until Pokka's own pause ends it. That whole
+16 kHz stretch is pushed into AvatarForcing. Pokka keeps streaming while the
+avatar steps. The same 16 kHz PCM stays in memory for playback.
+Each raw RGB frame from the model is pulled straight into the buffer the window
+paints. There is no staging copy and no extra frame copy. GDI 24-bit DIBs are
+BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
+with no channel swap. The model still produces 10-frame batches. Those batches
+stay in memory until 4 batches are ready, then frames are shown in order every
+40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
+last frame is held until the next batch arrives. Window painting runs on its own
+thread, started before speech begins, and that thread is pinned to one physical
+CPU core. Audio playback runs on its own thread, started once, and that thread
+is pinned to a separate physical CPU core. The Windows default playback device
+pulls 16 kHz samples on its own clock. That playback thread releases the next
+40 ms of the PCM that entered the model only when a new picture frame is shown.
+A held last frame does not release more audio. The paint thread does not play
+audio. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. The path has
+no RGB conversion.
+No TCP server, no HTTP viewer, no browser.
+"""
+import argparse
+import collections
+import ctypes
+from ctypes import wintypes
+import glob
+import hashlib
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+JARVIS_DIR = os.path.dirname(os.path.dirname(ROOT))
+AF_COMMIT = "193d102b91ccc5e8b77d8508749acfc234936228"
+AF_GGUF_SHA256 = "273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d"
+AF_GGUF_BYTES = 703_769_248
+AVATARFORCING_ABI_VERSION = 1
+AVATARFORCING_LIVE_QUEUE_FULL = -2
+SAMPLE_RATE = 16000
+POKKA_SAMPLE_RATE = 24000
+PREFILL_BATCHES = 4
+FRAME_INTERVAL_S = 0.040
+SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
+_NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+
+
+def default_home_dir():
+    return os.path.join(ROOT, ".avatar_home")
+
 
 def _need_venv():
-    env = ROOT / '.venv'
-    python = env / 'Scripts' / 'python.exe'
-    if not python.is_file(): raise SystemExit('Run python -B setup_trident.py first.')
-    if Path(sys.prefix).resolve() != env.resolve():
-        raise SystemExit(subprocess.call([str(python), *sys.orig_argv[1:]]))
+    env = os.path.join(ROOT, ".venv")
+    python = os.path.join(env, "Scripts", "python.exe")
+    if not os.path.isfile(python):
+        raise SystemExit("Run python -B setup_trident.py first.")
+    if os.path.normcase(os.path.abspath(sys.prefix)) != os.path.normcase(os.path.abspath(env)):
+        raise SystemExit(subprocess.call([python, *sys.orig_argv[1:]]))
 
-if __name__ == '__main__':
-    _need_venv()
 
-_AVATAR_DIR = ROOT / 'avatar'
-if str(_AVATAR_DIR) not in sys.path:
-    sys.path.insert(0, str(_AVATAR_DIR))
-from run_log import LOGGER, RUN, log
-from laptop_receive import AVATAR_HTTP_PORT, LaptopReceiveLogger
+def default_ref_path():
+    return os.path.join(JARVIS_DIR, "wojciech_portrait.png")
 
-KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
-            pageup=0x21, pagedown=0x22, left=0x25, up=0x26, right=0x27, down=0x28, **{f'f{number}': 0x6F + number for number in range(1, 13)})
-HOTWORDS = 'Trident, Grok, Parakeet'
 
-AVATAR_HOST = os.environ.get('TRIDENT_AVATAR_HOST', '192.168.16.31')
-AVATAR_PORT = int(os.environ.get('TRIDENT_AVATAR_PORT', '1234'))
-AVATAR_CAPTION_URL = os.environ.get('TRIDENT_AVATAR_CAPTION_URL', '')
-AVATAR_CHUNK_SAMPLES = 320
-AVATAR_CHUNK_BYTES = 640
-AVATAR_CHUNK_DT = 0.020
-AVATAR_ZERO_CHUNK = b'\x00' * AVATAR_CHUNK_BYTES
-AVATAR_PEAK_CEILING_DBFS = -1.5
-AVATAR_STREAM_GAIN = float(10 ** (3.0 / 20.0))
-AVATAR_STREAM_CEILING = float(10 ** (AVATAR_PEAK_CEILING_DBFS / 20.0))
-AVATAR_STREAM_PREROLL_CHUNKS = 30
-AVATAR_CONSUMED_DELAY_CHUNKS = 6
+def default_voice_path():
+    return os.path.join(JARVIS_DIR, "reference.wav")
 
-PRESENTER_DEMO_SCRIPT = [
-    ('Good morning everyone, and welcome back to our live broadcast today. Today we are testing a clean voice stream from this laptop to the avatar.', 1.5),
-    ('Breaking news is coming in quickly across the tech world this morning. Local AI models now run faster on everyday desktop computers at home.', 1.5),
-    ('When a live presenter speaks, smooth motion and natural lip timing matter most. Even a tiny hesitation can pull your attention away from the story.', 2.5),
-    ('We just took a short natural pause, so the avatar can wake up cleanly again. It should not drop a word or freeze on the first sound of a new sentence.', 1.5),
-    ('Everything you hear right now is made ahead of time and kept in memory. That keeps the steady audio clock from leaving silent holes in a sentence.', 2.0),
-    ('And finally, a quick closing lip check: one, two, three, four, five, six, seven, eight, nine, ten. Pop, boom, mama, papa, baby, bubble, bumper!', 1.5),
-    ('Live stream test complete. Closing connection cleanly now.', 0.0),
-]
 
-def _ended(started, quiet, length, clock, deadline):
-    if deadline is not None and clock >= deadline: return True
-    if started: return quiet >= 0.6 or length >= 20
-    return False
-def _hold(request):
-    if 'text' in request: return 120
-    if 'valve' in request or 'config' in request or 'reflex' in request: return 10
-    return min(float(request.get('seconds') or 60) + 5, 90)
-def _in_device(hostapis, query):
-    api = next(host for host in hostapis if 'WASAPI' in host['name'])
-    dev = api['default_input_device']
-    return dev, query(dev)['max_input_channels']
-def _normalize_speech(text):
-    """Turn raw reply text into plain spoken English: no markdown, links read as their site, symbols and versions said aloud."""
-    text = str(text or '')
-    text = re.sub(r'\[([^\]]+)\]\((?:https?://|www\.)[^)\s]+\)', r'\1', text)
-    text = re.sub(r'(?:https?://(?:www\.)?|www\.)([^\s/<>)\]]+)[^\s<>)\]]*', lambda hit: hit.group(1), text, flags=re.I)
-    text = re.sub(r'(?m)^\s{0,3}#{1,6}\s+', '', text)
-    text = re.sub(r'(?m)^\s*(?:[-*+]|\d+[.)])\s+', '', text)
-    text = re.sub(r'\*\*(.+?)\*\*|__(.+?)__', lambda hit: hit.group(1) or hit.group(2), text)
-    text = text.replace('`', '')
-    text = re.sub(r'(?<!\w)\*(\S(?:.*?\S)?)\*(?!\w)', r'\1', text)
-    text = re.sub(r'\bv(\d+(?:\.\d+)+)\b', lambda hit: 'version ' + hit.group(1).replace('.', ' point '), text, flags=re.I)
-    text = text.replace('%', ' percent').replace('&', ' and ')
-    return ' '.join(text.split())
-def _phrases(text, limit=140, first_limit=80):
-    first = min(first_limit, limit)
-    phrases = []
-    for sentence in re.split(r'(?<=[.!?])\s+', text.strip()):
-        bound = first if not phrases else limit
-        if len(sentence) <= bound:
-            if sentence: phrases.append(sentence)
-            continue
-        piece = ''
-        for clause in re.split(r'(?<=[,;:])\s+|\s+(?:\u2014|-)\s+', sentence):
-            bound = first if not phrases else limit
-            if piece and len(piece) + 1 + len(clause) > bound:
-                phrases.append(piece)
-                piece = clause
-            else: piece = f'{piece} {clause}'.strip()
-        if piece: phrases.append(piece)
-    merged = []
-    for phrase in phrases:
-        bound = first if len(merged) == 1 else limit + 20
-        if merged and min(len(merged[-1]), len(phrase)) < 20 and len(merged[-1]) + 1 + len(phrase) <= bound:
-            merged[-1] += ' ' + phrase
-        else: merged.append(phrase)
-    return merged
-def _append_heard(path, text, stamp=None):
-    cleaned = ' '.join(str(text).split()).strip()
-    if not cleaned or not path: return False
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with open(target, 'a', encoding='utf-8') as handle:
-        handle.write(f'[{stamp or time.strftime("%H:%M:%S")}] {cleaned}\n')
-    return True
-def _parse_hotkey(spec):
-    mods_map = dict(alt=0x0001, ctrl=0x0002, control=0x0002, shift=0x0004, win=0x0008, super=0x0008)
-    mods, vk = 0x4000, None
-    for part in (token.strip().lower() for token in str(spec).split('+') if token.strip()):
-        if part in mods_map: mods |= mods_map[part]
-        elif vk is not None: raise ValueError(f'hotkey has more than one key: {spec}')
-        elif len(part) == 1 and part.isalnum(): vk = ord(part.upper())
-        elif part in KEYS: vk = KEYS[part]
-        else: raise ValueError(f'unknown hotkey token {part!r} in {spec!r}')
-    if vk is None: raise ValueError(f'hotkey is missing a key: {spec}')
-    return mods, vk
-def _hotkey_loop(spec, on_toggle, stop):
-    mods, vk = _parse_hotkey(spec)
-    api = ctypes.WinDLL('user32', use_last_error=True)
-    if not api.RegisterHotKey(None, 1, mods, vk):
-        raise OSError(f'hotkey {spec!r} failed to register (err={ctypes.get_last_error()})')
-    class _Msg(ctypes.Structure):
-        _fields_ = [('hwnd', W.HWND), ('message', W.UINT), ('wparam', W.WPARAM), ('lparam', W.LPARAM), ('time', W.DWORD), ('pt', W.POINT)]
-    msg = _Msg()
-    try:
-        while not stop.is_set():
-            while api.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1):
-                if msg.message == 0x0312 and msg.wparam == 1: on_toggle()
-            stop.wait(0.05)
-    finally:
-        api.UnregisterHotKey(None, 1)
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-class _EarSegmenter:
-    """Segments 0.1 s 16 kHz frames on a 0.6 s pause or 10-12 s dip during continuous speech."""
-    def __init__(self, pause_frames=6, soft_frames=100, hard_frames=120, overlap_frames=3, preroll=5):
-        from collections import deque
-        self.pause_frames, self.soft_frames, self.hard_frames, self.overlap_frames = pause_frames, soft_frames, hard_frames, overlap_frames
-        self.recent, self.utterance, self.quiet, self.barge_in = deque(maxlen=preroll), [], 0, False
-    def feed(self, frame, has_speech):
-        import numpy as np
-        self.recent.append(frame)
-        if not self.utterance:
-            if has_speech:
-                self.utterance.extend(self.recent)
-                self.quiet = 0
-                self.barge_in = True
+
+def gguf_matches(path):
+    return (
+        os.path.isfile(path)
+        and os.path.getsize(path) == AF_GGUF_BYTES
+        and sha256_file(path) == AF_GGUF_SHA256
+    )
+
+
+def home_paths(home):
+    dll_name = "avatarforcing.dll" if os.name == "nt" else "libavatarforcing.so"
+    return {
+        "home": home,
+        "ready": os.path.join(home, ".ready"),
+        "src_dir": os.path.join(home, "src"),
+        "build_dir": os.path.join(home, "build"),
+        "dll": os.path.join(home, "build", dll_name),
+        "gguf": os.path.join(home, "models", "avatarforcing-f16.gguf"),
+    }
+
+
+def is_home_ready(home):
+    p = home_paths(home)
+    if not (os.path.isfile(p["ready"]) and os.path.isfile(p["dll"]) and os.path.isfile(p["gguf"])):
+        return False
+    with open(p["ready"], "r", encoding="utf-8") as handle:
+        stamp = json.load(handle)
+    if stamp.get("commit") != AF_COMMIT:
+        return False
+    return gguf_matches(p["gguf"])
+
+
+def find_cuda_bin():
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        return os.path.dirname(os.path.abspath(nvcc))
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path and os.path.isfile(os.path.join(cuda_path, "bin", "nvcc.exe")):
+        return os.path.join(cuda_path, "bin")
+    candidates = sorted(
+        glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin\nvcc.exe"),
+        reverse=True,
+    )
+    if candidates:
+        return os.path.dirname(candidates[0])
+    return None
+
+
+def portrait_size(path):
+    out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=p=0", path,
+        ],
+        text=True,
+        **_NO_WINDOW,
+    ).strip()
+    width_s, height_s = out.split(",")[:2]
+    return int(width_s), int(height_s)
+
+
+def resolve_ref(explicit):
+    path = os.path.abspath(explicit) if explicit else default_ref_path()
+    if not os.path.isfile(path):
+        raise SystemExit(f"portrait not found: {path}")
+    width, height = portrait_size(path)
+    if (width, height) != (512, 512):
+        raise SystemExit(f"portrait must be 512x512, got {width}x{height}: {path}")
+    return path
+
+
+class AvatarForcingLib:
+    def __init__(self, dll_path):
+        self._dll_handles = []
+        if os.name == "nt":
+            cuda_bin = find_cuda_bin()
+            if cuda_bin and os.path.isdir(cuda_bin):
+                self._dll_handles.append(os.add_dll_directory(cuda_bin))
+            dll_dir = os.path.dirname(os.path.abspath(dll_path))
+            if os.path.isdir(dll_dir):
+                self._dll_handles.append(os.add_dll_directory(dll_dir))
+
+        lib = ctypes.CDLL(dll_path)
+        self.lib = lib
+        lib.avatarforcing_abi_version.argtypes = []
+        lib.avatarforcing_abi_version.restype = ctypes.c_int
+        lib.avatarforcing_load.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        lib.avatarforcing_load.restype = ctypes.c_void_p
+        lib.avatarforcing_free.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_free.restype = None
+        lib.avatarforcing_last_error.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_last_error.restype = ctypes.c_char_p
+        lib.avatarforcing_free_string.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_free_string.restype = None
+        lib.avatarforcing_info_json.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_info_json.restype = ctypes.c_void_p
+        lib.avatarforcing_session_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+        lib.avatarforcing_session_open.restype = ctypes.c_void_p
+        lib.avatarforcing_session_push_phrase.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+        ]
+        lib.avatarforcing_session_push_phrase.restype = ctypes.c_int64
+        lib.avatarforcing_session_step.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_session_step.restype = ctypes.c_int64
+        lib.avatarforcing_session_frames_ready.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_session_frames_ready.restype = ctypes.c_int
+        lib.avatarforcing_session_pull_frames.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        lib.avatarforcing_session_pull_frames.restype = ctypes.c_int
+        lib.avatarforcing_session_stats_json.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_session_stats_json.restype = ctypes.c_void_p
+        lib.avatarforcing_session_close.argtypes = [ctypes.c_void_p]
+        lib.avatarforcing_session_close.restype = None
+        abi = lib.avatarforcing_abi_version()
+        if abi != AVATARFORCING_ABI_VERSION:
+            raise RuntimeError(f"Unsupported avatarforcing ABI version {abi} (expected {AVATARFORCING_ABI_VERSION})")
+
+    def take_string(self, ptr):
+        if not ptr:
             return None
-        self.utterance.append(frame)
-        self.quiet = 0 if has_speech else self.quiet + 1
-        if self.quiet >= self.pause_frames:
-            pcm = np.concatenate(self.utterance)
-            self.utterance.clear()
-            self.quiet = 0
-            return pcm, 'pause'
-        if len(self.utterance) >= self.soft_frames and self.quiet >= 2:
-            pcm = np.concatenate(self.utterance)
-            self.utterance = self.utterance[-self.overlap_frames:] if self.overlap_frames else []
-            self.quiet = 0
-            return pcm, 'chunk'
-        if len(self.utterance) >= self.hard_frames:
-            window = self.utterance[self.soft_frames - 1:]
-            dip = min(range(len(window)), key=lambda index: float(window[index] @ window[index]))
-            split = (self.soft_frames - 1) + dip + 1
-            pcm = np.concatenate(self.utterance[:split])
-            self.utterance = self.utterance[max(0, split - self.overlap_frames):]
-            self.quiet = 0
-            return pcm, 'chunk'
-        return None
-    def reset(self):
-        self.recent.clear()
-        self.utterance.clear()
-        self.quiet = 0
-        self.barge_in = False
-
-class _ChunkAssembler:
-    def __init__(self):
-        self.parts = []
-    def push(self, words, kind):
-        text = ' '.join(str(words or '').split()).strip()
-        if text: self.parts.append(text)
-        if kind == 'pause':
-            full = ' '.join(self.parts).strip()
-            self.parts.clear()
-            return full, True
-        return '', False
-    def flush(self):
-        full = ' '.join(self.parts).strip()
-        self.parts.clear()
-        return full
-
-OWN = re.compile(r'^\[\d\d:\d\d:\d\d\] \[trident-fast\]')
-FAST_SYSTEM = (
-    'You are Trident, a living organism on the owner\'s Windows computer, answering by voice. '
-    'You get the transcript of what was heard (heard.txt), the tail of your latest life journal (your own recent thoughts, replies and tool results) '
-    'and notes from your workspace. Answer as Trident in the first person, in one to three concise, natural spoken sentences of plain spoken English: no markdown, no bullet lists, no emoji, no code blocks, no raw URLs, and write numbers and symbols the way they are spoken. '
-    'Stay in sync with what you were thinking and doing according to the journal and notes, and with what you already answered in lines marked [trident-fast]. '
-    'Use only what the transcript, journal and notes say; never invent facts, and never claim an action you did not take. '
-    'If a request needs research, tools, file edits or deeper work that you cannot do right now in a spoken reply, answer naturally and honestly in your own words: share what you already know or say you need a moment to check, without pretending you already did it. '
-    'Speech transcripts contain recognition errors, so read for meaning.')
-
-def _key():
-    return (ROOT.parent / '.env').read_text(encoding='utf-8').strip()
-def _post(url, payload, timeout=60):
-    request = urllib.request.Request(url, json.dumps(payload).encode('utf-8'), {'Authorization': 'Bearer ' + _key(), 'Content-Type': 'application/json'})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as reply: return json.load(reply)
-    except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
-def _jev(state, questions):
-    return _post('https://openrouter.ai/api/alpha/decisions', dict(model='typesafe/jev-1.14', state=state, questions=questions), timeout=30)
-def _tail(path, limit):
-    text = Path(path).read_text(encoding='utf-8', errors='replace')
-    if len(text) <= limit: return text.strip()
-    cut = text[-limit:]
-    return '...' + cut[cut.find('\n') + 1:].strip()
-def _mind(work, heard, heard_chars=12000, journal_chars=6000, notes_chars=6000, note_chars=2000):
-    work, heard = Path(work), Path(heard)
-    transcript = _tail(heard, heard_chars) if heard.is_file() else ''
-    journals = sorted(work.glob('life_*.md'), key=lambda path: path.stat().st_mtime)
-    journal = journals[-1] if journals else None
-    notes, left = [], notes_chars
-    others = sorted((path for path in work.glob('*.md') if not path.name.startswith('life_') and path.name.lower() != 'readme.md'),
-                    key=lambda path: path.stat().st_mtime, reverse=True)
-    for path in others:
-        if left <= 200: break
-        text = _tail(path, min(note_chars, left))
-        notes.append(f'--- {path.name} ---\n{text}')
-        left -= len(text)
-    journal_tail = _tail(journal, journal_chars) if journal else ''
-    return dict(heard=transcript, journal=journal.name if journal else '', journal_tail=journal_tail, notes='\n\n'.join(notes))
-def _fast_payload(new_speech, mind):
-    parts = [f'HEARD TRANSCRIPT (recent part of heard.txt):\n{mind["heard"] or "(empty)"}',
-             f'YOUR LATEST JOURNAL ({mind["journal"] or "none"}), tail:\n{mind["journal_tail"] or "(none)"}',
-             f'YOUR WORKSPACE NOTES:\n{mind["notes"] or "(none)"}',
-             f'NEW SPEECH TO ANSWER NOW:\n{new_speech}']
-    return dict(model='openai/gpt-6-luna', reasoning_effort='none', max_tokens=300,
-                messages=[dict(role='system', content=FAST_SYSTEM), dict(role='user', content='\n\n'.join(parts))])
-def _iter_sse_deltas(lines, abort=None):
-    for raw in lines:
-        if abort is not None and abort.is_set(): break
-        line = (raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
-        if not line or not line.startswith('data:'): continue
-        data = line[5:].strip()
-        if data == '[DONE]': break
-        event = json.loads(data)
-        choices = event.get('choices') or []
-        if not choices: continue
-        delta = choices[0].get('delta') or {}
-        content = delta.get('content')
-        if isinstance(content, list):
-            content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
-        if content: yield str(content)
-def _post_chat_stream(payload, timeout=60, abort=None):
-    body = dict(payload, stream=True)
-    request = urllib.request.Request(
-        'https://openrouter.ai/api/v1/chat/completions',
-        json.dumps(body).encode('utf-8'),
-        {'Authorization': 'Bearer ' + _key(), 'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as reply:
-            yield from _iter_sse_deltas(reply, abort=abort)
-    except urllib.error.HTTPError as refusal:
-        raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
-def _stream_phrases(deltas, first_limit=80, limit=140, abort=None):
-    buf, yielded = '', 0
-    sent_re = re.compile(r'^(.*?[.!?])\s+(.*)$', re.S)
-    clause_re = re.compile(r'(?<=[,;:])\s+|\s+(?:\u2014|-)\s+')
-    def emit(text):
-        nonlocal yielded
-        for phrase in _phrases(_normalize_speech(text), limit=limit, first_limit=first_limit if yielded == 0 else limit):
-            if phrase:
-                yielded += 1
-                yield phrase
-    for delta in deltas:
-        if abort is not None and abort.is_set(): break
-        if not delta: continue
-        buf += str(delta)
-        while True:
-            hit = sent_re.match(buf)
-            if hit:
-                head, buf = hit.group(1).strip(), hit.group(2)
-                if head: yield from emit(head)
-                continue
-            bound = first_limit if yielded == 0 else limit
-            if len(buf) >= bound:
-                splits = [m for m in clause_re.finditer(buf) if m.start() >= 25]
-                if splits:
-                    cut_at = splits[0] if yielded == 0 else splits[-1]
-                    head, buf = buf[:cut_at.start()].strip(), buf[cut_at.end():]
-                    if head:
-                        yield from emit(head)
-                        continue
-                if len(buf) >= bound + 40:
-                    ws = buf.rfind(' ', 25, bound)
-                    if ws > 0:
-                        head, buf = buf[:ws].strip(), buf[ws + 1:]
-                        if head:
-                            yield from emit(head)
-                            continue
-            break
-    if buf.strip() and not (abort is not None and abort.is_set()):
-        yield from emit(buf.strip())
-def _fast_stream(new_speech, mind, abort=None):
-    return _post_chat_stream(_fast_payload(new_speech, mind), abort=abort)
-
-class _EarGate:
-    def __init__(self, heard, work=None, debounce=4.5, settle=0.4, context_lines=25, clock=time.monotonic, speak_stream_fn=None):
-        self.heard = Path(heard)
-        self.work = Path(work) if work else self.heard.parent
-        self.speak_stream_fn = speak_stream_fn
-        self.debounce, self.settle, self.context_lines, self.clock = debounce, settle, context_lines, clock
-        initial = self.heard.stat().st_size if self.heard.is_file() else 0
-        self.pending_offset = self.last_checked_size = self.last_size = initial
-        self.last_change = self.first_unseen = 0.0
-        self.last = None
-    def step(self, immediate=False):
-        if not self.heard.is_file(): return None
-        size = self.heard.stat().st_size
-        if size <= self.last_checked_size: return None
-        now_t = self.clock()
-        if size != self.last_size:
-            if not self.first_unseen: self.first_unseen = now_t
-            self.last_size, self.last_change = size, now_t
-        quiet_enough = immediate or (now_t - self.last_change) >= self.settle
-        debounced = bool(self.first_unseen) and (now_t - self.first_unseen) >= self.debounce
-        if not (quiet_enough or debounced): return None
-        raw = self.heard.read_bytes()
-        end_pos = raw.rfind(b'\n', self.pending_offset, size)
-        if end_pos < 0: return None
-        end_pos += 1
-        lines = raw[self.pending_offset:end_pos].decode('utf-8', 'replace').splitlines()
-        unread = '\n'.join(line for line in lines if line.strip() and not OWN.match(line)).strip()
-        self.first_unseen = 0.0
-        if not unread:
-            self.pending_offset = self.last_checked_size = end_pos
-            return 'own' if any(line.strip() for line in lines) else None
-        prior = raw[:self.pending_offset].decode('utf-8', 'replace').splitlines()[-self.context_lines:]
-        mind = _mind(self.work, self.heard)
-        state = dict(recent_transcript='\n'.join(prior) if prior else '(none)', new_speech=unread,
-                     trident_journal_tail=mind['journal_tail'] or '(none)', trident_workspace_notes=mind['notes'] or '(none)')
-        questions = dict(
-            route=dict(
-                type='choice',
-                instructions='Trident is a living organism that hears through a speech transcript; lines can be cut by pauses and contain recognition errors. '
-                             'Lines marked [trident-fast] are spoken replies Trident already gave. '
-                             'Decide whether Trident should ignore new_speech or answer it out loud right now, using recent_transcript and its journal and notes for background.',
-                criteria=dict(
-                    ignore=dict(what='Not meant for Trident, or nothing new to answer.',
-                                examples=['background noise, TV, YouTube, music, ads or video audio',
-                                          'people talking to each other, not to Trident (including talking about Trident in the third person)',
-                                          'stray filler, throat clearing or fragments with no meaning',
-                                          'an immediate mic echo or STT duplicate of a line Trident just answered (not someone asking again)']),
-                    answer=dict(what='Someone is talking to Trident (directly or continuing an active exchange with Trident) and expects a spoken reply right now, whether simple, tricky, a recap or a big task.',
-                                examples=['a greeting, question or remark addressed to Trident',
-                                          'a follow-up in an active conversation or X Space Trident is taking part in',
-                                          'a question about what Trident just said, did or thinks, even if asked again for a recap',
-                                          'a request for research, code, files or a bigger task — Trident still replies out loud right now']))),
-            addressed=dict(
-                type='noul',
-                instructions='Is new_speech addressed to Trident, or a turn in an active conversation or X Space Trident is taking part in?',
-                criteria={'true': 'Someone speaks to Trident, asks it something, or continues a conversation or Space it is in.',
-                          'false': 'Background audio, media playback, or people talking among themselves without Trident.'}),
-            unfinished=dict(
-                type='noul',
-                instructions='Does new_speech stop in the middle of a sentence, so that the speaker is probably still talking and the next words are needed?',
-                criteria={'true': 'The last line ends mid-thought, for example on a conjunction, article or unfinished question.',
-                          'false': 'The speech is a complete thought, or it is background that needs no answer.'}))
-        reply = _jev(state, questions)
-        answers = reply.get('answers') or {}
-        route, addressed, unfinished = answers.get('route') or {}, answers.get('addressed') or {}, answers.get('unfinished') or {}
-        choice = route.get('choice') if route.get('choice') in ('ignore', 'answer') else 'ignore'
-        if choice == 'answer' and addressed.get('type') == 'noul' and addressed.get('noul', 1) < 0.3: choice = 'ignore'
-        self.last = dict(route=choice, probabilities=route.get('probabilities'), confidence=route.get('confidence'),
-                         addressed=addressed.get('noul'), unfinished=unfinished.get('noul'), new_speech=unread, usage=reply.get('usage'))
-        self.last_checked_size = end_pos
-        if choice == 'answer' and unfinished.get('noul', 0) >= 0.7 and len(unread) < 1500:
-            self.last['route'] = 'wait'
-            return 'wait'
-        self.pending_offset = end_pos
-        if choice == 'answer':
-            collected = []
-            def make_phrases(abort):
-                def tee():
-                    for delta in _fast_stream(unread, mind, abort=abort):
-                        collected.append(delta)
-                        yield delta
-                return _stream_phrases(tee(), abort=abort)
-            self.speak_stream_fn(make_phrases)
-            answer = ' '.join(''.join(collected).split())
-            if answer:
-                _append_heard(self.heard, '[trident-fast] ' + answer)
-                self.last['answer'] = answer
-        return choice
-
-def reflex(state='status'):
-    """Toggle or query the voice server's live Jev + GPT-6 Luna reflex ('on', 'off', or 'status')."""
-    return _audio(reflex=state)
-
-def _publish(address):
-    target = ROOT / '.venv' / 'audio.pipe'
-    target.parent.mkdir(exist_ok=True)
-    temp = target.with_name(target.name + '.tmp')
-    temp.write_text(address, encoding='utf-8')
-    os.replace(temp, target)
-def _lock_file(name, wait):
-    import msvcrt
-    path = ROOT / '.venv' / name
-    path.parent.mkdir(exist_ok=True)
-    handle = open(path, 'a+b')
-    while True:
         try:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            return handle
-        except OSError:
-            if not wait:
-                handle.close()
-                return None
-            time.sleep(0.05)
-def _unlock_file(handle):
-    import msvcrt
-    handle.seek(0)
-    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    handle.close()
-def _serve(listener, respond, limit, stop_all=None):
-    one_at_a_time = threading.Lock()
-    def answer(pipe):
-        with pipe:
-            request = json.loads(pipe.recv_bytes())
-            bound = limit(request) if callable(limit) else limit
-            box, stop = queue.Queue(1), threading.Event()
-            def run():
-                ole32 = ctypes.windll.ole32
-                ole32.CoInitializeEx(None, 0)
-                try:
-                    box.put(respond(request, stop))
-                except Exception as error:
-                    box.put(dict(error=f'{type(error).__name__}: {error}'))
-                finally:
-                    ole32.CoUninitialize()
-            with one_at_a_time:
-                worker = threading.Thread(target=run, daemon=True)
-                worker.start()
-                worker.join(bound)
-                if worker.is_alive():
-                    stop.set()
-                    worker.join(5)
-                reply = box.get_nowait() if not worker.is_alive() and not box.empty() else dict(error='the audio pipe was released')
-            pipe.send_bytes(json.dumps(reply).encode())
-    while stop_all is None or not stop_all.is_set():
-        try:
-            pipe = listener.accept()
-        except (OSError, EOFError):
-            break
-        threading.Thread(target=answer, args=(pipe,), daemon=True).start()
-
-def speak(text):
-    """Stream English speech using reference.wav beside the Trident folder. An interruption stops playback and the next listen() returns the words."""
-    if not (ROOT.parent / 'reference.wav').is_file(): raise FileNotFoundError(ROOT.parent / 'reference.wav')
-    _audio(text=text)
-def listen(seconds=60):
-    """Return one spoken English utterance, or an empty string if no speech starts within that many seconds."""
-    return _audio(seconds=seconds)
-
-def _audio(**request):
-    from multiprocessing.connection import Client
-    address = (ROOT / '.venv' / 'audio.pipe').read_text(encoding='utf-8').strip()
-    with Client(address) as pipe:
-        pipe.send_bytes(json.dumps(request).encode())
-        reply = json.loads(pipe.recv_bytes())
-        if 'error' in reply: raise RuntimeError(reply['error'])
-        return reply['text']
-
-class _WinHighResTimer:
-    def __enter__(self):
-        self.winmm = ctypes.WinDLL('winmm')
-        self.winmm.timeBeginPeriod(1)
-        return self
-    def __exit__(self, *exc):
-        self.winmm.timeEndPeriod(1)
-
-class _CaptionClient:
-    def __init__(self, url):
-        self.url = (url or '').strip()
-        self._q = queue.Queue()
-        self._stop = threading.Event()
-        self._thread = None
-    def start(self):
-        if not self.url: return
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-    def post(self, text):
-        if self.url:
-            log(f'Caption post {text!r}', tag='CAPTION', event='caption_post', data={'text': text, 'url': self.url})
-            self._q.put(text)
-    def _send_once(self, text):
-        body = json.dumps({'text': text}).encode('utf-8')
-        req = urllib.request.Request(self.url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            resp.read()
-    def _run(self):
-        while not self._stop.is_set() or not self._q.empty():
-            try: text = self._q.get(timeout=0.1)
-            except queue.Empty: continue
-            while not self._q.empty():
-                text = self._q.get_nowait()
-            self._send_once(text)
-    def stop(self):
-        if not self.url: return
-        self.post('')
-        self._stop.set()
-        self._thread.join(timeout=3.0)
-
-_RECEIVER = None
-
-def _start_laptop_run_log(host):
-    global _RECEIVER
-    LOGGER.init(log_dir=str(ROOT / 'avatar' / 'logs'), role='laptop-helpers')
-    log(
-        f'helpers argv {sys.argv}',
-        tag='STARTUP',
-        event='startup_argv',
-        data={'argv': list(sys.argv), 'pid': os.getpid(), 'host': host},
-    )
-    RUN.start_media(sample_rate=16000)
-    _RECEIVER = LaptopReceiveLogger(host)
-    try:
-        _RECEIVER.start()
-    except Exception:
-        _stop_laptop_run_log()
-        raise
-
-def _stop_laptop_run_log():
-    global _RECEIVER
-    if _RECEIVER is not None:
-        _RECEIVER.stop()
-        _RECEIVER = None
-    LOGGER.close()
-
-def _read_nvidia_health(host):
-    url = f'http://{host}:{AVATAR_HTTP_PORT}/health'
-    with urllib.request.urlopen(url, timeout=5.0) as resp:
-        return json.load(resp)
-
-def _wait_for_nvidia_drain(host, expired):
-    log(
-        f'Laptop send queue empty; waiting for NVIDIA stream drain from {host}',
-        tag='DRAIN',
-        event='receive_drain_wait',
-        data={'host': host},
-    )
-    saw_speech = False
-    while not expired.is_set():
-        health = _read_nvidia_health(host)
-        pacer = health['pacer']
-        in_speech = bool(pacer['in_speech'])
-        audio_q = int(pacer['audio_queue_depth'])
-        speech_blocks = int(pacer['speech_blocks_emitted'])
-        if in_speech or speech_blocks > 0:
-            if not saw_speech:
-                log(
-                    f'NVIDIA speech playback observed in_speech={in_speech} audio_q={audio_q} speech_blocks={speech_blocks}',
-                    tag='DRAIN',
-                    event='receive_drain_speech',
-                    data={'in_speech': in_speech, 'audio_q': audio_q, 'speech_blocks': speech_blocks},
-                )
-            saw_speech = True
-        if saw_speech and not in_speech:
-            break
-        time.sleep(0.05)
-    if expired.is_set():
-        log('NVIDIA drain wait stopped by time limit', tag='DRAIN', event='receive_drain_expired')
-        return
-    drain_unix = time.time()
-    log(
-        'NVIDIA pacer drained; waiting for in-flight receive fragment',
-        tag='DRAIN',
-        event='receive_drain_pacer_idle',
-        data={'drain_unix': drain_unix},
-    )
-    while not expired.is_set():
-        if _RECEIVER.failed is not None:
-            raise ConnectionError('NVIDIA viewer stream failed during drain') from _RECEIVER.failed
-        last_unix = _RECEIVER.last_fragment_unix
-        if last_unix is not None and last_unix >= drain_unix:
-            log(
-                'Laptop receive caught the drained NVIDIA stream',
-                tag='DRAIN',
-                event='receive_drain_complete',
-                data={'drain_unix': drain_unix, 'last_fragment_unix': last_unix},
-            )
-            return
-        time.sleep(0.05)
-
-def _arm_speech_time_limit(seconds, on_expire):
-    limit = float(seconds or 0.0)
-    cancel = threading.Event()
-    if limit <= 0:
-        return cancel
-    def watch():
-        if cancel.wait(limit):
-            return
-        try:
-            on_expire()
+            return ctypes.string_at(ptr).decode("utf-8", errors="replace")
         finally:
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
-                if cancel.is_set():
-                    return
-                time.sleep(0.2)
-            _stop_laptop_run_log()
-            os._exit(0)
-    threading.Thread(target=watch, name='SpeechTimeLimit', daemon=True).start()
-    return cancel
+            self.lib.avatarforcing_free_string(ptr)
 
-class _AvatarTcpPacer:
-    def __init__(self, host, port, chunk_queue, captions=None):
-        self.host = host
-        self.port = int(port)
-        self.queue = chunk_queue
-        self.captions = captions
-        self.stop_event = threading.Event()
-        self.connected = threading.Event()
-        self.failed = None
-        self.sock = None
-        self.thread = None
-    def _connect(self):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(3.0)
-        sock.connect((self.host, self.port))
-        sock.settimeout(5.0)
-        self.sock = sock
-        self.connected.set()
-    def _run(self):
-        with _WinHighResTimer():
-            try:
-                self._connect()
-            except OSError as error:
-                self.failed = error
-                return
-            next_tick = time.perf_counter()
-            last_caption = None
-            try:
-                while not self.stop_event.is_set():
-                    now = time.perf_counter()
-                    wait = next_tick - now
-                    if wait > 0:
-                        if wait > 0.003: time.sleep(wait - 0.002)
-                        while time.perf_counter() < next_tick: pass
-                    elif wait < -0.25:
-                        next_tick = time.perf_counter()
-                    next_tick += AVATAR_CHUNK_DT
-                    if self.queue:
-                        payload, caption = self.queue.popleft()
-                    else:
-                        payload, caption = AVATAR_ZERO_CHUNK, ''
-                    if self.captions is not None and caption != last_caption:
-                        last_caption = caption
-                        self.captions.post(caption)
-                    self.sock.sendall(payload)
-                    RUN.write_sent(payload)
-            finally:
-                self.sock.shutdown(socket.SHUT_WR)
-                self.sock.close()
-                self.sock = None
-                self.connected.clear()
-    def start(self):
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-    def stop(self):
-        self.stop_event.set()
-        if self.thread: self.thread.join(timeout=5.0)
+    def last_error(self, ctx):
+        raw = self.lib.avatarforcing_last_error(ctx)
+        return raw.decode("utf-8", errors="replace") if raw else ""
 
-def _resolve_avatar_target(host=None, port=None, caption_url=None):
-    target_host = host or AVATAR_HOST
-    target_port = int(port if port is not None else AVATAR_PORT)
-    if caption_url is None:
-        target_cap = AVATAR_CAPTION_URL if AVATAR_CAPTION_URL else f'http://{target_host}:8080/caption'
-    else:
-        target_cap = caption_url
-    return target_host, target_port, target_cap
+    def load(self, gguf_path, options_dict):
+        err_ptr = ctypes.c_void_p(0)
+        opts_b = json.dumps(options_dict).encode("utf-8")
+        ctx = self.lib.avatarforcing_load(gguf_path.encode("utf-8"), opts_b, ctypes.byref(err_ptr))
+        if not ctx:
+            msg = self.take_string(err_ptr.value) or "unknown error"
+            raise RuntimeError(f"avatarforcing_load failed: {msg}")
+        return ctx
 
-def _init_pokka(max_ref_seconds=5.0):
-    ref = ROOT.parent / 'reference.wav'
-    if not ref.is_file(): raise FileNotFoundError(ref)
+    def info(self, ctx):
+        s = self.take_string(self.lib.avatarforcing_info_json(ctx))
+        return json.loads(s) if s else {}
+
+    def open_session(self, ctx, portrait_path, options_dict):
+        opts_b = json.dumps(options_dict).encode("utf-8")
+        sess = self.lib.avatarforcing_session_open(ctx, portrait_path.encode("utf-8"), opts_b)
+        if not sess:
+            raise RuntimeError(f"avatarforcing_session_open failed: {self.last_error(ctx)}")
+        return sess
+
+    def push_phrase(self, ctx, sess, samples_f32, sample_rate, at_frame=-1):
+        import numpy as np
+        samples = np.ascontiguousarray(samples_f32, dtype=np.float32).reshape(-1)
+        n = int(samples.size)
+        if n == 0:
+            raise RuntimeError("avatar phrase has no samples")
+        c_ptr = samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        rc = self.lib.avatarforcing_session_push_phrase(sess, c_ptr, n, sample_rate, at_frame)
+        if rc == -1:
+            raise RuntimeError(f"avatarforcing_session_push_phrase failed: {self.last_error(ctx)}")
+        return int(rc)
+
+    def step(self, ctx, sess):
+        rc = int(self.lib.avatarforcing_session_step(sess))
+        if rc == -1:
+            raise RuntimeError(f"avatarforcing_session_step failed: {self.last_error(ctx)}")
+        return rc
+
+    def frames_ready(self, sess):
+        return int(self.lib.avatarforcing_session_frames_ready(sess))
+
+    def pull_frames(self, ctx, sess, dst_buf, max_frames):
+        rc = int(self.lib.avatarforcing_session_pull_frames(sess, dst_buf, max_frames))
+        if rc < 0:
+            raise RuntimeError(f"avatarforcing_session_pull_frames failed: {self.last_error(ctx)}")
+        return rc
+
+    def stats(self, sess):
+        s = self.take_string(self.lib.avatarforcing_session_stats_json(sess))
+        return json.loads(s) if s else {}
+
+
+def load_pokka_cpu(voice_path, max_ref_seconds):
     from pokka.inference.tts import PokkaTTS
-    tts = PokkaTTS.from_pretrained()
+
+    if not os.path.isfile(voice_path):
+        raise SystemExit(f"reference wav not found: {voice_path}")
+    tts = PokkaTTS.from_pretrained(backend="cpu")
+    resolved = str(tts.backend)
+    engine_backend = str(tts.model.engine.backend)
+    if resolved != "cpu" or engine_backend != "cpu":
+        raise SystemExit(
+            f"Pokka CPU backend required, got tts.backend={resolved!r} engine.backend={engine_backend!r}"
+        )
     seconds = float(max_ref_seconds)
     if seconds <= 0:
-        import soundfile as sf
-        seconds = float(sf.info(str(ref)).duration)
-    voice = tts.encode_voice(str(ref), max_seconds=seconds)
+        raise SystemExit("max_ref_seconds must be positive")
+    voice = tts.encode_voice(voice_path, max_seconds=seconds)
+    sample_rate = int(getattr(tts, "SAMPLE_RATE", PokkaTTS.SAMPLE_RATE))
+    if sample_rate != POKKA_SAMPLE_RATE:
+        raise SystemExit(f"Pokka sample rate must be {POKKA_SAMPLE_RATE}, got {sample_rate}")
     return tts, voice
 
-def _stream_gain_16k(wav):
-    import numpy as np
-    if wav.size == 0: return wav
-    y = wav * AVATAR_STREAM_GAIN
-    knee = 0.75 * AVATAR_STREAM_CEILING
-    mag = np.abs(y)
-    over = mag > knee
-    if np.any(over):
-        headroom = AVATAR_STREAM_CEILING - knee
-        y = np.where(over, np.sign(y) * (knee + headroom * np.tanh((mag - knee) / headroom)), y)
-    return y.astype(np.float32, copy=False)
 
-def _resolve_pokka_lang(lang='en', variety=None):
-    code = (lang or 'en').strip()
-    var = (variety or '').strip() or None
-    if var is None and code.lower() == 'en':
-        var = 'en-US'
-    return code, var
+MAX_REF_SECONDS = 5.0
+CFG_SCALE = 1.0
+SEED = 108
+NFE = 3
+BACKEND = "cuda"
+OVERLAP = True
+TIME_LIMIT_S = 1200.0
 
-def _pokka_stream_to_queue(tts, voice, text, queue_out, caption=None, abort=None, preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS, lang='en', variety=None):
-    """Stream Pokka Q8 24 kHz live chunks through stateful soxr (24->16 kHz) straight into the 20 ms TCP queue."""
-    import numpy as np, soxr
-    resampler = soxr.ResampleStream(24000, 16000, 1, dtype='float32')
-    label = text if caption is None else caption
-    tail = np.empty(0, dtype=np.float32)
-    pending = []
-    started = False
-    emitted = 0
 
-    def push_16k(wav_16k):
-        nonlocal tail, started, emitted
-        if wav_16k.size == 0: return
-        wav_16k = _stream_gain_16k(wav_16k)
-        buf = np.concatenate((tail, wav_16k)) if tail.size else wav_16k
-        n_full = buf.size // AVATAR_CHUNK_SAMPLES
-        if n_full == 0:
-            tail = buf
-            return
-        usable = buf[:n_full * AVATAR_CHUNK_SAMPLES]
-        tail = buf[n_full * AVATAR_CHUNK_SAMPLES:]
-        raw = np.round(np.clip(usable, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
-        chunks = [(raw[off:off + AVATAR_CHUNK_BYTES], label) for off in range(0, len(raw), AVATAR_CHUNK_BYTES)]
-        if not started:
-            pending.extend(chunks)
-            if len(pending) >= preroll_chunks:
-                queue_out.extend(pending)
-                emitted += len(pending)
-                pending.clear()
-                started = True
-        else:
-            queue_out.extend(chunks)
-            emitted += len(chunks)
+def parse_args():
+    parser = argparse.ArgumentParser(description="Speak text on this NVIDIA computer.")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--say", default=None, help="Text to synthesize")
+    src.add_argument("--say-file", default=None, help="UTF-8 text file to synthesize")
+    parser.add_argument("--time-limit", type=float, default=TIME_LIMIT_S)
+    return parser.parse_args()
 
-    eff_lang, eff_variety = _resolve_pokka_lang(lang, variety)
-    for pcm in tts.stream(text, lang=eff_lang, voice=voice, variety=eff_variety, pause_seconds=0, paragraph_pause_seconds=0):
-        if abort is not None and abort.is_set(): return emitted
-        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-        if not arr.size: continue
-        out = resampler.resample_chunk(arr, last=False)
-        if out.size: push_16k(np.asarray(out, dtype=np.float32).reshape(-1))
-    if abort is not None and abort.is_set(): return emitted
-    flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
-    if flushed.size: push_16k(np.asarray(flushed, dtype=np.float32).reshape(-1))
-    if tail.size:
-        padded = np.pad(tail, (0, AVATAR_CHUNK_SAMPLES - tail.size))
-        raw = np.round(np.clip(padded, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
-        if not started:
-            pending.append((raw, label))
-        else:
-            queue_out.append((raw, label))
-            emitted += 1
-    if pending:
-        queue_out.extend(pending)
-        emitted += len(pending)
-        pending.clear()
-    if emitted == 0: raise RuntimeError(f'Pokka produced 0 samples for {text!r}')
-    return emitted
 
-def _sentences(text):
-    return [part for part in re.split(r'(?<=[.!?])\s+', text.strip()) if part]
+class FrameBuffer:
+    def __init__(self, block_frames):
+        self.block_frames = int(block_frames)
+        self._lock = threading.Lock()
+        self._frames = collections.deque()
+        self.batches = 0
+        self.produced_done = False
 
-def stream_text(items, host=None, port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None, time_limit=0.0):
-    """Stream text through Pokka Q8 to the Avatar TCP server without starting Trident."""
-    if isinstance(items, str):
-        pairs = [(_normalize_speech(items), 0.0)]
-    else:
-        pairs = []
-        for entry in items:
-            if isinstance(entry, tuple):
-                txt, pause_s = entry[0], float(entry[1])
+    def add_pulled(self, frames):
+        n = len(frames)
+        batches = n // self.block_frames
+        if n and batches == 0:
+            batches = 1
+        with self._lock:
+            self._frames.extend(frames)
+            self.batches += batches
+
+    def mark_done(self):
+        with self._lock:
+            self.produced_done = True
+
+    def snapshot(self):
+        with self._lock:
+            return len(self._frames), self.batches, self.produced_done
+
+    def pop(self):
+        with self._lock:
+            if self._frames:
+                return self._frames.popleft()
+            return None
+
+
+class PcmMemory:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._parts = []
+        self.done = False
+
+    def append(self, wav_16k):
+        import numpy as np
+
+        samples = np.ascontiguousarray(wav_16k, dtype=np.float32).reshape(-1)
+        with self._lock:
+            self._parts.append(samples)
+
+    def mark_done(self):
+        with self._lock:
+            self.done = True
+
+    def snapshot(self):
+        import numpy as np
+
+        with self._lock:
+            if self._parts:
+                pcm = np.concatenate(self._parts)
             else:
-                txt, pause_s = str(entry), 1.0
-            cleaned = _normalize_speech(txt)
-            if cleaned: pairs.append((cleaned, pause_s))
-    pairs = [(txt, pause_s) for txt, pause_s in pairs if txt]
-    if not pairs: return
-    units = []
-    for text, pause_s in pairs:
-        parts = _sentences(text)
-        for index, part in enumerate(parts):
-            units.append((part, pause_s if index + 1 == len(parts) else 0.0))
-    target_host, target_port, target_cap = _resolve_avatar_target(host, port, caption_url)
-    expired = threading.Event()
-    cancel_limit = _arm_speech_time_limit(time_limit, expired.set)
-    tts = voice = None
-    chunk_queue = collections.deque()
-    captions = None
-    pacer = None
-    started_log = False
-    try:
-        tts, voice = _init_pokka(max_ref_seconds=max_ref_seconds)
-        if expired.is_set(): return
-        captions = _CaptionClient(target_cap)
-        pacer = _AvatarTcpPacer(target_host, target_port, chunk_queue, captions=captions)
-        _start_laptop_run_log(target_host)
-        started_log = True
-        captions.start()
-        pacer.start()
-        if not pacer.connected.wait(3.0):
-            raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable') from pacer.failed
-        chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(AVATAR_CONSUMED_DELAY_CHUNKS))
-        for index, (text, pause_s) in enumerate(units):
-            if expired.is_set(): break
-            _pokka_stream_to_queue(tts, voice, text, chunk_queue, caption=text, abort=expired,
-                                   preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS if index == 0 else 0,
-                                   lang=lang, variety=variety)
-            if pause_s > 0:
-                gap = max(1, int(round(pause_s / AVATAR_CHUNK_DT)))
-                chunk_queue.extend((AVATAR_ZERO_CHUNK, '') for _ in range(gap))
-        while chunk_queue and not expired.is_set(): time.sleep(0.05)
-        if not expired.is_set():
-            _wait_for_nvidia_drain(target_host, expired)
-    finally:
-        cancel_limit.set()
-        if pacer is not None: pacer.stop()
-        if captions is not None: captions.stop()
-        if started_log: _stop_laptop_run_log()
+                pcm = np.zeros(0, dtype=np.float32)
+            return pcm, self.done
 
-def _voice(heard=None, hotkey='', muted=False, reflex=False, avatar_host=None, avatar_port=None, caption_url=None, max_ref_seconds=5.0, lang='en', variety=None, time_limit=0.0):
-    """Warm voice server: mic ear, Jev/Luna reflex, Pokka Q8 TCP stream to the avatar. No local speakers."""
-    lock = _lock_file('voice.server.lock', wait=False)
-    if lock is None: return
-    from collections import deque
-    from concurrent.futures import ThreadPoolExecutor
-    from multiprocessing.connection import Listener
-    address = rf'\\.\pipe\Trident-audio-{os.getpid()}'
-    listener = Listener(address)
-    _publish(address)
-    models = ROOT / '.venv' / 'models'
-    os.environ['CRISPASR_CACHE_DIR'] = str(models)
-    import crispasr, numpy as np, sounddevice as sd
-    crispasr.set_gpu_backend('vulkan')
-    vad = str(models / 'ggml-silero-v6.3.0.bin')
-    target_host, target_port, target_cap = _resolve_avatar_target(avatar_host, avatar_port, caption_url)
-    asr = tts = tts_voice = None
-    heard_path = Path(heard) if heard else None
-    stop_all, valve, reflex_on, cut, speaking, heard_event = threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event(), threading.Event()
-    if not muted: valve.set()
-    if reflex: reflex_on.set()
-    speak_lock, voice_lock, state_lock = threading.Lock(), threading.Lock(), threading.Lock()
-    play, barge_queue, cond = deque(), deque(), threading.Condition()
-    ear_seq, last_heard, barge_waiting = 0, '', False
-    ear_chunks = _ChunkAssembler()
-    barge_ttl = 15.0
-    hotkey_spec, hotkey_stop = '', None
-    captions = _CaptionClient(target_cap)
-    pacer = _AvatarTcpPacer(target_host, target_port, play, captions=captions)
-    _start_laptop_run_log(target_host)
-    def _expire_voice():
-        stop_all.set()
-        heard_event.set()
-        try:
-            listener.close()
-        except OSError:
-            pass
-    cancel_limit = _arm_speech_time_limit(time_limit, _expire_voice)
-    try:
-        _voice_serve(heard_path, hotkey, lock, target_host, target_port, captions, pacer, max_ref_seconds, lang, variety,
-                     asr, tts, tts_voice, stop_all, valve, reflex_on, cut, speaking, heard_event,
-                     speak_lock, voice_lock, state_lock, play, barge_queue, cond, ear_chunks, barge_ttl,
-                     listener, crispasr, np, sd, vad, models)
-    finally:
-        cancel_limit.set()
-        _stop_laptop_run_log()
 
-def _voice_serve(heard_path, hotkey, lock, target_host, target_port, captions, pacer, max_ref_seconds, lang, variety,
-                 asr, tts, tts_voice, stop_all, valve, reflex_on, cut, speaking, heard_event,
-                 speak_lock, voice_lock, state_lock, play, barge_queue, cond, ear_chunks, barge_ttl,
-                 listener, crispasr, np, sd, vad, models):
-    from concurrent.futures import ThreadPoolExecutor
-    ear_seq, last_heard, barge_waiting = 0, '', False
-    hotkey_spec, hotkey_stop = '', None
+class ShownFrames:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.n = 0
+        self.done = False
+        self.changed = threading.Event()
 
-    def set_valve(state):
-        if state == 'toggle': state = 'off' if valve.is_set() else 'on'
-        if state == 'on': valve.set()
-        elif state == 'off': valve.clear()
-        return 'on' if valve.is_set() else 'off'
+    def add(self):
+        with self._lock:
+            self.n += 1
+        self.changed.set()
 
-    def set_reflex(state):
-        if state == 'toggle': state = 'off' if reflex_on.is_set() else 'on'
-        if state == 'on': reflex_on.set()
-        elif state == 'off': reflex_on.clear()
-        return 'on' if reflex_on.is_set() else 'off'
+    def mark_done(self):
+        with self._lock:
+            self.done = True
+        self.changed.set()
 
-    def set_hotkey(spec):
-        with state_lock: _set_hotkey(spec)
-    def _set_hotkey(spec):
-        nonlocal hotkey_spec, hotkey_stop
-        spec = (spec or '').strip()
-        if spec == hotkey_spec: return
-        if hotkey_stop is not None:
-            hotkey_stop.set()
-            hotkey_stop = None
-        hotkey_spec = spec
-        if spec:
-            hotkey_stop = threading.Event()
-            threading.Thread(target=_hotkey_loop, args=(spec, lambda: set_valve('toggle'), hotkey_stop), daemon=True).start()
+    def snapshot(self):
+        with self._lock:
+            return self.n, self.done
 
-    def pop_fresh_barge():
-        cutoff = time.monotonic() - barge_ttl
-        while barge_queue and barge_queue[0][0] < cutoff: barge_queue.popleft()
-        return barge_queue.popleft()[1] if barge_queue else ''
 
-    def has_vad_speech(pcm, threshold):
-        return bool(crispasr.vad_slices(pcm, vad, sample_rate=16000, threshold=threshold, min_speech_ms=120, min_silence_ms=120, speech_pad_ms=0, n_threads=1))
+class PlayQueue:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pcm = None
+        self._offset = 0
 
-    def say_stream(phrases, queue_out, abort):
-        first = True
-        try:
-            queue_out.extend((AVATAR_ZERO_CHUNK, '') for _ in range(AVATAR_CONSUMED_DELAY_CHUNKS))
-            for phrase in phrases:
-                if abort.is_set(): break
-                cleaned = _normalize_speech(phrase)
-                if not cleaned: continue
-                _pokka_stream_to_queue(tts, tts_voice, cleaned, queue_out, caption=cleaned, abort=abort,
-                                       preroll_chunks=AVATAR_STREAM_PREROLL_CHUNKS if first else 0,
-                                       lang=lang, variety=variety)
-                first = False
-                if abort.is_set(): break
-        finally:
-            close = getattr(phrases, 'close', None)
-            if callable(close): close()
+    def push(self, samples):
+        import numpy as np
 
-    def say(text, queue_out, abort):
-        say_stream(_phrases(_normalize_speech(text), limit=220, first_limit=160), queue_out, abort)
+        chunk = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
+        if chunk.size == 0:
+            return
+        with self._lock:
+            if self._pcm is None or self._offset >= int(self._pcm.size):
+                self._pcm = chunk
+                self._offset = 0
+            else:
+                self._pcm = np.concatenate((self._pcm[self._offset :], chunk))
+                self._offset = 0
 
-    def transcribe_once(pcm):
-        words = ' '.join(part.text.strip() for part in asr.transcribe(pcm, sample_rate=16000, language='en')).strip()
-        with state_lock: target = heard_path
-        if words and target is not None: _append_heard(target, words)
-        return words
+    def pull(self, n):
+        import numpy as np
 
-    def transcribe_pcm(pcm, is_barge=False, kind='pause'):
-        nonlocal ear_seq, last_heard, barge_waiting
-        words = transcribe_once(pcm)
-        with cond:
-            full, done = ear_chunks.push(words, kind)
-            if not done:
-                cond.notify_all()
-                return ''
-            if is_barge:
-                barge_waiting = False
-                if full: barge_queue.append((time.monotonic(), full))
-            if full:
-                ear_seq += 1
-                last_heard = full
-                heard_event.set()
-            cond.notify_all()
-        return full
+        out = np.zeros(n, dtype=np.float32)
+        with self._lock:
+            if self._pcm is None:
+                return out
+            available = int(self._pcm.size) - self._offset
+            take = n if available >= n else available
+            if take:
+                out[:take] = self._pcm[self._offset : self._offset + take]
+                self._offset += take
+            return out
 
-    def open_input(callback):
-        dev, channels = _in_device(sd.query_hostapis(), sd.query_devices)
-        wasapi = sd.WasapiSettings(exclusive=False)
-        return sd.InputStream(device=dev, channels=channels, samplerate=48000, blocksize=480, dtype='float32', callback=callback, extra_settings=wasapi)
+    def remaining(self):
+        with self._lock:
+            if self._pcm is None:
+                return 0
+            return int(self._pcm.size) - self._offset
 
-    def ear_loop(ear_asr):
-        nonlocal barge_waiting
-        ctypes.windll.ole32.CoInitializeEx(None, 0)
-        seg = _EarSegmenter()
-        while not stop_all.is_set():
-            if not valve.is_set():
-                seg.reset()
-                stop_all.wait(0.1)
-                continue
-            frames, active_barge = queue.Queue(), False
-            def mic_cb(mic, count, timing, status):
-                frames.put(mic.mean(axis=1))
-            audio = open_input(mic_cb)
-            with audio:
-                while not stop_all.is_set() and valve.is_set():
-                    got = []
-                    for _ in range(10):
-                        if not valve.is_set() or stop_all.is_set(): break
-                        try: got.append(frames.get(timeout=0.2))
-                        except queue.Empty: got = None; break
-                    if not got: continue
-                    mic = np.concatenate(got).reshape(-1, 3).mean(axis=1)
-                    playback_active = speaking.is_set() or bool(play)
-                    vad_thresh = 0.6 if playback_active else 0.45
-                    has_speech = has_vad_speech(np.concatenate((*seg.recent, mic)), vad_thresh)
-                    emitted = seg.feed(mic, has_speech)
-                    if seg.barge_in:
-                        seg.barge_in = False
-                        if playback_active:
-                            cut.set()
-                            play.clear()
-                            active_barge = True
-                            with cond: barge_waiting = True
-                    if emitted is not None:
-                        pcm, kind = emitted
-                        ear_asr.submit(transcribe_pcm, pcm, active_barge, kind)
-                        if kind == 'pause': active_barge = False
-            seg.reset()
 
-    def one_shot_listen(seconds, stop):
-        frames, seg, chunks, deadline = queue.Queue(), _EarSegmenter(), _ChunkAssembler(), time.monotonic() + seconds
-        def finish():
-            if seg.utterance: chunks.push(transcribe_once(np.concatenate(seg.utterance)), 'chunk')
-            return chunks.flush()
-        def mic_cb(mic, count, timing, status):
-            frames.put(mic.mean(axis=1))
-        with open_input(mic_cb):
-            while not (stop is not None and stop.is_set()):
-                got = []
-                for _ in range(10):
-                    try: got.append(frames.get(timeout=0.5))
-                    except queue.Empty: got = None; break
-                if got is None:
-                    if _ended(bool(seg.utterance), (seg.quiet + 5) * 0.1, len(seg.utterance) * 0.1, time.monotonic(), deadline):
-                        return finish()
-                    continue
-                mic = np.concatenate(got).reshape(-1, 3).mean(axis=1)
-                has_speech = has_vad_speech(np.concatenate((*seg.recent, mic)), 0.45)
-                emitted = seg.feed(mic, has_speech)
-                if emitted is not None:
-                    pcm, kind = emitted
-                    full, done = chunks.push(transcribe_once(pcm), kind)
-                    if done: return full
-                if time.monotonic() >= deadline:
-                    return finish()
-        return finish()
+def physical_core_masks():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetLogicalProcessorInformationEx.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetLogicalProcessorInformationEx.restype = wintypes.BOOL
+    length = wintypes.DWORD(0)
+    kernel32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(length))
+    if ctypes.get_last_error() != 122:
+        raise RuntimeError(f"GetLogicalProcessorInformationEx size query failed: {ctypes.get_last_error()}")
+    buf = (ctypes.c_byte * length.value)()
+    if not kernel32.GetLogicalProcessorInformationEx(0, ctypes.byref(buf), ctypes.byref(length)):
+        raise RuntimeError(f"GetLogicalProcessorInformationEx failed: {ctypes.get_last_error()}")
+    raw = bytes(buf)
+    masks = []
+    offset = 0
+    while offset < length.value:
+        size = int.from_bytes(raw[offset + 4:offset + 8], "little")
+        group_count = int.from_bytes(raw[offset + 30:offset + 32], "little")
+        if group_count != 1:
+            raise RuntimeError(f"physical core group count must be 1, got {group_count}")
+        masks.append(int.from_bytes(raw[offset + 32:offset + 40], "little"))
+        offset += size
+    if len(masks) < 3:
+        raise RuntimeError("need at least three physical CPU cores to pin the paint and audio threads")
+    return masks
 
-    def load_tts_voice():
-        nonlocal tts, tts_voice
-        if tts is not None: return
-        with voice_lock:
-            if tts is not None: return
-            tts, tts_voice = _init_pokka(max_ref_seconds=max_ref_seconds)
-    def load():
-        nonlocal asr
-        has_vad_speech(np.zeros(1600, np.float32), 0.45)
-        asr = crispasr.Session(str(models / 'parakeet-tdt-0.6b-v3-q8_0.gguf'), backend='parakeet', use_gpu=False, n_threads=2)
-        asr.set_hotwords(HOTWORDS)
-        load_tts_voice()
-        sd._terminate()
-        sd._initialize()
-    def publish():
-        print('ready', flush=True)
-        sys.stdout = open(os.devnull, 'w', encoding='utf-8')
-    def speak_now(source, stop=None):
-        nonlocal barge_waiting
-        with speak_lock:
-            load_tts_voice()
-            if not pacer.connected.wait(3.0):
-                raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} not connected') from pacer.failed
-            with cond:
-                barge_queue.clear()
-                barge_waiting = False
-            cut.clear()
-            play.clear()
-            speaking.set()
-            task = (lambda: say_stream(source(cut), play, cut)) if callable(source) else (lambda: say(source, play, cut))
-            speech = mouth.submit(task)
-            try:
-                while not (stop is not None and stop.is_set()) and not stop_all.is_set():
-                    if cut.is_set(): break
-                    if speech.done() and not play:
-                        speech.result()
-                        break
-                    time.sleep(0.05)
-                if (stop is not None and stop.is_set()) or stop_all.is_set():
-                    cut.set()
-                    play.clear()
-            finally:
-                speaking.clear()
-                if cut.is_set():
-                    speech.result(timeout=2.0)
 
-    def reflex_loop():
-        ctypes.windll.ole32.CoInitializeEx(None, 0)
-        gate, gate_path = None, None
-        def speak_stream(make_phrases):
-            if not reflex_on.is_set(): return
-            speak_now(make_phrases)
-        try:
-            while not stop_all.is_set():
-                with state_lock: current = heard_path
-                if not reflex_on.is_set() or current is None:
-                    gate, gate_path = None, None
-                    stop_all.wait(0.1)
-                    continue
-                if gate is None or gate_path != current:
-                    gate, gate_path = _EarGate(current, work=current.parent, speak_stream_fn=speak_stream), current
-                immediate = heard_event.is_set()
-                heard_event.clear()
-                gate.step(immediate=immediate)
-                if not heard_event.is_set():
-                    heard_event.wait(0.1)
-        finally:
-            ctypes.windll.ole32.CoUninitialize()
+def pin_current_thread_to_physical_core(core_index):
+    masks = physical_core_masks()
+    mask = masks[core_index]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    kernel32.SetThreadAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+    kernel32.SetThreadAffinityMask.restype = ctypes.c_size_t
+    previous = kernel32.SetThreadAffinityMask(kernel32.GetCurrentThread(), mask)
+    if previous == 0:
+        raise RuntimeError(f"SetThreadAffinityMask failed: {ctypes.get_last_error()}")
+    return mask
 
-    def respond(request, stop=None):
-        nonlocal heard_path
-        if 'config' in request:
-            cfg = request['config'] or {}
-            with state_lock:
-                if 'heard' in cfg: heard_path = Path(cfg['heard']) if cfg['heard'] else None
-                if 'hotkey' in cfg and cfg['hotkey']: _set_hotkey(cfg['hotkey'])
-                if 'muted' in cfg and cfg['muted'] is not None: set_valve('off' if cfg['muted'] else 'on')
-                elif 'valve' in cfg and cfg['valve']: set_valve(cfg['valve'])
-                if 'reflex' in cfg and cfg['reflex'] is not None:
-                    val = cfg['reflex']
-                    set_reflex(('on' if val else 'off') if isinstance(val, bool) else str(val))
-                state = dict(pid=os.getpid(), heard=str(heard_path) if heard_path else '',
-                             valve='on' if valve.is_set() else 'off', reflex='on' if reflex_on.is_set() else 'off',
-                             avatar=f'{target_host}:{target_port}')
-            return dict(text=json.dumps(state))
-        if 'reflex' in request:
-            with state_lock:
-                return dict(text=set_reflex(request['reflex']) if request['reflex'] != 'status' else ('on' if reflex_on.is_set() else 'off'))
-        if 'valve' in request:
-            with state_lock:
-                return dict(text=set_valve(request['valve']) if request['valve'] != 'status' else ('on' if valve.is_set() else 'off'))
-        if 'text' in request:
-            speak_now(request['text'], stop)
-            return dict(text='')
-        seconds = float(request.get('seconds') or 60)
-        with cond:
-            barge = pop_fresh_barge()
-            if barge: return dict(text=barge)
-            if barge_waiting:
-                cond.wait_for(lambda: bool(barge_queue) or not barge_waiting or (stop is not None and stop.is_set()), timeout=min(seconds, 30))
-                barge = pop_fresh_barge()
-                if barge: return dict(text=barge)
-            if valve.is_set():
-                start_seq, deadline = ear_seq, time.monotonic() + seconds
-                while ear_seq == start_seq and valve.is_set() and not (stop is not None and stop.is_set()):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0: return dict(text=ear_chunks.flush())
-                    cond.wait(timeout=min(0.2, remaining))
-                if ear_seq > start_seq: return dict(text=last_heard)
-                return dict(text=ear_chunks.flush())
-        return dict(text=one_shot_listen(seconds, stop))
 
-    load()
-    publish()
-    captions.start()
-    pacer.start()
-    if not pacer.connected.wait(3.0):
-        raise ConnectionError(f'Avatar TCP server {target_host}:{target_port} unreachable') from pacer.failed
-    with listener, ThreadPoolExecutor(1) as mouth, ThreadPoolExecutor(1) as ear_asr:
-        threading.Thread(target=ear_loop, args=(ear_asr,), daemon=True).start()
-        threading.Thread(target=reflex_loop, daemon=True).start()
-        if hotkey: set_hotkey(hotkey)
-        try: _serve(listener, respond, _hold, stop_all)
-        finally:
-            stop_all.set()
-            heard_event.set()
-            if hotkey_stop is not None: hotkey_stop.set()
-            pacer.stop()
-            captions.stop()
-            _stop_laptop_run_log()
+class FramePool:
+    def __init__(self, frame_bytes):
+        self.frame_bytes = int(frame_bytes)
+        self._free = []
+        self._held = []
+        self._lock = threading.Lock()
 
-def ensure_voice(heard=None, hotkey='', muted=False, reflex=True):
-    """Attach to the warm voice server on .venv\\audio.pipe if it answers, otherwise start it detached so it outlives the life that started it.
-    Returns True if this call started the server, False if it was already running."""
-    cfg = {}
-    if heard is not None: cfg['heard'] = str(heard)
-    if hotkey: cfg['hotkey'] = str(hotkey)
-    if muted is not None: cfg['muted'] = bool(muted)
-    if reflex is not None: cfg['reflex'] = bool(reflex)
-    try:
-        _audio(config=cfg)
-        return False
-    except (OSError, FileNotFoundError, ConnectionError, EOFError):
-        pass
-    start_lock = _lock_file('voice.start.lock', wait=True)
-    try:
-        return _start_voice(heard, hotkey, muted, reflex, cfg)
-    finally:
-        _unlock_file(start_lock)
+    def acquire(self):
+        with self._lock:
+            if self._free:
+                return self._free.pop()
+            slot = (ctypes.c_uint8 * self.frame_bytes)()
+            self._held.append(slot)
+            return slot
 
-def _start_voice(heard, hotkey, muted, reflex, cfg):
-    try:
-        _audio(config=cfg)
-        return False
-    except (OSError, FileNotFoundError, ConnectionError, EOFError):
-        pass
-    code = f'import helpers; helpers._voice(heard={str(heard) if heard else None!r}, hotkey={str(hotkey)!r}, muted={bool(muted)!r}, reflex={bool(reflex)!r})'
-    err_log = ROOT / '.venv' / 'voice.err.log'
-    err_log.parent.mkdir(exist_ok=True)
-    with open(err_log, 'w', encoding='utf-8') as err_handle:
-        child = subprocess.Popen([sys.executable, '-B', '-u', '-X', 'utf8', '-c', code], cwd=ROOT, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=err_handle,
-                                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
-    ready = threading.Event()
-    def watch():
-        for line in child.stdout:
-            if line.strip() == b'ready':
-                ready.set()
+    def release(self, slot):
+        with self._lock:
+            self._free.append(slot)
+
+
+def load_text(args):
+    if args.say is not None:
+        text = str(args.say).strip()
+    else:
+        text = open(args.say_file, "r", encoding="utf-8").read().strip()
+    if not text:
+        raise SystemExit("text is empty")
+    return text
+
+
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+WS_OVERLAPPEDWINDOW = 0x00CF0000
+WS_VISIBLE = 0x10000000
+WS_CLIPCHILDREN = 0x02000000
+WS_CLIPSIBLINGS = 0x04000000
+CS_OWNDC = 0x0020
+SW_SHOW = 5
+PM_REMOVE = 0x0001
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_QUIT = 0x0012
+PFD_DRAW_TO_WINDOW = 0x00000004
+PFD_SUPPORT_OPENGL = 0x00000020
+PFD_DOUBLEBUFFER = 0x00000001
+PFD_TYPE_RGBA = 0
+GL_RGB = 0x1907
+GL_UNSIGNED_BYTE = 0x1401
+GL_PROJECTION = 0x1701
+GL_MODELVIEW = 0x1700
+GL_UNPACK_ALIGNMENT = 0x0CF5
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class PIXELFORMATDESCRIPTOR(ctypes.Structure):
+    _fields_ = [
+        ("nSize", wintypes.WORD),
+        ("nVersion", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("iPixelType", ctypes.c_byte),
+        ("cColorBits", ctypes.c_byte),
+        ("cRedBits", ctypes.c_byte),
+        ("cRedShift", ctypes.c_byte),
+        ("cGreenBits", ctypes.c_byte),
+        ("cGreenShift", ctypes.c_byte),
+        ("cBlueBits", ctypes.c_byte),
+        ("cBlueShift", ctypes.c_byte),
+        ("cAlphaBits", ctypes.c_byte),
+        ("cAlphaShift", ctypes.c_byte),
+        ("cAccumBits", ctypes.c_byte),
+        ("cAccumRedBits", ctypes.c_byte),
+        ("cAccumGreenBits", ctypes.c_byte),
+        ("cAccumBlueBits", ctypes.c_byte),
+        ("cAccumAlphaBits", ctypes.c_byte),
+        ("cDepthBits", ctypes.c_byte),
+        ("cStencilBits", ctypes.c_byte),
+        ("cAuxBuffers", ctypes.c_byte),
+        ("iLayerType", ctypes.c_byte),
+        ("bReserved", ctypes.c_byte),
+        ("dwLayerMask", wintypes.DWORD),
+        ("dwVisibleMask", wintypes.DWORD),
+        ("dwDamageMask", wintypes.DWORD),
+    ]
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", wintypes.POINT),
+    ]
+
+
+class LiveScreen:
+    def __init__(self, width, height):
+        self.width = int(width)
+        self.height = int(height)
+        self.closed = False
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.opengl32 = ctypes.WinDLL("opengl32", use_last_error=True)
+        self._bind()
+        self.user32.SetProcessDPIAware()
+        self._wndproc = WNDPROC(self._wnd_proc)
+        self.hinstance = self.kernel32.GetModuleHandleW(None)
+        self.class_name = "nvidia_live_speech_hwnd"
+        wndclass = WNDCLASSW()
+        wndclass.style = CS_OWNDC
+        wndclass.lpfnWndProc = self._wndproc
+        wndclass.hInstance = self.hinstance
+        wndclass.lpszClassName = self.class_name
+        if not self.user32.RegisterClassW(ctypes.byref(wndclass)):
+            raise RuntimeError(f"RegisterClassW failed: {ctypes.get_last_error()}")
+        style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+        rect = wintypes.RECT(0, 0, self.width, self.height)
+        self.user32.AdjustWindowRect(ctypes.byref(rect), style, False)
+        self.hwnd = self.user32.CreateWindowExW(
+            0,
+            self.class_name,
+            "nvidia-live-speech",
+            style | WS_VISIBLE,
+            80,
+            80,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            None,
+            None,
+            self.hinstance,
+            None,
+        )
+        if not self.hwnd:
+            raise RuntimeError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
+        self.user32.ShowWindow(self.hwnd, SW_SHOW)
+        self.user32.UpdateWindow(self.hwnd)
+        self.hdc = self.user32.GetDC(self.hwnd)
+        if not self.hdc:
+            raise RuntimeError(f"GetDC failed: {ctypes.get_last_error()}")
+        pfd = PIXELFORMATDESCRIPTOR()
+        pfd.nSize = ctypes.sizeof(PIXELFORMATDESCRIPTOR)
+        pfd.nVersion = 1
+        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+        pfd.iPixelType = PFD_TYPE_RGBA
+        pfd.cColorBits = 24
+        pixel_format = self.gdi32.ChoosePixelFormat(self.hdc, ctypes.byref(pfd))
+        if pixel_format == 0:
+            raise RuntimeError(f"ChoosePixelFormat failed: {ctypes.get_last_error()}")
+        if not self.gdi32.SetPixelFormat(self.hdc, pixel_format, ctypes.byref(pfd)):
+            raise RuntimeError(f"SetPixelFormat failed: {ctypes.get_last_error()}")
+        self.glrc = self.opengl32.wglCreateContext(self.hdc)
+        if not self.glrc:
+            raise RuntimeError(f"wglCreateContext failed: {ctypes.get_last_error()}")
+        if not self.opengl32.wglMakeCurrent(self.hdc, self.glrc):
+            raise RuntimeError(f"wglMakeCurrent failed: {ctypes.get_last_error()}")
+        self.opengl32.glViewport(0, 0, self.width, self.height)
+        self.opengl32.glMatrixMode(GL_PROJECTION)
+        self.opengl32.glLoadIdentity()
+        self.opengl32.glOrtho(0.0, float(self.width), 0.0, float(self.height), -1.0, 1.0)
+        self.opengl32.glMatrixMode(GL_MODELVIEW)
+        self.opengl32.glLoadIdentity()
+        self.opengl32.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        self.opengl32.glRasterPos2i(0, self.height)
+        self.opengl32.glPixelZoom(1.0, -1.0)
+
+    def _bind(self):
+        user32 = self.user32
+        gdi32 = self.gdi32
+        kernel32 = self.kernel32
+        opengl32 = self.opengl32
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.UpdateWindow.argtypes = [wintypes.HWND]
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.AdjustWindowRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL]
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(MSG)]
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
+        user32.DispatchMessageW.restype = LRESULT
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        gdi32.ChoosePixelFormat.argtypes = [wintypes.HDC, ctypes.POINTER(PIXELFORMATDESCRIPTOR)]
+        gdi32.ChoosePixelFormat.restype = ctypes.c_int
+        gdi32.SetPixelFormat.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.POINTER(PIXELFORMATDESCRIPTOR)]
+        gdi32.SetPixelFormat.restype = wintypes.BOOL
+        gdi32.SwapBuffers.argtypes = [wintypes.HDC]
+        gdi32.SwapBuffers.restype = wintypes.BOOL
+        opengl32.wglCreateContext.argtypes = [wintypes.HDC]
+        opengl32.wglCreateContext.restype = wintypes.HANDLE
+        opengl32.wglMakeCurrent.argtypes = [wintypes.HDC, wintypes.HANDLE]
+        opengl32.wglMakeCurrent.restype = wintypes.BOOL
+        opengl32.wglDeleteContext.argtypes = [wintypes.HANDLE]
+        opengl32.wglDeleteContext.restype = wintypes.BOOL
+        opengl32.glViewport.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        opengl32.glMatrixMode.argtypes = [ctypes.c_uint]
+        opengl32.glLoadIdentity.argtypes = []
+        opengl32.glOrtho.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double]
+        opengl32.glPixelStorei.argtypes = [ctypes.c_uint, ctypes.c_int]
+        opengl32.glRasterPos2i.argtypes = [ctypes.c_int, ctypes.c_int]
+        opengl32.glPixelZoom.argtypes = [ctypes.c_float, ctypes.c_float]
+        opengl32.glDrawPixels.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+
+    def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_CLOSE:
+            self.user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_DESTROY:
+            self.closed = True
+            self.user32.PostQuitMessage(0)
+            return 0
+        return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _pump(self):
+        msg = MSG()
+        while self.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+            if msg.message == WM_QUIT:
+                self.closed = True
                 break
-        child.stdout.close()
-    threading.Thread(target=watch, daemon=True).start()
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        if ready.wait(0.2):
-            _audio(valve='status')
-            return True
-        if child.poll() is not None and not ready.is_set():
-            if child.returncode == 0:
-                while time.monotonic() < deadline:
+            self.user32.TranslateMessage(ctypes.byref(msg))
+            self.user32.DispatchMessageW(ctypes.byref(msg))
+        if self.closed:
+            raise RuntimeError("live window closed")
+
+    def show_rgb(self, rgb_ptr):
+        self._pump()
+        self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
+        self.gdi32.SwapBuffers(self.hdc)
+
+    def close(self):
+        if getattr(self, "glrc", None):
+            self.opengl32.wglMakeCurrent(None, None)
+            self.opengl32.wglDeleteContext(self.glrc)
+            self.glrc = None
+        if getattr(self, "hdc", None) and getattr(self, "hwnd", None):
+            self.user32.ReleaseDC(self.hwnd, self.hdc)
+            self.hdc = None
+        if getattr(self, "hwnd", None):
+            self.user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
+
+
+def speak(text, time_limit=TIME_LIMIT_S):
+    """Speak text on this NVIDIA computer: Pokka on CPU, avatar on GPU, window and speakers."""
+    if sys.version_info < (3, 12):
+        raise SystemExit("This runner needs Python 3.12 or newer for Pokka.")
+    import numpy as np
+    import soxr
+
+    text = str(text).strip()
+    if not text:
+        raise SystemExit("text is empty")
+    home = os.path.abspath(default_home_dir())
+    if not is_home_ready(home):
+        raise SystemExit(f"avatar home is not ready: {home}")
+    portrait = resolve_ref(None)
+    voice_path = default_voice_path()
+
+    deadline = time.time() + float(time_limit)
+    producer_error = []
+    paint_error = []
+    audio_error = []
+    producer_info = {}
+    info_ready = threading.Event()
+    paint_ready = threading.Event()
+    audio_ready = threading.Event()
+    stop_display = threading.Event()
+    live = None
+    frame_buffer = None
+    frame_pool = None
+    pcm_memory = PcmMemory()
+    shown_frames = ShownFrames()
+    play_queue = PlayQueue()
+
+    def check_deadline():
+        if time.time() >= deadline:
+            raise RuntimeError(f"time limit {time_limit} s exceeded")
+
+    def producer():
+        nonlocal frame_buffer, frame_pool
+        pcm_samples = 0
+        lib = None
+        ctx = None
+        sess = None
+        try:
+            tts, voice = load_pokka_cpu(voice_path, MAX_REF_SECONDS)
+            p = home_paths(home)
+            lib = AvatarForcingLib(p["dll"])
+            ctx = lib.load(p["gguf"], {"backend": BACKEND, "overlap": OVERLAP})
+            info = lib.info(ctx)
+            width = int(info["width"])
+            height = int(info["height"])
+            block_frames = int(info["block_frames"])
+            frame_bytes = width * height * 3
+            session_opts = {
+                "live": True,
+                "cfg_scale": float(CFG_SCALE),
+                "seed": int(SEED),
+                "nfe": int(NFE),
+                "audio_mode": "raw",
+                "live_queue_blocks": 6,
+                "live_max_ahead_seconds": 30,
+                "live_reanchor_every": 38,
+                "live_reanchor_max_defer": 75,
+                "live_reanchor_fade": "pixel",
+                "live_reanchor_fade_frames": 10,
+            }
+            sess = lib.open_session(ctx, portrait, session_opts)
+            frame_pool = FramePool(frame_bytes)
+            frame_buffer = FrameBuffer(block_frames)
+            producer_info.update({
+                "width": width,
+                "height": height,
+            })
+            info_ready.set()
+            paint_ready.wait()
+            audio_ready.wait()
+            if paint_error:
+                raise paint_error[0]
+            if audio_error:
+                raise audio_error[0]
+
+            def pull_ready():
+                held = []
+                while True:
+                    ready = lib.frames_ready(sess)
+                    if ready <= 0:
+                        break
+                    slot = frame_pool.acquire()
+                    n = lib.pull_frames(ctx, sess, slot, 1)
+                    if n <= 0:
+                        frame_pool.release(slot)
+                        break
+                    held.append(slot)
+                if held:
+                    frame_buffer.add_pulled(held)
+
+            def step_one_block():
+                while True:
+                    check_deadline()
+                    if stop_display.is_set():
+                        raise RuntimeError("live window closed")
+                    pull_ready()
+                    rc = lib.step(ctx, sess)
+                    if rc == AVATARFORCING_LIVE_QUEUE_FULL:
+                        pull_ready()
+                        continue
+                    pull_ready()
+                    return rc
+
+            def resample_stretch(parts_24k):
+                resampler = soxr.ResampleStream(POKKA_SAMPLE_RATE, SAMPLE_RATE, 1, dtype="float32")
+                out_parts = []
+                for part in parts_24k:
+                    out = resampler.resample_chunk(part, last=False)
+                    if out.size:
+                        out_parts.append(np.asarray(out, dtype=np.float32).reshape(-1))
+                flushed = resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True)
+                if flushed.size:
+                    out_parts.append(np.asarray(flushed, dtype=np.float32).reshape(-1))
+                if not out_parts:
+                    raise RuntimeError("spoken stretch produced 0 samples at 16 kHz")
+                return np.concatenate(out_parts)
+
+            def push_spoken_stretch(parts_24k):
+                nonlocal pcm_samples
+                wav_16k = resample_stretch(parts_24k)
+                pcm_samples += int(wav_16k.size)
+                pcm_memory.append(wav_16k)
+                lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
+                st = lib.stats(sess)
+                while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
+                    step_one_block()
+                    st = lib.stats(sess)
+
+            stretch_queue = queue.Queue()
+            speech_error = []
+            speech_stop = threading.Event()
+            stretch_end = object()
+
+            def finish_stretch(parts_24k):
+                stretch_queue.put(parts_24k)
+
+            def speech_worker():
+                stretch = []
+                try:
+                    for pcm in tts.stream(
+                        text,
+                        lang="en",
+                        voice=voice,
+                        variety="en-US",
+                        temp=0.25,
+                    ):
+                        check_deadline()
+                        if speech_stop.is_set() or stop_display.is_set():
+                            raise RuntimeError("live window closed")
+                        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+                        if not arr.size:
+                            continue
+                        pause = not np.any(arr)
+                        if pause:
+                            if stretch:
+                                finish_stretch(stretch)
+                                stretch = []
+                            continue
+                        stretch.append(arr)
+                    if stretch:
+                        finish_stretch(stretch)
+                except Exception as exc:
+                    speech_error.append(exc)
+                finally:
+                    stretch_queue.put(stretch_end)
+
+            speech_thread = threading.Thread(target=speech_worker, name="nvidia-live-speech", daemon=True)
+            speech_thread.start()
+            try:
+                while True:
+                    check_deadline()
+                    if stop_display.is_set():
+                        raise RuntimeError("live window closed")
+                    if speech_error:
+                        raise speech_error[0]
                     try:
-                        _audio(config=cfg)
-                        return False
-                    except (OSError, FileNotFoundError, ConnectionError, EOFError):
-                        time.sleep(0.2)
-                raise TimeoutError('the voice server did not become ready within 180 s')
-            detail = err_log.read_text(encoding='utf-8', errors='replace').strip()[-1000:]
-            suffix = f': {detail}' if detail else ''
-            raise RuntimeError(f'the voice server exited with code {child.returncode} before it was ready{suffix}')
-    raise TimeoutError('the voice server did not become ready within 180 s')
+                        item = stretch_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        pull_ready()
+                        continue
+                    if item is stretch_end:
+                        break
+                    push_spoken_stretch(item)
+                if speech_error:
+                    raise speech_error[0]
+                if pcm_samples == 0:
+                    raise RuntimeError("no 16 kHz PCM entered the model")
+            finally:
+                speech_stop.set()
+                speech_thread.join()
+
+            st = lib.stats(sess)
+            while st.get("next_frame", 0) < st.get("speech_end", 0):
+                step_one_block()
+                st = lib.stats(sess)
+            drain_deadline = time.time() + 30.0
+            while time.time() < drain_deadline:
+                pull_ready()
+                st = lib.stats(sess)
+                if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
+                    break
+            pull_ready()
+        except Exception as exc:
+            producer_error.append(exc)
+            info_ready.set()
+        finally:
+            pcm_memory.mark_done()
+            if frame_buffer is not None:
+                frame_buffer.mark_done()
+            if sess is not None and lib is not None:
+                lib.lib.avatarforcing_session_close(sess)
+            if ctx is not None and lib is not None:
+                lib.lib.avatarforcing_free(ctx)
+
+    def paint():
+        nonlocal live
+        try:
+            pin_current_thread_to_physical_core(-1)
+            live = LiveScreen(producer_info["width"], producer_info["height"])
+            paint_ready.set()
+            last_frame = None
+            started = False
+            next_present = None
+            while True:
+                if producer_error:
+                    raise producer_error[0]
+                depth, batches, produced_done = frame_buffer.snapshot()
+                if not started:
+                    live._pump()
+                    if batches >= PREFILL_BATCHES or (produced_done and depth > 0):
+                        started = True
+                        next_present = time.perf_counter()
+                    elif produced_done:
+                        break
+                    else:
+                        time.sleep(0.005)
+                        continue
+                frame = frame_buffer.pop()
+                held = False
+                if frame is None:
+                    if last_frame is None:
+                        if produced_done:
+                            break
+                        time.sleep(0.005)
+                        continue
+                    if produced_done:
+                        break
+                    frame = last_frame
+                    held = True
+                elif last_frame is not None and last_frame is not frame:
+                    frame_pool.release(last_frame)
+                live.show_rgb(ctypes.addressof(frame))
+                if not held:
+                    shown_frames.add()
+                last_frame = frame
+                next_present += FRAME_INTERVAL_S
+                delay = next_present - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+        except Exception as exc:
+            paint_error.append(exc)
+            paint_ready.set()
+        finally:
+            shown_frames.mark_done()
+            stop_display.set()
+            if live is not None:
+                live.close()
+
+    def play_audio():
+        try:
+            import sounddevice as sd
+
+            pin_current_thread_to_physical_core(-2)
+
+            def on_audio(outdata, frames, time_info, status):
+                outdata[:, 0] = play_queue.pull(frames)
+
+            audio_ready.set()
+            while True:
+                if producer_error:
+                    raise producer_error[0]
+                if paint_error:
+                    raise paint_error[0]
+                if stop_display.is_set():
+                    return
+                depth, batches, produced_done = frame_buffer.snapshot()
+                pcm, pcm_done = pcm_memory.snapshot()
+                if (batches >= PREFILL_BATCHES or (produced_done and depth > 0)) and pcm.size:
+                    break
+                if produced_done and pcm_done and pcm.size == 0:
+                    return
+                time.sleep(0.005)
+            stream = sd.OutputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+                callback=on_audio,
+            )
+            stream.start()
+            queued = 0
+            try:
+                while True:
+                    if producer_error:
+                        raise producer_error[0]
+                    if paint_error:
+                        raise paint_error[0]
+                    shown, shown_done = shown_frames.snapshot()
+                    pcm, pcm_done = pcm_memory.snapshot()
+                    target = shown * SAMPLES_PER_FRAME
+                    if target > int(pcm.size):
+                        target = int(pcm.size)
+                    if shown_done and pcm_done:
+                        target = int(pcm.size)
+                    if target > queued:
+                        play_queue.push(pcm[queued:target])
+                        queued = target
+                    if shown_done and pcm_done and queued >= int(pcm.size) and play_queue.remaining() == 0:
+                        break
+                    shown_frames.changed.clear()
+                    shown_frames.changed.wait(0.001)
+            finally:
+                stream.stop()
+                stream.close()
+        except Exception as exc:
+            audio_error.append(exc)
+            audio_ready.set()
+
+    worker = threading.Thread(target=producer, name="nvidia-live-produce", daemon=True)
+    worker.start()
+    info_ready.wait()
+    if producer_error:
+        raise producer_error[0]
+
+    painter = threading.Thread(target=paint, name="nvidia-live-paint", daemon=True)
+    audio = threading.Thread(target=play_audio, name="nvidia-live-audio", daemon=True)
+    painter.start()
+    audio.start()
+    paint_ready.wait()
+    audio_ready.wait()
+    painter.join()
+    audio.join()
+    worker.join()
+
+    if paint_error:
+        raise paint_error[0]
+    if audio_error:
+        raise audio_error[0]
+    if producer_error:
+        raise producer_error[0]
 
 
-def _cli():
-    parser = argparse.ArgumentParser(description='Run the warm Trident voice server or stream text standalone through Pokka Q8 to the Avatar TCP server.')
-    parser.add_argument('--mic-hotkey', default='', help='optional global hotkey to toggle the mic valve on/off (e.g. ctrl+alt+m or ctrl+space)')
-    parser.add_argument('--mic-muted', action='store_true', help='start with the mic valve closed until toggled open')
-    parser.add_argument('--heard', default=str(ROOT / 'heard.txt'), help='append-only transcript file')
-    parser.add_argument('--avatar-host', default=None, help=f'Avatar TCP server host (default {AVATAR_HOST})')
-    parser.add_argument('--avatar-port', type=int, default=None, help=f'Avatar TCP server port (default {AVATAR_PORT})')
-    parser.add_argument('--caption-url', default=None, help='Override /caption POST URL (default http://<host>:8080/caption; "" disables)')
-    parser.add_argument('--say', action='append', default=None, help='Stream this text standalone via Pokka Q8 -> Avatar TCP without starting Trident. Repeat for each spoken part.')
-    parser.add_argument('--pause', action='append', type=float, default=None, help='Seconds of real silence after the matching --say part. Required once for each --say when --say is repeated.')
-    parser.add_argument('--say-file', default='', help='Stream lines from a UTF-8 text file standalone via Pokka Q8 -> Avatar TCP')
-    parser.add_argument('--demo', action='store_true', help='Stream the verified 7-line presenter script standalone via Pokka Q8 -> Avatar TCP')
-    parser.add_argument('--max-ref-seconds', type=float, default=5.0, help='Seconds of reference.wav to encode for voice cloning (default 5.0; <=0 uses full clip)')
-    parser.add_argument('--lang', default='en', help='Pokka TTS language code (default en; e.g. pl, auto)')
-    parser.add_argument('--variety', default=None, help='Pokka TTS accent/variety (default en-US when --lang en; e.g. en-GB)')
-    parser.add_argument('--time-limit', type=float, default=300.0, help='Stop this speech run after this many seconds (default 300 = 5 minutes; 0 disables)')
-    chosen = parser.parse_args()
-    if chosen.demo:
-        stream_text(PRESENTER_DEMO_SCRIPT, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
-                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
-        return
-    if chosen.say_file:
-        text_lines = [line.strip() for line in Path(chosen.say_file).read_text(encoding='utf-8').splitlines() if line.strip()]
-        stream_text(text_lines, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
-                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
-        return
-    if chosen.say:
-        if chosen.pause is None:
-            if len(chosen.say) != 1:
-                raise SystemExit('--pause is required once for each --say part')
-            items = chosen.say[0]
-        else:
-            if len(chosen.pause) != len(chosen.say):
-                raise SystemExit('--pause is required once for each --say part')
-            items = list(zip(chosen.say, chosen.pause))
-        stream_text(items, host=chosen.avatar_host, port=chosen.avatar_port, caption_url=chosen.caption_url,
-                    max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
-        return
-    if chosen.pause is not None:
-        raise SystemExit('--pause requires --say')
-    _voice(heard=chosen.heard, hotkey=chosen.mic_hotkey.strip(), muted=chosen.mic_muted, reflex=False,
-           avatar_host=chosen.avatar_host, avatar_port=chosen.avatar_port, caption_url=chosen.caption_url,
-           max_ref_seconds=chosen.max_ref_seconds, lang=chosen.lang, variety=chosen.variety, time_limit=chosen.time_limit)
-
-if __name__ == '__main__':
-    _cli()
+if __name__ == "__main__":
+    _need_venv()
+    args = parse_args()
+    speak(load_text(args), time_limit=args.time_limit)
