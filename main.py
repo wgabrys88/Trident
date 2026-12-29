@@ -1,4 +1,4 @@
-"""Trident V2 body. NVIDIA only. Python 3.12+. Run python -B setup_trident.py first.
+"""Trident body. NVIDIA only. Python 3.12+. Run python -B setup_trident.py first.
 Callers use speak(). Pokka runs on the CPU, the avatar runs on the GPU, and the
 talking head is shown in a window with speakers. Portrait and reference.wav stay
 in the Jarvis folder above the Trident repository.

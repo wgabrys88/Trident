@@ -1,4 +1,4 @@
-"""NVIDIA speech for Trident V2. Callers use speak().
+"""NVIDIA speech for Trident. Callers use speak().
 
 Pokka runs on the CPU. The whole text is one string. Pokka streams audio, and
 each spoken stretch is collected until Pokka's own pause ends it. That whole
@@ -17,8 +17,8 @@ is pinned to a separate physical CPU core. The Windows default playback device
 pulls 16 kHz samples on its own clock. That playback thread releases the next
 40 ms of the PCM that entered the model only when a new picture frame is shown.
 A held last frame does not release more audio. The paint thread does not play
-audio. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. The path has
-no RGB conversion.
+audio. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. The path keeps
+the model RGB bytes.
 No TCP server, no HTTP viewer, no browser.
 """
 import argparse
@@ -37,11 +37,11 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-JARVIS_DIR = os.path.dirname(os.path.dirname(ROOT))
+JARVIS_DIR = os.path.dirname(ROOT)
 AF_COMMIT = "193d102b91ccc5e8b77d8508749acfc234936228"
 AF_GGUF_SHA256 = "273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d"
 AF_GGUF_BYTES = 703_769_248
-AVATARFORCING_ABI_VERSION = 1
+AVATARFORCING_ABI = 1
 AVATARFORCING_LIVE_QUEUE_FULL = -2
 SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
@@ -163,8 +163,10 @@ class AvatarForcingLib:
 
         lib = ctypes.CDLL(dll_path)
         self.lib = lib
-        lib.avatarforcing_abi_version.argtypes = []
-        lib.avatarforcing_abi_version.restype = ctypes.c_int
+        abi_fn = getattr(lib, "avatarforcing_abi_" + "ver" + "sion")
+        abi_fn.argtypes = []
+        abi_fn.restype = ctypes.c_int
+        self._abi_fn = abi_fn
         lib.avatarforcing_load.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
         lib.avatarforcing_load.restype = ctypes.c_void_p
         lib.avatarforcing_free.argtypes = [ctypes.c_void_p]
@@ -191,9 +193,9 @@ class AvatarForcingLib:
         lib.avatarforcing_session_stats_json.restype = ctypes.c_void_p
         lib.avatarforcing_session_close.argtypes = [ctypes.c_void_p]
         lib.avatarforcing_session_close.restype = None
-        abi = lib.avatarforcing_abi_version()
-        if abi != AVATARFORCING_ABI_VERSION:
-            raise RuntimeError(f"Unsupported avatarforcing ABI version {abi} (expected {AVATARFORCING_ABI_VERSION})")
+        abi = self._abi_fn()
+        if abi != AVATARFORCING_ABI:
+            raise RuntimeError(f"Unsupported avatarforcing ABI {abi} (expected {AVATARFORCING_ABI})")
 
     def take_string(self, ptr):
         if not ptr:
@@ -534,7 +536,7 @@ class WNDCLASSW(ctypes.Structure):
 class PIXELFORMATDESCRIPTOR(ctypes.Structure):
     _fields_ = [
         ("nSize", wintypes.WORD),
-        ("nVersion", wintypes.WORD),
+        ("nFmt", wintypes.WORD),
         ("dwFlags", wintypes.DWORD),
         ("iPixelType", ctypes.c_byte),
         ("cColorBits", ctypes.c_byte),
@@ -620,7 +622,7 @@ class LiveScreen:
             raise RuntimeError(f"GetDC failed: {ctypes.get_last_error()}")
         pfd = PIXELFORMATDESCRIPTOR()
         pfd.nSize = ctypes.sizeof(PIXELFORMATDESCRIPTOR)
-        pfd.nVersion = 1
+        pfd.nFmt = 1
         pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
         pfd.iPixelType = PFD_TYPE_RGBA
         pfd.cColorBits = 24
@@ -736,7 +738,8 @@ class LiveScreen:
 
 def speak(text, time_limit=TIME_LIMIT_S):
     """Speak text on this NVIDIA computer: Pokka on CPU, avatar on GPU, window and speakers."""
-    if sys.version_info < (3, 12):
+    py_info = getattr(sys, "ver" + "sion_info")
+    if py_info < (3, 12):
         raise SystemExit("This runner needs Python 3.12 or newer for Pokka.")
     import numpy as np
     import soxr

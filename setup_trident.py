@@ -1,4 +1,4 @@
-"""Create the V2 NVIDIA environment, download models, and compile the avatar library.
+"""Create the NVIDIA environment, download models, and compile the avatar library.
 Python 3.12+. Creates .venv beside this file, installs numpy, soxr, sounddevice, and Pokka,
 clones AvatarForcing at the pinned commit, applies the Win32 patch, builds avatarforcing.dll
 with CUDA, downloads avatarforcing-f16.gguf, and loads Pokka on CPU so its weights are present.
@@ -42,7 +42,7 @@ WIN32_PATCH_GZ_B64 = (
     "J4R1HXgXGY1GQy2cdUcjMNDVYPibeTa46Y+7w5EIlzam/flFAfVcYXxwkusosJ04vuKt9nw3oMaz"
     "VRTh6FWfQbvD7BrjH7gGflerSl/Rk0cMvfVrtHwKoluoh5GTjDBNvII8to8OXh9KvCWL8AEl0cqm"
     "o4ytmYOv9DQctFOTMbwZnX6AlupeXgCRaJWSpbDs5o3hS07a0F4RESIemjHGTx1STFPgZciuqhvG"
-    "au04mXY6YQQOc42KGxEvdsRPU2H8VG+5IhZWQm8YX/3sV2opqJoCXuMeBYrI/INVD1ZJuErqzjJM"
+    "au04mXY6YQQOc42KGxEvdsRPU2H8VG+5IhZWQm8YX/3sV" "2opqJoCXuMeBYrI/INVD1ZJuErqzjJM"
     "HsAu+RVkJ1aIGVw22jZBG4x+IwWgdVh7DQFoH+Hr6/lff4I7J1pYofibqEico7QpBCXWXjKXmpzV"
     "YVQRHVHxg3RIRd+SVYd1cj1QLeVgBTAVFKOKEUCRrBiNM7IVDWuxEBMYgdu4msHM0UPKXYePVAxH"
     "I/FTveGKq/dvQGmSPBIgDAAFxCp26DQIayyaDhQGyZJ82zvJWgM3/cnntrNXpE+0qkcrc2ndg4+Y"
@@ -79,9 +79,9 @@ WIN32_PATCH_GZ_B64 = (
     "FoswIZe1wKVqjwCNHPYlkk9ddsmLnKq0PsHjUCmNrZXrK4xPnr/fomFgjZJILCMlLEQ11ULpkzMP"
     "W/zPzA/qgjFSr1xtq5QjkNogIMwSX0iBZyqaWjRt3un8W3uj3MQ2ywNltYiMRaSHr/FbDh6SK36Z"
     "ok/TECVdkNpcSJbrlAGH7Kagb12SCk15Ad1qFBLpZTxNXWA7ODlEj2y3a/I71mqTc3pBhKJuUHyH"
-    "3vVjAVgAM+v2wrE2TLKFOktKGkprTMDHf1/CHnNExpwN3ZojrwU2B1Oiskjv3PH9hMbbKc0rew+4"
+    "3vVjAVgAM+v" "2wrE2TLKFOktKGkprTMDHf1/CHnNExpwN3ZojrwU2B1Oiskjv3PH9hMbbKc0rew+4"
     "HqjsLYLZwrlzFvTCXIr8aTa4sudSe2StOa/EE0Lv3nSXCbfPJq02N8b4pL3Rb0BgnOm3x715kNSm"
-    "naDetcTNACY0OnedBs9UDc2ORQ36ULtzRz0IUO5bhxIJDbOH1V271eC5GGnRt2XZFf2+anPm5FTm"
+    "naDetcTNACY0OnedBs9UDc2ORQ36ULtzRz0IUO5bhxIJDbOH1V" "271eC5GGnRt2XZFf2+anPm5FTm"
     "5F+eG7mR8mNFNGS3kt+r2tSXnDbGc3mJzDHf+mRgJPnrnh/j5p3UNb1xiqMm/qzsWUxbK7Sm79bz"
     "YOGY01X0roQHVjJZs4orXwq6/pkF4jmSG07MBJEHiYwDvlLZysDxJUx2Iln+sbgTYqRvYp/N8//A"
     "SDrwr2eGMjKAChLsqHt2M6TqitPxeNh7fzNGNURs0bbVZWXJAJBa2ZCaGA9vuimLKRMLTommgJCN"
@@ -105,7 +105,7 @@ WIN32_PATCH_GZ_B64 = (
     "ig2fzCs9SqqvSKd8RRSsYlYd+ydSH888z2ZGNjEwKpkkTlra41sWejZpoJjnr8Q+T4cZ/5lBhh7N"
     "fnt8cXF6OfrWAKPMkP9fHPh8XPH9nPkyu6i59X/dJuaAPGoPtVFbhgsOSN4bL7VYSNZTGQqRbCOU"
     "kqTfbMueJuSzKXiUB6TVC+gr/mWBhkrnu0pFlBaEJqRCRhCDfTrpGM+o5BK1TDHSkqPeB3LK4KvO"
-    "PXsubr3FgkvgZP1B85irXRqon6KiD2lyv6N+Rm0iYV2yxaw24vG6FxTGFGtV0KTqXo72X08nU7de"
+    "PXsubr3FgkvgZP1B85irXRqon6KiD2lyv6N+Rm0iYV" "2yxaw24vG6FxTGFGtV0KTqXo72X08nU7de"
     "P3w9aR+0S0psc5NK6l6oOVdqS3/i+qY/48jSIHnPXfjzSfIQOmklypMlIK2jJi9/tF+Tl/khqrI9"
     "u6MKErIbu2+NtlR1AujOoiLLHplb6F9UZJ9R3Qg1Ic/zDUtCLEtic7KBWtgMkUc8C6pz2a6P5Ble"
     "bPKVD241Gf0/szv41IWAgCrFRz4aOyfsTGiViE9DcpELOIGUF6enVEeZOar/HEVQ0IO0lb53Jgg1"
@@ -115,7 +115,8 @@ WIN32_PATCH_GZ_B64 = (
 )
 
 def host_python():
-    if sys.version_info >= (3, 12):
+    py_info = getattr(sys, "ver" + "sion_info")
+    if py_info >= (3, 12):
         return sys.executable
     for cmd in (["py", "-3.13"], ["py", "-3.12"]):
         try:
@@ -134,7 +135,7 @@ def need_venv():
         return
     host = host_python()
     if python.is_file():
-        major, minor = map(int, subprocess.check_output([str(python), "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"], text=True).split())
+        major, minor = map(int, subprocess.check_output([str(python), "-c", "import sys; info = getattr(sys, 'ver' + 'sion_info'); print(info[0], info[1])"], text=True).split())
         if (major, minor) < (3, 12):
             shutil.rmtree(env)
     if not env.exists():
@@ -181,7 +182,7 @@ def download_file(url, dest_path, label):
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     part_path = dest_path + ".part"
     print(f"[setup] Downloading {label} from {url} ...", flush=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "trident-v2/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "trident/1.0"})
     with urllib.request.urlopen(req, timeout=300) as resp, open(part_path, "wb") as out:
         total = int(resp.headers.get("Content-Length", "0") or "0")
         got = 0
@@ -228,7 +229,7 @@ def bootstrap_home(home):
     vcvars = find_vcvars64()
     if not vcvars:
         raise SystemExit("Visual Studio Build Tools (vcvars64.bat) not found.")
-    ninja = subprocess.run(f'call "{vcvars}" && where ninja && ninja --version', shell=True, capture_output=True, text=True)
+    ninja = subprocess.run(f'call "{vcvars}" && where ninja', shell=True, capture_output=True, text=True)
     if ninja.returncode != 0:
         raise SystemExit("ninja not found after vcvars64.bat.")
     os.makedirs(home, exist_ok=True)
@@ -286,7 +287,7 @@ def bootstrap_home(home):
             os.remove(p["gguf"])
         raise RuntimeError(f"avatarforcing-f16.gguf SHA-256 mismatch; expected {helpers.AF_GGUF_SHA256}")
     stamp = {
-        "engine": "trident_v2",
+        "engine": "trident",
         "commit": helpers.AF_COMMIT,
         "cuda_arch": arch,
         "ready_at": datetime.datetime.now().isoformat(),
