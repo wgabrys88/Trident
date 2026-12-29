@@ -4,8 +4,7 @@
 Pokka runs on the CPU. The whole text is one string. Pokka streams audio, and
 each spoken stretch is collected until Pokka's own pause ends it. That whole
 16 kHz stretch is pushed into AvatarForcing. Pokka keeps streaming while the
-avatar steps. Audio waits in memory only until its stretch is complete. After
-audio enters the avatar model, that audio journey ends.
+avatar steps. The same 16 kHz PCM stays in memory for playback.
 Each raw RGB frame from the model is pulled straight into the buffer the window
 paints. There is no staging copy and no extra frame copy. GDI 24-bit DIBs are
 BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
@@ -14,11 +13,11 @@ stay in memory until 4 batches are ready, then frames are shown in order every
 40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
 last frame is held until the next batch arrives. Window painting runs on its own
 thread, started before speech begins, and that thread is pinned to one physical
-CPU core. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. Timing logs
-record a timestamp for speech audio out, stretch complete, audio into the
-avatar, batch out of the avatar, frame store, window blit, and display return.
-The path has no RGB conversion. The logs do not store audio samples or frame
-pixels.
+CPU core. Audio playback runs on its own thread, started once, and that thread
+is pinned to a separate physical CPU core. When playback starts, it plays the
+audio already waiting in memory to the Windows default playback device. The
+paint thread does not play audio. No pygame, no OpenCV, no ffplay, no MP4, and
+no pixel log. The path has no RGB conversion.
 No TCP server, no HTTP viewer, no browser.
 The live server stays in avatar_live_stream.py.
 """
@@ -288,29 +287,6 @@ def parse_args():
     return parser.parse_args()
 
 
-class EventLog:
-    def __init__(self, path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        self.path = path
-        self.handle = open(path, "w", encoding="utf-8", newline="")
-        self.handle.write("unix,t_s,step,duration_ms,n,note\n")
-        self.t0 = time.perf_counter()
-        self._lock = threading.Lock()
-
-    def write(self, step, duration_ms="", n="", note=""):
-        now = time.time()
-        t_s = time.perf_counter() - self.t0
-        with self._lock:
-            self.handle.write(
-                f"{now:.6f},{t_s:.6f},{step},{duration_ms},{n},{note}\n"
-            )
-            self.handle.flush()
-
-    def close(self):
-        with self._lock:
-            self.handle.close()
-
-
 class FrameBuffer:
     def __init__(self, block_frames):
         self.block_frames = int(block_frames)
@@ -343,6 +319,34 @@ class FrameBuffer:
             return None
 
 
+class PcmMemory:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._parts = []
+        self.done = False
+
+    def append(self, wav_16k):
+        import numpy as np
+
+        samples = np.ascontiguousarray(wav_16k, dtype=np.float32).reshape(-1)
+        with self._lock:
+            self._parts.append(samples)
+
+    def mark_done(self):
+        with self._lock:
+            self.done = True
+
+    def snapshot(self):
+        import numpy as np
+
+        with self._lock:
+            if self._parts:
+                pcm = np.concatenate(self._parts)
+            else:
+                pcm = np.zeros(0, dtype=np.float32)
+            return pcm, self.done
+
+
 def physical_core_masks():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.GetLogicalProcessorInformationEx.argtypes = [
@@ -366,8 +370,8 @@ def physical_core_masks():
             raise RuntimeError(f"physical core group count must be 1, got {group_count}")
         masks.append(int.from_bytes(raw[offset + 32:offset + 40], "little"))
         offset += size
-    if len(masks) < 2:
-        raise RuntimeError("need at least two physical CPU cores to pin the paint thread")
+    if len(masks) < 3:
+        raise RuntimeError("need at least three physical CPU cores to pin the paint and audio threads")
     return masks
 
 
@@ -495,10 +499,9 @@ class MSG(ctypes.Structure):
 
 
 class LiveScreen:
-    def __init__(self, width, height, event_log):
+    def __init__(self, width, height):
         self.width = int(width)
         self.height = int(height)
-        self.event_log = event_log
         self.closed = False
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -640,12 +643,8 @@ class LiveScreen:
 
     def show_rgb(self, rgb_ptr):
         self._pump()
-        t_blit = time.perf_counter()
         self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
         self.gdi32.SwapBuffers(self.hdc)
-        blit_ms = (time.perf_counter() - t_blit) * 1000.0
-        self.event_log.write("window_blit", duration_ms=f"{blit_ms:.3f}")
-        self.event_log.write("display_return", duration_ms=f"{blit_ms:.3f}")
 
     def close(self):
         if getattr(self, "glrc", None):
@@ -675,17 +674,18 @@ def main():
     voice_path = os.path.abspath(args.voice) if args.voice else default_voice_path()
 
     deadline = time.time() + float(args.time_limit)
-    log_path = os.path.join(AVATAR_DIR, "logs", "nvidia_live_speech_smoke", "pipeline_timing.csv")
-    event_log = EventLog(log_path)
     producer_error = []
     paint_error = []
+    audio_error = []
     producer_info = {}
     info_ready = threading.Event()
     paint_ready = threading.Event()
+    audio_ready = threading.Event()
     stop_display = threading.Event()
     live = None
     frame_buffer = None
     frame_pool = None
+    pcm_memory = PcmMemory()
 
     def check_deadline():
         if time.time() >= deadline:
@@ -729,12 +729,13 @@ def main():
             })
             info_ready.set()
             paint_ready.wait()
+            audio_ready.wait()
             if paint_error:
                 raise paint_error[0]
+            if audio_error:
+                raise audio_error[0]
 
             def pull_ready():
-                pulled = 0
-                t_pull = time.perf_counter()
                 held = []
                 while True:
                     ready = lib.frames_ready(sess)
@@ -746,14 +747,8 @@ def main():
                         frame_pool.release(slot)
                         break
                     held.append(slot)
-                    pulled += n
-                pull_ms = (time.perf_counter() - t_pull) * 1000.0
-                if pulled:
-                    event_log.write("batch_out", duration_ms=f"{pull_ms:.3f}", n=pulled)
-                    t_store = time.perf_counter()
+                if held:
                     frame_buffer.add_pulled(held)
-                    store_ms = (time.perf_counter() - t_store) * 1000.0
-                    event_log.write("frame_stored", duration_ms=f"{store_ms:.3f}", n=pulled)
 
             def step_one_block():
                 while True:
@@ -786,10 +781,8 @@ def main():
                 nonlocal pcm_samples
                 wav_16k = resample_stretch(parts_24k)
                 pcm_samples += int(wav_16k.size)
-                t_push = time.perf_counter()
+                pcm_memory.append(wav_16k)
                 lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
-                push_ms = (time.perf_counter() - t_push) * 1000.0
-                event_log.write("audio_into_avatar", duration_ms=f"{push_ms:.3f}", n=int(wav_16k.size))
                 st = lib.stats(sess)
                 while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
                     step_one_block()
@@ -800,14 +793,11 @@ def main():
             speech_stop = threading.Event()
             stretch_end = object()
 
-            def finish_stretch(parts_24k, stretch_started):
-                stretch_s = time.perf_counter() - stretch_started
-                event_log.write("stretch_complete", duration_ms=f"{stretch_s * 1000.0:.3f}")
+            def finish_stretch(parts_24k):
                 stretch_queue.put(parts_24k)
 
             def speech_worker():
                 stretch = []
-                stretch_started = None
                 try:
                     for pcm in tts.stream(
                         text,
@@ -822,19 +812,15 @@ def main():
                         arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
                         if not arr.size:
                             continue
-                        pause = 0 if np.any(arr) else 1
-                        event_log.write("speech_audio_out", n=int(arr.size), note="pause" if pause else "speech")
+                        pause = not np.any(arr)
                         if pause:
                             if stretch:
-                                finish_stretch(stretch, stretch_started)
+                                finish_stretch(stretch)
                                 stretch = []
-                                stretch_started = None
                             continue
-                        if stretch_started is None:
-                            stretch_started = time.perf_counter()
                         stretch.append(arr)
                     if stretch:
-                        finish_stretch(stretch, stretch_started)
+                        finish_stretch(stretch)
                 except Exception as exc:
                     speech_error.append(exc)
                 finally:
@@ -880,6 +866,7 @@ def main():
             producer_error.append(exc)
             info_ready.set()
         finally:
+            pcm_memory.mark_done()
             if frame_buffer is not None:
                 frame_buffer.mark_done()
             if sess is not None and lib is not None:
@@ -891,7 +878,7 @@ def main():
         nonlocal live
         try:
             pin_current_thread_to_physical_core(-1)
-            live = LiveScreen(producer_info["width"], producer_info["height"], event_log)
+            live = LiveScreen(producer_info["width"], producer_info["height"])
             paint_ready.set()
             last_frame = None
             started = False
@@ -936,22 +923,82 @@ def main():
             if live is not None:
                 live.close()
 
+    def play_audio():
+        try:
+            import sounddevice as sd
+
+            pin_current_thread_to_physical_core(-2)
+            audio_ready.set()
+            started = False
+            while True:
+                if producer_error:
+                    raise producer_error[0]
+                if paint_error:
+                    raise paint_error[0]
+                if stop_display.is_set() and not started:
+                    return
+                depth, batches, produced_done = frame_buffer.snapshot()
+                pcm, pcm_done = pcm_memory.snapshot()
+                if not started:
+                    if (batches >= PREFILL_BATCHES or (produced_done and depth > 0)) and pcm.size:
+                        started = True
+                        break
+                    if produced_done and pcm_done and pcm.size == 0:
+                        return
+                    time.sleep(0.005)
+                    continue
+            stream = sd.OutputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+            )
+            stream.start()
+            offset = 0
+            try:
+                while True:
+                    if stop_display.is_set() and frame_buffer.snapshot()[2]:
+                        pcm, pcm_done = pcm_memory.snapshot()
+                        if pcm_done and offset >= int(pcm.size):
+                            break
+                    pcm, pcm_done = pcm_memory.snapshot()
+                    available = int(pcm.size) - offset
+                    if available > 0:
+                        chunk = np.ascontiguousarray(pcm[offset:offset + available], dtype=np.float32)
+                        stream.write(chunk.reshape(-1, 1))
+                        offset += available
+                        continue
+                    if pcm_done:
+                        break
+                    if producer_error:
+                        raise producer_error[0]
+                    time.sleep(0.005)
+            finally:
+                stream.stop()
+                stream.close()
+        except Exception as exc:
+            audio_error.append(exc)
+            audio_ready.set()
+
     worker = threading.Thread(target=producer, name="nvidia-live-produce", daemon=True)
     worker.start()
     info_ready.wait()
     if producer_error:
-        event_log.close()
         raise producer_error[0]
 
     painter = threading.Thread(target=paint, name="nvidia-live-paint", daemon=True)
+    audio = threading.Thread(target=play_audio, name="nvidia-live-audio", daemon=True)
     painter.start()
+    audio.start()
     paint_ready.wait()
+    audio_ready.wait()
     painter.join()
+    audio.join()
     worker.join()
-    event_log.close()
 
     if paint_error:
         raise paint_error[0]
+    if audio_error:
+        raise audio_error[0]
     if producer_error:
         raise producer_error[0]
 
