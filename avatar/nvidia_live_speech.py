@@ -3,8 +3,9 @@
 
 Pokka runs on the CPU. The whole text is one string. Pokka streams audio, and
 each spoken stretch is collected until Pokka's own pause ends it. That whole
-16 kHz stretch is pushed into AvatarForcing. After audio enters the avatar
-model, that audio journey ends.
+16 kHz stretch is pushed into AvatarForcing. Pokka keeps streaming while the
+avatar steps. Audio waits in memory only until its stretch is complete. After
+audio enters the avatar model, that audio journey ends.
 Each raw RGB frame from the model goes to a plain Win32 window. GDI 24-bit DIBs
 are BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
 with no channel swap. The model still produces 10-frame batches. Those batches
@@ -25,6 +26,7 @@ import glob
 import hashlib
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -699,10 +701,8 @@ def main():
                     raise RuntimeError("spoken stretch produced 0 samples at 16 kHz")
                 return np.concatenate(out_parts)
 
-            def push_spoken_stretch(parts_24k, stretch_started):
+            def push_spoken_stretch(parts_24k):
                 nonlocal pcm_samples
-                stretch_s = time.perf_counter() - stretch_started
-                event_log.write("stretch_done", stretch_s=f"{stretch_s:.6f}")
                 wav_16k = resample_stretch(parts_24k)
                 pcm_samples += int(wav_16k.size)
                 event_log.write("avatar_push", samples=int(wav_16k.size))
@@ -712,34 +712,75 @@ def main():
                     step_one_block()
                     st = lib.stats(sess)
 
-            stretch = []
-            stretch_started = None
-            for pcm in tts.stream(
-                text,
-                lang="en",
-                voice=voice,
-                variety="en-US",
-                temp=0.25,
-            ):
-                check_deadline()
-                arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-                if not arr.size:
-                    continue
-                pause = 0 if np.any(arr) else 1
-                event_log.write("pokka_audio", samples=int(arr.size), pause=pause)
-                if pause:
+            stretch_queue = queue.Queue()
+            speech_error = []
+            speech_stop = threading.Event()
+            stretch_end = object()
+
+            def finish_stretch(parts_24k, stretch_started):
+                stretch_s = time.perf_counter() - stretch_started
+                event_log.write("stretch_done", stretch_s=f"{stretch_s:.6f}")
+                stretch_queue.put(parts_24k)
+
+            def speech_worker():
+                stretch = []
+                stretch_started = None
+                try:
+                    for pcm in tts.stream(
+                        text,
+                        lang="en",
+                        voice=voice,
+                        variety="en-US",
+                        temp=0.25,
+                    ):
+                        check_deadline()
+                        if speech_stop.is_set() or stop_display.is_set():
+                            raise RuntimeError("live window closed")
+                        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+                        if not arr.size:
+                            continue
+                        pause = 0 if np.any(arr) else 1
+                        event_log.write("pokka_audio", samples=int(arr.size), pause=pause)
+                        if pause:
+                            if stretch:
+                                finish_stretch(stretch, stretch_started)
+                                stretch = []
+                                stretch_started = None
+                            continue
+                        if stretch_started is None:
+                            stretch_started = time.perf_counter()
+                        stretch.append(arr)
                     if stretch:
-                        push_spoken_stretch(stretch, stretch_started)
-                        stretch = []
-                        stretch_started = None
-                    continue
-                if stretch_started is None:
-                    stretch_started = time.perf_counter()
-                stretch.append(arr)
-            if stretch:
-                push_spoken_stretch(stretch, stretch_started)
-            if pcm_samples == 0:
-                raise RuntimeError("no 16 kHz PCM entered the model")
+                        finish_stretch(stretch, stretch_started)
+                except Exception as exc:
+                    speech_error.append(exc)
+                finally:
+                    stretch_queue.put(stretch_end)
+
+            speech_thread = threading.Thread(target=speech_worker, name="nvidia-live-speech", daemon=True)
+            speech_thread.start()
+            try:
+                while True:
+                    check_deadline()
+                    if stop_display.is_set():
+                        raise RuntimeError("live window closed")
+                    if speech_error:
+                        raise speech_error[0]
+                    try:
+                        item = stretch_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        pull_ready()
+                        continue
+                    if item is stretch_end:
+                        break
+                    push_spoken_stretch(item)
+                if speech_error:
+                    raise speech_error[0]
+                if pcm_samples == 0:
+                    raise RuntimeError("no 16 kHz PCM entered the model")
+            finally:
+                speech_stop.set()
+                speech_thread.join()
 
             st = lib.stats(sess)
             while st.get("next_frame", 0) < st.get("speech_end", 0):
