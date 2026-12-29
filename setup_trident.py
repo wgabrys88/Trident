@@ -1,5 +1,5 @@
 """Create the NVIDIA environment, download models, and compile the avatar library.
-Python 3.12+. Creates .venv beside this file, installs numpy, soxr, sounddevice, and Pokka,
+Python 3.12+. Creates .venv beside this file, installs numpy, soxr, sounddevice, Pokka, and Pillow,
 clones AvatarForcing at the pinned commit, applies the Win32 patch, builds avatarforcing.dll
 with CUDA, downloads avatarforcing-f16.gguf, and loads Pokka on CPU so its weights are present.
 Does not start main.py or helpers.py.
@@ -20,7 +20,7 @@ import helpers
 ROOT = Path(__file__).resolve().parent
 AF_REPO_URL = "https://github.com/mudler/avatarforcing.cpp"
 AF_GGUF_URL = "https://huggingface.co/mudler/avatarforcing-cpp-gguf/resolve/main/avatarforcing-f16.gguf"
-PACKAGES = ("numpy==2.4.6", "soxr==1.2.0", "sounddevice==0.5.6", "pokka-tts==1.0.8")
+PACKAGES = ("numpy==2.4.6", "soxr==1.2.0", "sounddevice==0.5.6", "pokka-tts==1.0.8", "Pillow==13.0.0")
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 # Exact 6-file Win32 native build patch for mudler/avatarforcing.cpp@193d102 (gzip + base64)
@@ -204,14 +204,14 @@ def download_file(url, dest_path, label):
 
 def install_packages():
     missing = []
-    for module in ("numpy", "soxr", "sounddevice", "pokka"):
+    for module in ("numpy", "soxr", "sounddevice", "pokka", "PIL"):
         try:
             __import__(module)
         except ImportError:
             missing.append(module)
     if missing:
         subprocess.check_call([sys.executable, "-m", "pip", "install", *PACKAGES])
-    import numpy, soxr, sounddevice, pokka
+    import numpy, soxr, sounddevice, pokka, PIL
     from pokka.inference.tts import PokkaTTS
     PokkaTTS.from_pretrained(backend="cpu")
 
