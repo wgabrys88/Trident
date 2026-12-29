@@ -8,3 +8,8 @@
 !/avatar/*
 /avatar/logs/
 /avatar/.avatar_live_stream_home/
+!/V2/
+/V2/*
+!/V2/main.py
+!/V2/helpers.py
+!/V2/setup_trident.py
