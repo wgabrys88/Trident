@@ -25,7 +25,9 @@ import argparse
 import collections
 import ctypes
 from ctypes import wintypes
+import functools
 import glob
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -49,6 +51,8 @@ POKKA_SAMPLE_RATE = 24000
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
 SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
+USAGE_LOG_FILE = os.path.join(ROOT, "usage_log.csv")
+USAGE_LOG_INTERVAL_S = 0.2
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 
@@ -737,6 +741,150 @@ class LiveScreen:
             self.hwnd = None
 
 
+class UsageLogger:
+    """Writes total system CPU and NVIDIA GPU 0 usage to USAGE_LOG_FILE."""
+
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.error = None
+        self.thread = None
+        self.file = None
+        self.nvml = None
+
+    @staticmethod
+    def check_nvml(rc, name):
+        if rc != 0:
+            raise RuntimeError(f"usage log: {name} failed with NVML error code {rc}")
+
+    def cpu_times(self):
+        idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        if not self.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            raise RuntimeError(f"usage log: GetSystemTimes failed: {ctypes.WinError(ctypes.get_last_error())}")
+        return tuple((t.dwHighDateTime << 32) | t.dwLowDateTime for t in (idle, kernel, user))
+
+    def start(self):
+        if self.thread is not None:
+            raise RuntimeError("usage log is already running")
+        nvml_paths = [
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "NVIDIA Corporation", "NVSMI", "nvml.dll"),
+        ]
+        nvml_path = next((path for path in nvml_paths if os.path.isfile(path)), None)
+        if nvml_path is None:
+            raise RuntimeError("usage log: NVIDIA NVML library nvml.dll not found in: " + "; ".join(nvml_paths))
+
+        class NvmlUtilization(ctypes.Structure):
+            _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+        try:
+            nvml = ctypes.WinDLL(nvml_path)
+            nvml.nvmlInit_v2.argtypes = []
+            nvml.nvmlInit_v2.restype = ctypes.c_int
+            nvml.nvmlShutdown.argtypes = []
+            nvml.nvmlShutdown.restype = ctypes.c_int
+            nvml.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            nvml.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+            nvml.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(NvmlUtilization)]
+            nvml.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
+        except (OSError, AttributeError) as exc:
+            raise RuntimeError(f"usage log: cannot load NVIDIA NVML from {nvml_path}: {exc}") from exc
+
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+        self.kernel32.GetSystemTimes.restype = wintypes.BOOL
+
+        self.check_nvml(nvml.nvmlInit_v2(), "nvmlInit_v2")
+        self.nvml = nvml
+        try:
+            self.gpu = ctypes.c_void_p()
+            self.check_nvml(nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self.gpu)), "nvmlDeviceGetHandleByIndex_v2(0)")
+            self.utilization = NvmlUtilization()
+            self.check_nvml(nvml.nvmlDeviceGetUtilizationRates(self.gpu, ctypes.byref(self.utilization)), "nvmlDeviceGetUtilizationRates")
+            self.previous_cpu = self.cpu_times()
+            try:
+                self.file = open(USAGE_LOG_FILE, "w", encoding="ascii", newline="\n")
+            except OSError as exc:
+                raise RuntimeError(f"usage log: cannot write {USAGE_LOG_FILE} (close it in Excel or any other program): {exc}") from exc
+            self.file.write("timestamp,cpu_pct,gpu_pct\n")
+            self.file.flush()
+            self.stop_event.clear()
+            self.error = None
+            thread = threading.Thread(target=self.run, name="usage-log", daemon=True)
+            thread.start()
+            self.thread = thread
+        except BaseException:
+            self.close()
+            raise
+
+    def run(self):
+        try:
+            next_sample = time.perf_counter() + USAGE_LOG_INTERVAL_S
+            while not self.stop_event.wait(max(0.0, next_sample - time.perf_counter())):
+                current = self.cpu_times()
+                idle, kernel, user = (now - before for now, before in zip(current, self.previous_cpu))
+                self.previous_cpu = current
+                total = kernel + user  # kernel time includes idle time
+                cpu = 100.0 * (total - idle) / total if total > 0 else 0.0
+                self.check_nvml(self.nvml.nvmlDeviceGetUtilizationRates(self.gpu, ctypes.byref(self.utilization)), "nvmlDeviceGetUtilizationRates")
+                stamp = datetime.now().isoformat(timespec="milliseconds")
+                self.file.write(f"{stamp},{cpu:.1f},{self.utilization.gpu}\n")
+                self.file.flush()
+                next_sample += USAGE_LOG_INTERVAL_S
+                now = time.perf_counter()
+                if next_sample < now:
+                    next_sample = now + USAGE_LOG_INTERVAL_S
+        except BaseException as exc:
+            self.error = exc
+            print(f"usage log stopped by an error: {exc}", file=sys.stderr, flush=True)
+
+    def close(self):
+        try:
+            if self.file is not None:
+                try:
+                    self.file.flush()
+                finally:
+                    self.file.close()
+                    self.file = None
+        finally:
+            if self.nvml is not None:
+                nvml, self.nvml = self.nvml, None
+                self.check_nvml(nvml.nvmlShutdown(), "nvmlShutdown")
+
+    def stop(self, raise_error=True):
+        self.stop_event.set()
+        try:
+            if self.thread is not None:
+                self.thread.join()
+        finally:
+            self.thread = None
+            self.close()
+        if raise_error and self.error is not None:
+            raise RuntimeError(f"usage log failed: {self.error}") from self.error
+
+
+USAGE_LOGGER = UsageLogger()
+
+
+def with_usage_log(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        USAGE_LOGGER.start()
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException:
+            try:
+                USAGE_LOGGER.stop(raise_error=False)
+            except Exception as exc:
+                print(f"usage log cleanup failed: {exc}", file=sys.stderr, flush=True)
+            raise
+        try:
+            return result
+        finally:
+            USAGE_LOGGER.stop()
+    return wrapper
+
+
+@with_usage_log
 def speak(text, time_limit=TIME_LIMIT_S):
     """Speak text on this NVIDIA computer: Pokka on CPU, avatar on GPU, window and speakers."""
     py_info = getattr(sys, "ver" + "sion_info")
