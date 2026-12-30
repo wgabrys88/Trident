@@ -48,6 +48,7 @@ AVATARFORCING_ABI = 1
 AVATARFORCING_LIVE_QUEUE_FULL = -2
 SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
+POKKA_CPU_THREADS = 2
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
 SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
@@ -267,6 +268,14 @@ class AvatarForcingLib:
 
 
 def load_pokka_cpu(voice_path, max_ref_seconds):
+    if any(name == "pokka" or name.startswith("pokka.") for name in sys.modules):
+        raise SystemExit("Pokka was imported before the thread cap was set")
+    wanted = str(POKKA_CPU_THREADS)
+    preset = os.environ.get("RAYON_NUM_THREADS")
+    if preset is not None and preset != wanted:
+        raise SystemExit(f"RAYON_NUM_THREADS={preset!r} conflicts with Pokka cap {wanted}")
+    os.environ["RAYON_NUM_THREADS"] = wanted
+    print(f"[pokka] cpu threads capped: RAYON_NUM_THREADS={wanted}", flush=True)
     from pokka.inference.tts import PokkaTTS
 
     if not os.path.isfile(voice_path):
