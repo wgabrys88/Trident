@@ -19,8 +19,9 @@ import helpers
 
 ROOT = Path(__file__).resolve().parent
 AF_REPO_URL = "https://github.com/mudler/avatarforcing.cpp"
+POKKA_HF_REVISION = "1d01f1defb43f71f35869675f0dd00be3a366ed1"  # bgub/pokka: Pokka 1.1 weights
 AF_GGUF_URL = "https://huggingface.co/mudler/avatarforcing-cpp-gguf/resolve/main/avatarforcing-f16.gguf"
-PACKAGES = ("numpy==2.4.6", "soxr==1.2.0", "sounddevice==0.5.6", "pokka-tts==1.0.8", "Pillow==13.0.0")
+PACKAGES = ("numpy==2.4.6", "soxr==1.2.0", "sounddevice==0.5.6", "pokka-tts==1.2.0", "Pillow==13.0.0")
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 # Exact 6-file Win32 native build patch for mudler/avatarforcing.cpp@193d102 (gzip + base64)
@@ -258,18 +259,29 @@ def download_file(url, dest_path, label):
     print(f"[setup] Saved {dest_path} ({os.path.getsize(dest_path) / 1e6:.1f} MB)", flush=True)
 
 
-def install_packages():
-    missing = []
-    for module in ("numpy", "soxr", "sounddevice", "pokka", "PIL"):
+def package_mismatches():
+    from importlib import metadata
+    wrong = []
+    for spec in PACKAGES:
+        name, wanted = spec.split("==")
         try:
-            __import__(module)
-        except ImportError:
-            missing.append(module)
-    if missing:
+            have = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            have = None
+        if have != wanted:
+            wrong.append(f"{name} have={have} want={wanted}")
+    return wrong
+
+
+def install_packages():
+    if package_mismatches():
         subprocess.check_call([sys.executable, "-m", "pip", "install", *PACKAGES])
+    wrong = package_mismatches()
+    if wrong:
+        raise RuntimeError("package versions do not match the pins: " + "; ".join(wrong))
     import numpy, soxr, sounddevice, pokka, PIL
     from pokka.inference.tts import PokkaTTS
-    PokkaTTS.from_pretrained(backend="cpu")
+    PokkaTTS.from_pretrained(backend="cpu", revision=POKKA_HF_REVISION)
 
 
 def prepare_clean_engine_src(src_dir, home):

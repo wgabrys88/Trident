@@ -49,6 +49,8 @@ AVATARFORCING_LIVE_QUEUE_FULL = -2
 SAMPLE_RATE = 16000
 POKKA_SAMPLE_RATE = 24000
 POKKA_CPU_THREADS = 2
+POKKA_VERSION = "1.2.0"
+POKKA_HF_REVISION = "1d01f1defb43f71f35869675f0dd00be3a366ed1"  # bgub/pokka: Pokka 1.1 weights
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
 SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
@@ -276,11 +278,15 @@ def load_pokka_cpu(voice_path, max_ref_seconds):
         raise SystemExit(f"RAYON_NUM_THREADS={preset!r} conflicts with Pokka cap {wanted}")
     os.environ["RAYON_NUM_THREADS"] = wanted
     print(f"[pokka] cpu threads capped: RAYON_NUM_THREADS={wanted}", flush=True)
+    from importlib import metadata
+    have = metadata.version("pokka-tts")
+    if have != POKKA_VERSION:
+        raise SystemExit(f"pokka-tts {POKKA_VERSION} required, got {have}; run setup_trident.py")
     from pokka.inference.tts import PokkaTTS
 
     if not os.path.isfile(voice_path):
         raise SystemExit(f"reference wav not found: {voice_path}")
-    tts = PokkaTTS.from_pretrained(backend="cpu")
+    tts = PokkaTTS.from_pretrained(backend="cpu", revision=POKKA_HF_REVISION)
     resolved = str(tts.backend)
     engine_backend = str(tts.model.engine.backend)
     if resolved != "cpu" or engine_backend != "cpu":
