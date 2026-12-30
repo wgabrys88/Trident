@@ -114,65 +114,60 @@ WIN32_PATCH_GZ_B64 = (
     "lP2LAtXVm/JjrZxailkhDsEqgC4rexiAdjYESa2L/QTpzO0KbdXxZud/AbZ77OIjOgAA"
 )
 
-# Exact 4-file speed patch (single-branch CFG at cfg=1.0, decoder skip-levels and stride)
+# Speed patch (always single-pass sampling at cfg 1.0, always stride-2 decode)
 # for mudler/avatarforcing.cpp@193d102 (gzip + base64)
 SPEED_PATCH_GZ_B64 = (
-    "H4sIAAAAAAAC/7UabXPTRvO7f8XiGTJSLAvLSZzEqWmBANNpmnaAp1+YjOYsnWxhWVL1YptS/vuz"
-    "e3eS9eYk0NYM6HR3u7e7t+/C9T0PhsOFnwF7libOs3WU+VFoOnEM88ZEzw9dvgPvlM85OzPNkXsy"
-    "d84ssEajyelpbzgctnD0BoNBG89PP8HQOr80JjCgh3UKODOPogB+FZt+jVweTKdBxFzNicI0gzRz"
-    "p9M0S/xwcQSLRe7ZMcuWOnzpAf0WcW4vEhYvbZjBkzm3TT+1nTjXdDg6giebPFixUAz99diJAluM"
-    "NXdBzwK3s45xxoB+wBfM+dzXYTaDkX4lj/A90J4QRTyxTUFZSYYBdOKShW7ANd2AL/0142b/q65D"
-    "wrM8CcFjQcoVIsmQH2Zwg8RqONAdb2GbLnfs0A74hgfpVW+w3+osWXIMPF35MQIIahc84+FG67/4"
-    "48WHF+/e/Pbu1c+3b+3r16/s97/8/Lt98/qP1zfv+7pCQ5gJWiEnGWkSHXJ/LEY6/Cgxr9lOGxlq"
-    "7IfaDQzBUu8si3wJqCNrUxh1komX5PJHEPrh3c/Xr+s0ClBFnkQjCRTjGolWhcTTOnlysyDQUsjp"
-    "7lpCeA4j+Pvv2sHPwSKVEjD0e/HGvvntrdaXqjvFa0Q+EQDVE1ZhNE+BOZm/4VBBPHvqghblmXzF"
-    "t2dPXR3kCfjWN/bo1a9JmQEk9I5Zo0psIbivPZB6xUPH9kN7S/Ir9DThf+Z+wjWhkLjBDHlmszg2"
-    "8co2qTnCP1vuL5ZZv1BzhWX+TVgsc+6zlHCQZU+sC+MCBpPxxDg967ZsKUNl2x6ekx1DwFBVMkNY"
-    "RqiudMOdLEp+EDueH0Hs71AURk8yfQgtSuhzwNM6djH3GOQK4wcWp8eQ4b+lRpAWeZxlqW3ydZx9"
-    "1lDHvpQ6Is+eQhhBHCVZwtCjppwEW3cCSHtdJ5Xu/TADi/QxLEe1w+mn8NS4tF28GSfTFH/IW8GH"
-    "AC+VZFB3Pe9rrif1/+I1W6YJO4Nr3CU3EHY8am2Al7A1mbcm9+gncIzY8K9CUBUtHvAcVp7tuzu1"
-    "Kl9Qo1KebLhWINFCeFZTbhjAuCDeixJBK/h47OgKHz9ASI/BrA6jkMd5urTnzFlpvl5xAGpVLOjw"
-    "ZIaSHpK9t6Dk/FVTZOGqkJmCINo1vYNtqVGEWMit5BIxHMN1i62VZGtFbK2uYDBY1W5d+jm+duLP"
-    "WoHSdFnGNJJSgVugNqSaV6cFqR9Xd3L5Gh+0EnmaIFJvKEg3F6hRFTk+6dS/BmWoiStDweI4D4I4"
-    "S1rxUOCU+mqyNPUX4V5WSKlQNQNGpvdPZKbwtyVWEY06SdLbLVy1Rar//VJsUzlAi+6mdK9f/gh3"
-    "l0Shq7Iq74Th7qoJpnxbrCDvp/0gtHUPtCZO1jtw1KwSacdt0jR9i7j0a1w2DgWGMGKk+Whs/khH"
-    "81fvlpy4Ogw8R2DLHGHaCqyxTbHk4t4ZHLp4v4ObkiPl+T7Jm/uE/MityNInnRB//HSHa3MgsdN4"
-    "gMyQEHFcwfe1phBK67MkpzNxsjd4IHgVZvUvxjD4V2MYPBRPjMemtyITtpM8LHJGld91JUF6LYf+"
-    "vigF3+B0Glw6y1xEAfG0xU6VSP7YmEMZqmTo9Mw4x2TocoSPe3Kh701aerVUEu9a61NWZklh9BGq"
-    "YKO9B1d3zdXFYh3YmIilaAzHeMrWTtgWWVYu3IBjVYeoiavesGVDRG8gDShAA7oh4wla/qBzK+lB"
-    "uR2av1YtCEQJOkitLxTEfOqayFTQZIp+O6FeKBPXJuY1J8PAtDAXHgqBZGuAyGbtj2NUggD9L1mr"
-    "AUdpFzKSYYym38/jmqDFjV9MqLA9P7GMy//+xkW0kzeS3Eco7UEikyY3X++5FHUb99xh5fQ8Ttk6"
-    "xmxHCFYUiQ3/+rV+sr9e0JXgxi4VRLdjYxUV5xgS1osm1YJMlmfREWRoa8hlzLHKEpDz3A9cG3ds"
-    "WeLafBdjXa7Ji87MFEUfuojOPdD3WDb7Hsuy73ExPht752PTtE7G/PJydLDvsezqeyyLvsfIEn0P"
-    "fFyQesSJv8HKZ9pTiUuSOxl8iN69fYmOuWaNWzQ+rDftOT7n6IOvaiDvePoyiJxVE8qxbALEB8E5"
-    "Y/k2Fm/CtW4lKnlXQln/xUjUVpf6rxWoFFOCjoQzYayev+hqA4kOUHW/vHksWbEkd7ViqSKNY2Hj"
-    "Y2rd4ByOM75DbqQrqG7bNt53ktd0pJ6WfMbqPbYMebfWubhb67LrboX134iauiitFYm/Mv5KsCni"
-    "WNFwKgJOGVRm+4ZGmHV1ddCLAjx7Bve2hUAbmebN0NIbqMrmi3VV3E43KtG4Ac0yzVO9Iv2iszYr"
-    "kgQBTwIH2SRLOS/kX4Wr9e6qoFINExCLwuSzJYe3v/8PqEzjoStRVp064m1btvRLSaWlWZlRtn16"
-    "MbYuXG6ao3P3jDGvbdtVmL1xV2dJA87PhO8/k/cv+Hsvt0ynfuhnwreGHhUSIpel+04dFvAy3klF"
-    "f4ORV6rEETgolzXpjm0qY6j2JBEZdQwwhaZRkXFhuuWxPMhsnCzSGDxKZUriRPTqIm8xaYblrh+p"
-    "+el+j1K30J4nLHSWUgk1YYUem2PsIpxDkY3riM/iw4lHfToLkYwVcJFcKlFNgeRAxFKnDBHMnpon"
-    "XuUI0SSTMiL0RvV0YlxyQ84flpFI9D8e3WnVHmQoMrgur4QRpZZY1Iw828tZmqemm3JNI4wqvJPj"
-    "Pif/fVJJ6L7hjuXh28Qukk+8K39NXrmScq42JOhfNq8Ysk3XPVSzpjjAMfbdkepkQ1LKhD+g1TiE"
-    "KEWZsM8o/8KA0GN6Hk9SmPNsy3kIKmqmqFZYAvBkqCZKXHlMogEMqeBG25BedLPSICdqWIBxCN3w"
-    "xne4pgSqDkSJFm3yVjOg4UCtEUl3E/nuXrqUFKCTCjMfK5daQNomSrj166BgL67j1qgXvVvWrSBO"
-    "ww5VifG6bYLi1hALSqlSZ9xi8vi60iypWc6s0V7u6Lb8xZMo1RBnre1RqSH3VLg+hU6qlJA5AVf2"
-    "XupvxKtTaRerq3ypCIOPeUjoDBBO4G4q3KycA0k9LFkqkMotplCpPOVJiUzMC7XI1BLIvAdYwiUo"
-    "qV2ULaEQiNm7XwiUh5eCIC7G9SmlMeNLYY4nZ13miLoS+SkvVECEVAr2lWyiqQANvWiWgNeFi+1S"
-    "h21XedpWkOtWYRli+OVxWuBOUT4u1bM4V7YZhwektSvlglLa4C1O0PGMD7clcX9DK8fosRUK+qpT"
-    "RwOdTd0k2qbabTUOZQlzeM25ipnh813h6BSTBnz5WlweFsfWCd7emWVYZ//d9TWqj7LIqXR5blWH"
-    "hxiTLR6axdNQNqSPNi5QWU8siPFH/65SlGRz1IUFpjkYNQhFIT+9Uh9Xm5K7cWmeu3JE8m93Fu+H"
-    "x9pOWMRDWEo/0uGVxq267jtJfRjHN5Nbft6i3xsZjV4ki5Raf+U8M0M7izDAkAXdVkRGCwWruDSu"
-    "LVFHoCSscmQDqCKs2iYC7/DvP5a8obZU0FeIpYTO6VrYkqeg1KBjjbksCCe4ziblsrChCRUbA+v8"
-    "/L90gJ2mg5hqxtNuP5TbXWlpLm6+ps1uZ3+n5TtXFc/5iTwn6o/baDl1tYg3OQJuRBt9w8SQ1GwA"
-    "q7vHANP9IIYBpHikhgiG+NpU74OQnTpBtKA+aOJZIC6JogNwQe9qNe3PcKN8jun5jmRJnwgetZk+"
-    "DSDEECW6oEPlvL5xDkCLDyLIhLRELWEYxBEOUQzAQWw4HBWadzkxLMzWxpgKWx31Dla/a3SHrbyr"
-    "NiHUszsX29mVxLJQZFRiLLodSld2Ylg2JkUaacio0/6fF2Wm8ssfmMS6VJVDFPIi4wW8Pcr/R+Al"
-    "0VomLDJnNr8/9z4QNY19QLknrMv4YRThvZY/UIQ+HOArkAcCfQ1ZEfIV0Q9FsgdDQ/Fh9FAoOxQX"
-    "CrhH4ho8Kpj9E2oHD0Wy76FYpSFdkawzih2IYN3R68HI9X1RS0Ws0G1Od8er7lh1sC2zbLVl9i3X"
-    "s/Hl+HxyapoXc4+fji4Pt2WWnW2Zoul6OaKysvgG02y5Nqy0TPFUHwq5ubmFjJE/xWmRsdCefZtu"
-    "nyDO0C1eVdxpB3jkSU/T23+xLHozWNZUGnz1rktXKq4Mfls2ElXHgBzT4e1xwjf2ruBuJwhCmID+"
-    "c5P02RAJDpn7GebUU+79H5Bfj/kmKAAA"
+    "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"
+    "A3CabkA3IQAA"
 )
 
 def host_python():
@@ -277,27 +272,45 @@ def install_packages():
     PokkaTTS.from_pretrained(backend="cpu")
 
 
-def apply_patch_idempotent(src_dir, home, name, patch_gz_b64):
+def prepare_clean_engine_src(src_dir, home):
+    # Only the gitignored engine clone inside .avatar_home is touched here,
+    # never the Trident repository. Discard local edits so both patches always
+    # start from the pinned commit.
+    src_abs = os.path.abspath(src_dir)
+    home_abs = os.path.abspath(home)
+    if os.path.dirname(src_abs) != home_abs or os.path.basename(src_abs) != "src":
+        raise RuntimeError(f"refusing to clean a folder that is not the engine clone: {src_abs}")
+    if not os.path.isdir(os.path.join(src_abs, ".git")):
+        if os.path.isdir(src_abs):
+            shutil.rmtree(src_abs)
+        run_cmd(["git", "clone", AF_REPO_URL, src_abs], step="clone avatarforcing.cpp")
+    run_cmd(["git", "-C", src_abs, "checkout", "--force", "--detach", helpers.AF_COMMIT], step="checkout pinned commit")
+    run_cmd(["git", "-C", src_abs, "reset", "--hard", helpers.AF_COMMIT], step="discard engine clone edits")
+    run_cmd(["git", "-C", src_abs, "clean", "-ffd"], step="remove untracked engine clone files")
+    run_cmd(["git", "-C", src_abs, "submodule", "update", "--init", "--recursive", "--force"], step="init ggml submodule")
+    run_cmd(["git", "-C", src_abs, "submodule", "foreach", "--recursive", "git reset --hard && git clean -ffd"], step="discard ggml submodule edits")
+    head = subprocess.check_output(["git", "-C", src_abs, "rev-parse", "HEAD"], text=True).strip()
+    if head != helpers.AF_COMMIT:
+        raise RuntimeError(f"engine clone is at {head}, expected {helpers.AF_COMMIT}")
+    status = subprocess.check_output(["git", "-C", src_abs, "status", "--porcelain", "--ignore-submodules=none"], text=True)
+    if status.strip():
+        raise RuntimeError("engine clone is not clean at the pinned commit:\n" + status)
+    print(f"[setup] engine clone clean at {head[:7]}", flush=True)
+
+
+def apply_patch_strict(src_dir, home, name, patch_gz_b64):
     patch_bytes = gzip.decompress(base64.b64decode(patch_gz_b64))
     patch_file = os.path.join(home, f"{name}.patch")
     with open(patch_file, "wb") as handle:
         handle.write(patch_bytes)
     try:
-        rev = subprocess.run(
-            ["git", "-C", src_dir, "apply", "--reverse", "--check", "--whitespace=nowarn", patch_file],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if rev.returncode == 0:
-            print(f"[setup] {name} patch already applied in src/", flush=True)
-            return
-        fwd = subprocess.run(
+        chk = subprocess.run(
             ["git", "-C", src_dir, "apply", "--check", "--whitespace=nowarn", patch_file],
             capture_output=True,
             text=True,
         )
-        if fwd.returncode != 0:
-            raise RuntimeError(f"{name} patch could not be applied cleanly: {fwd.stderr.strip()}")
+        if chk.returncode != 0:
+            raise RuntimeError(f"{name} patch did not apply cleanly: {chk.stderr.strip()}")
         run_cmd(["git", "-C", src_dir, "apply", "--whitespace=nowarn", patch_file], step=f"apply {name} patch")
     finally:
         if os.path.isfile(patch_file):
@@ -321,14 +334,9 @@ def bootstrap_home(home):
     if ninja.returncode != 0:
         raise SystemExit("ninja not found after vcvars64.bat.")
     os.makedirs(home, exist_ok=True)
-    if not os.path.isdir(os.path.join(p["src_dir"], ".git")):
-        if os.path.isdir(p["src_dir"]):
-            shutil.rmtree(p["src_dir"])
-        run_cmd(["git", "clone", AF_REPO_URL, p["src_dir"]], step="clone avatarforcing.cpp")
-    run_cmd(["git", "-C", p["src_dir"], "checkout", helpers.AF_COMMIT], step="checkout commit")
-    run_cmd(["git", "-C", p["src_dir"], "submodule", "update", "--init", "--recursive"], step="init ggml submodule")
-    apply_patch_idempotent(p["src_dir"], home, "Win32", WIN32_PATCH_GZ_B64)
-    apply_patch_idempotent(p["src_dir"], home, "speed", SPEED_PATCH_GZ_B64)
+    prepare_clean_engine_src(p["src_dir"], home)
+    apply_patch_strict(p["src_dir"], home, "Win32", WIN32_PATCH_GZ_B64)
+    apply_patch_strict(p["src_dir"], home, "speed", SPEED_PATCH_GZ_B64)
     arch = detect_cuda_arch()
     print(f"[setup] Detected GPU CUDA arch: sm_{arch}, nvcc={nvcc_exe}", flush=True)
     build_bat = os.path.join(home, "_build_af.bat")

@@ -39,7 +39,7 @@ import time
 ROOT = os.path.dirname(os.path.abspath(__file__))
 JARVIS_DIR = os.path.dirname(ROOT)
 AF_COMMIT = "193d102b91ccc5e8b77d8508749acfc234936228"
-AF_SPEED_PATCH = "cfg1-dec-stride-v1"
+AF_SPEED_PATCH = "cfg1-stride2-v2"
 AF_GGUF_SHA256 = "273d16016b099627c24153e3f25b02e27669d4f92e0d75762d24607df08a0a1d"
 AF_GGUF_BYTES = 703_769_248
 AVATARFORCING_ABI = 1
@@ -290,8 +290,6 @@ SEED = 108
 NFE = 3
 BACKEND = "cuda"
 OVERLAP = True
-DEC_SKIP_LEVELS = 0
-DEC_STRIDE = 2
 TIME_LIMIT_S = 1200.0
 
 
@@ -785,8 +783,6 @@ def speak(text, time_limit=TIME_LIMIT_S):
         try:
             tts, voice = load_pokka_cpu(voice_path, MAX_REF_SECONDS)
             p = home_paths(home)
-            os.environ["AVATARFORCING_DEC_SKIP_LEVELS"] = str(int(DEC_SKIP_LEVELS))
-            os.environ["AVATARFORCING_DEC_STRIDE"] = str(int(DEC_STRIDE))
             lib = AvatarForcingLib(p["dll"])
             ctx = lib.load(p["gguf"], {"backend": BACKEND, "overlap": OVERLAP})
             info = lib.info(ctx)
