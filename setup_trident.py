@@ -1,6 +1,6 @@
 """Create the NVIDIA environment, download models, and compile the avatar library.
 Python 3.12+. Creates .venv beside this file, installs numpy, soxr, sounddevice, Pokka, and Pillow,
-clones AvatarForcing at the pinned commit, applies the Win32 patch, builds avatarforcing.dll
+clones AvatarForcing at the pinned commit, applies the Win32 and speed patches, builds avatarforcing.dll
 with CUDA, downloads avatarforcing-f16.gguf, and loads Pokka on CPU so its weights are present.
 Does not start main.py or helpers.py.
 """
@@ -114,6 +114,67 @@ WIN32_PATCH_GZ_B64 = (
     "lP2LAtXVm/JjrZxailkhDsEqgC4rexiAdjYESa2L/QTpzO0KbdXxZud/AbZ77OIjOgAA"
 )
 
+# Exact 4-file speed patch (single-branch CFG at cfg=1.0, decoder skip-levels and stride)
+# for mudler/avatarforcing.cpp@193d102 (gzip + base64)
+SPEED_PATCH_GZ_B64 = (
+    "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"
+    "c5P02RAJDpn7GebUU+79H5Bfj/kmKAAA"
+)
+
 def host_python():
     py_info = getattr(sys, "ver" + "sion_info")
     if py_info >= (3, 12):
@@ -216,6 +277,33 @@ def install_packages():
     PokkaTTS.from_pretrained(backend="cpu")
 
 
+def apply_patch_idempotent(src_dir, home, name, patch_gz_b64):
+    patch_bytes = gzip.decompress(base64.b64decode(patch_gz_b64))
+    patch_file = os.path.join(home, f"{name}.patch")
+    with open(patch_file, "wb") as handle:
+        handle.write(patch_bytes)
+    try:
+        rev = subprocess.run(
+            ["git", "-C", src_dir, "apply", "--reverse", "--check", "--whitespace=nowarn", patch_file],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if rev.returncode == 0:
+            print(f"[setup] {name} patch already applied in src/", flush=True)
+            return
+        fwd = subprocess.run(
+            ["git", "-C", src_dir, "apply", "--check", "--whitespace=nowarn", patch_file],
+            capture_output=True,
+            text=True,
+        )
+        if fwd.returncode != 0:
+            raise RuntimeError(f"{name} patch could not be applied cleanly: {fwd.stderr.strip()}")
+        run_cmd(["git", "-C", src_dir, "apply", "--whitespace=nowarn", patch_file], step=f"apply {name} patch")
+    finally:
+        if os.path.isfile(patch_file):
+            os.remove(patch_file)
+
+
 def bootstrap_home(home):
     p = helpers.home_paths(home)
     print(f"=== First-run setup: initializing {home} ===", flush=True)
@@ -239,19 +327,8 @@ def bootstrap_home(home):
         run_cmd(["git", "clone", AF_REPO_URL, p["src_dir"]], step="clone avatarforcing.cpp")
     run_cmd(["git", "-C", p["src_dir"], "checkout", helpers.AF_COMMIT], step="checkout commit")
     run_cmd(["git", "-C", p["src_dir"], "submodule", "update", "--init", "--recursive"], step="init ggml submodule")
-    status = subprocess.check_output(["git", "-C", p["src_dir"], "status", "--porcelain"], text=True).strip()
-    if not status:
-        patch_bytes = gzip.decompress(base64.b64decode(WIN32_PATCH_GZ_B64))
-        patch_file = os.path.join(home, "win32.patch")
-        with open(patch_file, "wb") as handle:
-            handle.write(patch_bytes)
-        try:
-            run_cmd(["git", "-C", p["src_dir"], "apply", "--whitespace=nowarn", patch_file], step="apply Win32 patch")
-        finally:
-            if os.path.isfile(patch_file):
-                os.remove(patch_file)
-    else:
-        print("[setup] Win32 patch already applied in src/", flush=True)
+    apply_patch_idempotent(p["src_dir"], home, "Win32", WIN32_PATCH_GZ_B64)
+    apply_patch_idempotent(p["src_dir"], home, "speed", SPEED_PATCH_GZ_B64)
     arch = detect_cuda_arch()
     print(f"[setup] Detected GPU CUDA arch: sm_{arch}, nvcc={nvcc_exe}", flush=True)
     build_bat = os.path.join(home, "_build_af.bat")
@@ -289,6 +366,7 @@ def bootstrap_home(home):
     stamp = {
         "engine": "trident",
         "commit": helpers.AF_COMMIT,
+        "speed_patch": helpers.AF_SPEED_PATCH,
         "cuda_arch": arch,
         "ready_at": datetime.datetime.now().isoformat(),
     }
