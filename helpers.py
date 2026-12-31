@@ -62,6 +62,7 @@ IDLE_HOLD_TICKS = 5
 IDLE_RAMP_UP = (5, 4, 3, 2, 1)
 IDLE_RAMP_DOWN = (1, 2, 3, 4, 5)
 IDLE_RETURN_AFTER_FADE = (2, 3, 4, 5)
+SPEECH_END_FULL_RATE_FRAMES = 25
 USAGE_LOG_FILE = os.path.join(ROOT, "usage_log.csv")
 USAGE_LOG_INTERVAL_S = 0.2
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
@@ -1534,6 +1535,7 @@ class PersistentBody:
             pending_advance = False
             retired = None
             next_present = time.perf_counter()
+            post_speech_full_rate = 0
 
             def show_ptr(rgb_ptr):
                 nonlocal last_ptr, retired
@@ -1558,13 +1560,19 @@ class PersistentBody:
                 show_ptr(ctypes.addressof(scratch))
 
             def next_hold(tag):
-                nonlocal mode, ramp
+                nonlocal mode, ramp, post_speech_full_rate
                 if tag == "fade":
                     mode = "fade"
                     return 1
                 if mode == "fade":
                     mode = "return"
                     ramp = list(IDLE_RETURN_AFTER_FADE)
+                if mode == "speech_end":
+                    if post_speech_full_rate > 0:
+                        post_speech_full_rate -= 1
+                        return 1
+                    mode = "ramp_down"
+                    ramp = list(IDLE_RAMP_DOWN)
                 if mode in ("ramp_up", "ramp_down", "return"):
                     if ramp:
                         return ramp.pop(0)
@@ -1574,15 +1582,16 @@ class PersistentBody:
                 return 1
 
             def finish_speech(speech):
-                nonlocal speech_started, speech_closed, closed_speech_id, mode, ramp
+                nonlocal speech_started, speech_closed, closed_speech_id, mode, ramp, post_speech_full_rate
                 if speech is not None:
                     speech.shown.mark_done()
                     closed_speech_id = speech.speech_id
                 speech_started = False
                 speech_closed = True
                 self._utterance_idle.set()
-                mode = "ramp_down"
-                ramp = list(IDLE_RAMP_DOWN)
+                mode = "speech_end"
+                post_speech_full_rate = SPEECH_END_FULL_RATE_FRAMES
+                ramp = []
 
             def pop_displayable(speech_ready):
                 _, _, _, _, tag, _ = self.frame_buffer.snapshot()
@@ -1645,7 +1654,7 @@ class PersistentBody:
                         raise RuntimeError("idle frame inside speech")
 
                     ramp_trigger = speech_queued or follow_speech or (cur[1] == "speech" and not speech_closed)
-                    if k == 0 and mode in ("idle", "ramp_down") and ramp_trigger:
+                    if k == 0 and mode in ("idle", "ramp_down", "speech_end") and ramp_trigger:
                         mode = "ramp_up"
                         ramp = list(IDLE_RAMP_UP)
 
