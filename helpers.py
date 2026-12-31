@@ -7,8 +7,10 @@ persistent AvatarForcing session, starts the core-pinned paint (core -1, WGL
 glDrawPixels RGB) and audio (core -2, persistent sounddevice OutputStream)
 threads, and steps one 10-frame warm-up block so the portrait is live before
 BODY_READY. The face window opens in idle and stays open for the whole body
-life. Mind scripts run as separate child processes and call speak() over a
-local Win32 Named Pipe (multiprocessing.connection AF_PIPE, JSON framing).
+life. During silence the producer steps AvatarForcing with no phrase so the
+face keeps closed-mouth idle motion. Mind scripts run as separate child
+processes and call speak() over a local Win32 Named Pipe
+(multiprocessing.connection AF_PIPE, JSON framing).
 Standalone helpers.py --say starts the same body, speaks, and keeps the window
 open in idle until the window is closed or Ctrl-C.
 No TCP server, no HTTP viewer, no browser.
@@ -47,6 +49,7 @@ POKKA_HF_REVISION = "1d01f1defb43f71f35869675f0dd00be3a366ed1"  # bgub/pokka: Po
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
 SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
+IDLE_LEAD_FRAMES = 25
 USAGE_LOG_FILE = os.path.join(ROOT, "usage_log.csv")
 USAGE_LOG_INTERVAL_S = 0.2
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
@@ -1072,10 +1075,16 @@ class PersistentBody:
             self._on_fatal(exc)
 
     def _producer_idle_tick(self, step_one_block, lib, sess):
-        return
+        depth = self.frame_buffer.snapshot()[0]
+        queued = int(lib.stats(sess)["queued_frames"])
+        if depth + queued + self.block_frames <= IDLE_LEAD_FRAMES:
+            step_one_block()
 
     def _producer_wait_stretch_idle(self, step_one_block, lib, sess, deadline):
-        return
+        depth = self.frame_buffer.snapshot()[0]
+        queued = int(lib.stats(sess)["queued_frames"])
+        if depth + queued + self.block_frames <= IDLE_LEAD_FRAMES:
+            step_one_block(deadline)
 
     def _producer_loop(self):
         import numpy as np
@@ -1286,6 +1295,13 @@ class PersistentBody:
                         st = lib.stats(sess)
                     drain_session()
                     pull_ready()
+                    st = lib.stats(sess)
+                    print(
+                        f"[avatar] blocks={st['blocks']} speech_blocks={st['speech_blocks']} "
+                        f"reanchors={st['reanchors']} max_step_ms={st['max_step_ms']} "
+                        f"max_reanchor_ms={st['max_reanchor_ms']}",
+                        flush=True,
+                    )
                 except BaseException as exc:
                     speech.error = exc
                     if in_speech or self._stop_event.is_set():
@@ -1308,6 +1324,13 @@ class PersistentBody:
                 self.frame_buffer.mark_done()
             self._utterance_idle.set()
             if sess is not None and lib is not None:
+                st = lib.stats(sess)
+                print(
+                    f"[avatar] blocks={st['blocks']} speech_blocks={st['speech_blocks']} "
+                    f"reanchors={st['reanchors']} max_step_ms={st['max_step_ms']} "
+                    f"max_reanchor_ms={st['max_reanchor_ms']}",
+                    flush=True,
+                )
                 lib.lib.avatarforcing_session_close(sess)
             if ctx is not None and lib is not None:
                 lib.lib.avatarforcing_free(ctx)
