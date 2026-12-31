@@ -47,7 +47,13 @@ POKKA_SAMPLE_RATE = 24000
 POKKA_CPU_THREADS = 2
 POKKA_VERSION = "1.2.0"
 POKKA_HF_REVISION = "1d01f1defb43f71f35869675f0dd00be3a366ed1"  # bgub/pokka: Pokka 1.1 weights
-PREFILL_BATCHES = 4
+PREFILL_BATCHES = 2
+FIRST_FLUSH_S = 0.24
+FLUSH_S = 0.40
+MAX_PAUSE_SECONDS = 0.40
+INTERIOR_SILENCE_MAX_S = 0.40
+INTERIOR_SILENCE_KEEP_S = 0.28
+INTERIOR_SILENCE_THRESH = 0.0015
 FRAME_INTERVAL_S = 0.040
 SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
 IDLE_LEAD_FRAMES = 10
@@ -442,6 +448,65 @@ class ShownFrames:
     def snapshot(self):
         with self._lock:
             return self.n, self.done
+
+
+class InteriorSilenceCap:
+    """Shorten interior near-silence so sentence holes stay under 0.6 s."""
+
+    def __init__(
+        self,
+        sample_rate,
+        max_s=INTERIOR_SILENCE_MAX_S,
+        keep_s=INTERIOR_SILENCE_KEEP_S,
+        thresh=INTERIOR_SILENCE_THRESH,
+    ):
+        self.sample_rate = int(sample_rate)
+        self.max_n = max(1, int(round(max_s * self.sample_rate)))
+        self.keep_n = max(1, int(round(keep_s * self.sample_rate)))
+        self.thresh = float(thresh)
+        self._silence = []
+
+    def _take_silence(self):
+        import numpy as np
+
+        if not self._silence:
+            return np.zeros(0, dtype=np.float32)
+        sil = np.concatenate(self._silence)
+        self._silence = []
+        if int(sil.size) > self.max_n:
+            sil = sil[: self.keep_n]
+        return sil
+
+    def push(self, wav):
+        import numpy as np
+
+        samples = np.ascontiguousarray(wav, dtype=np.float32).reshape(-1)
+        if samples.size == 0:
+            return samples
+        out = []
+        silent = np.abs(samples) < self.thresh
+        start = 0
+        n = int(samples.size)
+        while start < n:
+            flag = bool(silent[start])
+            end = start + 1
+            while end < n and bool(silent[end]) == flag:
+                end += 1
+            chunk = samples[start:end]
+            if flag:
+                self._silence.append(chunk)
+            else:
+                kept = self._take_silence()
+                if kept.size:
+                    out.append(kept)
+                out.append(chunk)
+            start = end
+        if not out:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(out)
+
+    def finish(self):
+        return self._take_silence()
 
 
 class PlayQueue:
@@ -1246,10 +1311,32 @@ class PersistentBody:
                 speech_stop = threading.Event()
                 stretch_end = object()
 
+                silence_cap = InteriorSilenceCap(SAMPLE_RATE)
+
+                def emit_speech_pcm(wav_16k):
+                    nonlocal pcm_samples, in_speech
+                    n_frames = max(1, (int(wav_16k.size) + SAMPLES_PER_FRAME - 1) // SAMPLES_PER_FRAME)
+                    padded_samples = n_frames * SAMPLES_PER_FRAME
+                    if int(wav_16k.size) < padded_samples:
+                        padded = np.zeros(padded_samples, dtype=np.float32)
+                        padded[: int(wav_16k.size)] = wav_16k
+                        wav_16k = padded
+                    start = lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
+                    in_speech = True
+                    pcm_samples += int(wav_16k.size)
+                    speech.pcm.append(wav_16k)
+                    speech_spans.append((start, start + n_frames))
+                    st = lib.stats(sess)
+                    while int(st["next_frame"]) + self.block_frames <= int(st["speech_end"]):
+                        step_one_block(speech.deadline)
+                        st = lib.stats(sess)
+
                 def speech_worker():
                     stretch = []
                     stretch_samples = 0
-                    flush_samples = POKKA_SAMPLE_RATE * 2 // 5
+                    first_flush_samples = int(round(POKKA_SAMPLE_RATE * FIRST_FLUSH_S))
+                    flush_samples = int(round(POKKA_SAMPLE_RATE * FLUSH_S))
+                    flushed_once = False
                     try:
                         for pcm in tts.stream(
                             speech.text,
@@ -1257,6 +1344,7 @@ class PersistentBody:
                             voice=voice,
                             variety="en-US",
                             temp=0.25,
+                            max_pause_seconds=MAX_PAUSE_SECONDS,
                         ):
                             if time.time() >= speech.deadline:
                                 raise RuntimeError(f"time limit {speech.time_limit} s exceeded")
@@ -1273,10 +1361,12 @@ class PersistentBody:
                                 continue
                             stretch.append(arr)
                             stretch_samples += int(arr.size)
-                            if stretch_samples >= flush_samples:
+                            need = flush_samples if flushed_once else first_flush_samples
+                            if stretch_samples >= need:
                                 stretch_queue.put(stretch)
                                 stretch = []
                                 stretch_samples = 0
+                                flushed_once = True
                         if stretch:
                             stretch_queue.put(stretch)
                     except BaseException as exc:
@@ -1303,22 +1393,13 @@ class PersistentBody:
                             continue
                         if item is stretch_end:
                             break
-                        wav_16k = resample_stretch(item)
-                        n_frames = max(1, (int(wav_16k.size) + SAMPLES_PER_FRAME - 1) // SAMPLES_PER_FRAME)
-                        padded_samples = n_frames * SAMPLES_PER_FRAME
-                        if int(wav_16k.size) < padded_samples:
-                            padded = np.zeros(padded_samples, dtype=np.float32)
-                            padded[: int(wav_16k.size)] = wav_16k
-                            wav_16k = padded
-                        start = lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
-                        in_speech = True
-                        pcm_samples += int(wav_16k.size)
-                        speech.pcm.append(wav_16k)
-                        speech_spans.append((start, start + n_frames))
-                        st = lib.stats(sess)
-                        while int(st["next_frame"]) + self.block_frames <= int(st["speech_end"]):
-                            step_one_block(speech.deadline)
-                            st = lib.stats(sess)
+                        wav_16k = silence_cap.push(resample_stretch(item))
+                        if int(wav_16k.size) == 0:
+                            continue
+                        emit_speech_pcm(wav_16k)
+                    tail = silence_cap.finish()
+                    if int(tail.size):
+                        emit_speech_pcm(tail)
                     if speech_error:
                         raise speech_error[0]
                     if pcm_samples == 0:
