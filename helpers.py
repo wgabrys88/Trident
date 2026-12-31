@@ -70,6 +70,24 @@ def default_home_dir():
     return os.path.join(ROOT, ".avatar_home")
 
 
+FACE_LANDMARKER_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+FACE_LANDMARKER_BYTES = 3_758_596
+
+
+def face_landmarker_path(home=None):
+    home = default_home_dir() if home is None else home
+    return os.path.join(home, "models", "face_landmarker.task")
+
+
+def is_face_landmarker_ready(home=None):
+    path = face_landmarker_path(home)
+    return (
+        os.path.isfile(path)
+        and os.path.getsize(path) == FACE_LANDMARKER_BYTES
+        and sha256_file(path) == FACE_LANDMARKER_SHA256
+    )
+
+
 def _need_venv():
     env = os.path.join(ROOT, ".venv")
     python = os.path.join(env, "Scripts", "python.exe")
@@ -714,6 +732,78 @@ class PAINTSTRUCT(ctypes.Structure):
     ]
 
 
+class PoseLock:
+    """Undo the live block pose walk on the frames the window shows.
+
+    AvatarForcing steady blocks keep lip-sync, and they also walk head scale
+    and head y a little on every 10-frame speech block. A reanchor resets that
+    walk by replacing the block with a primer, and the primer weakens the
+    mouth. This lock leaves the generated mouth alone: it maps each shown
+    frame back to the eye pose of the first idle frame.
+    """
+
+    def __init__(self, model_path, width, height):
+        import cv2
+        import mediapipe as mp
+        from mediapipe.tasks.python import vision
+        from mediapipe.tasks.python.core.base_options import BaseOptions
+
+        if not os.path.isfile(model_path):
+            raise RuntimeError(f"face landmarker not found: {model_path}")
+        self.cv2 = cv2
+        self.mp = mp
+        self.width = int(width)
+        self.height = int(height)
+        options = vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=model_path),
+            running_mode=vision.RunningMode.IMAGE,
+            num_faces=1,
+            output_face_blendshapes=False,
+            output_facial_transformation_matrixes=False,
+        )
+        self.landmarker = vision.FaceLandmarker.create_from_options(options)
+        self.ref_left = None
+        self.ref_right = None
+
+    def _eyes(self, rgb):
+        import numpy as np
+
+        result = self.landmarker.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
+        if not result.face_landmarks:
+            raise RuntimeError("pose lock found no face")
+        lm = result.face_landmarks[0]
+        left = np.array([lm[33].x * self.width, lm[33].y * self.height], dtype=np.float32)
+        right = np.array([lm[263].x * self.width, lm[263].y * self.height], dtype=np.float32)
+        return left, right
+
+    def lock_into(self, src_u8, dst_u8):
+        import numpy as np
+
+        rgb = np.ascontiguousarray(src_u8.reshape(self.height, self.width, 3))
+        left, right = self._eyes(rgb)
+        if self.ref_left is None:
+            self.ref_left = left
+            self.ref_right = right
+            np.copyto(dst_u8, src_u8)
+            return
+        src = np.stack((left, right))
+        dst = np.stack((self.ref_left, self.ref_right))
+        matrix, _inliers = self.cv2.estimateAffinePartial2D(src, dst, method=self.cv2.LMEDS)
+        if matrix is None:
+            raise RuntimeError("pose lock transform failed")
+        warped = self.cv2.warpAffine(
+            rgb,
+            matrix,
+            (self.width, self.height),
+            flags=self.cv2.INTER_LINEAR,
+            borderMode=self.cv2.BORDER_REPLICATE,
+        )
+        np.copyto(dst_u8, warped.reshape(-1))
+
+    def close(self):
+        self.landmarker.close()
+
+
 class LiveScreen:
     def __init__(self, width, height):
         self.width = int(width)
@@ -1053,6 +1143,8 @@ class PersistentBody:
         self.home = os.path.abspath(default_home_dir())
         if not is_home_ready(self.home):
             raise RuntimeError(f"avatar home is not ready: {self.home}")
+        if not is_face_landmarker_ready(self.home):
+            raise RuntimeError(f"face landmarker is not ready: {face_landmarker_path(self.home)}")
         self.portrait = resolve_ref(None)
         self.voice_path = default_voice_path()
         if not os.path.isfile(self.voice_path):
@@ -1455,6 +1547,7 @@ class PersistentBody:
         import numpy as np
 
         live = None
+        pose_lock = None
         cur = None
         nxt = None
         last_ptr = None
@@ -1462,10 +1555,15 @@ class PersistentBody:
         try:
             pin_current_thread_to_physical_core(-1)
             live = LiveScreen(self.width, self.height)
+            pose_lock = PoseLock(face_landmarker_path(self.home), self.width, self.height)
             self._paint_ready.set()
             frame_bytes = self.width * self.height * 3
             scratch = (ctypes.c_uint8 * frame_bytes)()
             scratch_np = np.ctypeslib.as_array(scratch)
+            cur_lock = (ctypes.c_uint8 * frame_bytes)()
+            nxt_lock = (ctypes.c_uint8 * frame_bytes)()
+            cur_lock_np = np.ctypeslib.as_array(cur_lock)
+            nxt_lock_np = np.ctypeslib.as_array(nxt_lock)
             blend_a = np.empty(frame_bytes, dtype=np.uint16)
             blend_b = np.empty(frame_bytes, dtype=np.uint16)
             cur_np = None
@@ -1493,7 +1591,7 @@ class PersistentBody:
 
             def show_blend():
                 if nxt is None or k == 0 or cur[1] != "idle" or nxt[1] != "idle":
-                    show_ptr(ctypes.addressof(cur[0]))
+                    show_ptr(ctypes.addressof(cur_lock))
                     return
                 np.copyto(blend_a, cur_np)
                 np.copyto(blend_b, nxt_np)
@@ -1542,19 +1640,25 @@ class PersistentBody:
             def bind_cur(frame):
                 nonlocal cur, cur_np, cur_counted
                 cur = frame
-                cur_np = np.ctypeslib.as_array(cur[0])
+                pose_lock.lock_into(np.ctypeslib.as_array(cur[0]), cur_lock_np)
+                cur_np = cur_lock_np
                 cur_counted = False
 
             def bind_nxt(frame):
                 nonlocal nxt, nxt_np
                 nxt = frame
-                nxt_np = np.ctypeslib.as_array(nxt[0]) if nxt is not None else None
+                if nxt is None:
+                    nxt_np = None
+                    return
+                pose_lock.lock_into(np.ctypeslib.as_array(nxt[0]), nxt_lock_np)
+                nxt_np = nxt_lock_np
 
             def advance_cur():
                 nonlocal cur, nxt, cur_np, nxt_np, cur_counted, pending_advance, k, retired
                 retired = cur[0]
                 cur = nxt
-                cur_np = nxt_np
+                np.copyto(cur_lock_np, nxt_lock_np)
+                cur_np = cur_lock_np
                 nxt = None
                 nxt_np = None
                 cur_counted = False
@@ -1603,7 +1707,7 @@ class PersistentBody:
                         finish_speech(speech)
 
                     if mode == "speech" and cur[1] == "speech":
-                        show_ptr(ctypes.addressof(cur[0]))
+                        show_ptr(ctypes.addressof(cur_lock))
                         if speech is not None and not cur_counted:
                             speech.shown.add()
                             cur_counted = True
@@ -1612,7 +1716,7 @@ class PersistentBody:
                     else:
                         waiting_for_speech = nxt is not None and nxt[1] == "speech" and not speech_ready
                         if nxt is None or waiting_for_speech:
-                            show_ptr(ctypes.addressof(cur[0]))
+                            show_ptr(ctypes.addressof(cur_lock))
                         else:
                             if k == 0:
                                 hold = next_hold(cur[1])
@@ -1647,6 +1751,8 @@ class PersistentBody:
             if nxt is not None and self.frame_pool is not None:
                 self.frame_pool.release(nxt[0])
                 nxt = None
+            if pose_lock is not None:
+                pose_lock.close()
             if live is not None:
                 live.close()
 
