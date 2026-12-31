@@ -1248,6 +1248,8 @@ class PersistentBody:
 
                 def speech_worker():
                     stretch = []
+                    stretch_samples = 0
+                    flush_samples = POKKA_SAMPLE_RATE * 2 // 5
                     try:
                         for pcm in tts.stream(
                             speech.text,
@@ -1267,8 +1269,14 @@ class PersistentBody:
                                 if stretch:
                                     stretch_queue.put(stretch)
                                     stretch = []
+                                    stretch_samples = 0
                                 continue
                             stretch.append(arr)
+                            stretch_samples += int(arr.size)
+                            if stretch_samples >= flush_samples:
+                                stretch_queue.put(stretch)
+                                stretch = []
+                                stretch_samples = 0
                         if stretch:
                             stretch_queue.put(stretch)
                     except BaseException as exc:
