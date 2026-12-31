@@ -357,7 +357,8 @@ class FrameBuffer:
     def snapshot(self):
         with self._lock:
             next_tag = self._frames[0][1] if self._frames else None
-            return len(self._frames), self.speech_frames, self.speech_done, self.produced_done, next_tag
+            speech_queued = any(tag == "speech" for _, tag in self._frames)
+            return len(self._frames), self.speech_frames, self.speech_done, self.produced_done, next_tag, speech_queued
 
     def pop(self):
         with self._lock:
@@ -1442,7 +1443,7 @@ class PersistentBody:
                 ramp = list(IDLE_RAMP_DOWN)
 
             def pop_displayable(speech_ready):
-                _, _, _, _, tag = self.frame_buffer.snapshot()
+                _, _, _, _, tag, _ = self.frame_buffer.snapshot()
                 if tag is None:
                     return None
                 if tag == "speech" and not speech_ready:
@@ -1476,9 +1477,8 @@ class PersistentBody:
                     speech = self._active_speech
                 if speech is not None and closed_speech_id is not None and speech.speech_id != closed_speech_id:
                     speech_closed = False
-                depth, speech_frames, speech_done, produced_done, next_tag = self.frame_buffer.snapshot()
+                depth, speech_frames, speech_done, produced_done, next_tag, _ = self.frame_buffer.snapshot()
                 speech_ready = (speech_frames >= PREFILL_BATCHES * self.block_frames) or (speech_done and speech_frames > 0)
-                ramp_trigger = speech_frames >= 1 or (speech_done and speech_frames > 0)
 
                 if pending_advance and cur is not None and nxt is not None:
                     advance_cur()
@@ -1497,11 +1497,12 @@ class PersistentBody:
                         taken = pop_displayable(speech_ready)
                         if taken is not None:
                             bind_nxt(taken)
-                    _, _, _, _, after_tag = self.frame_buffer.snapshot()
+                    _, _, _, _, after_tag, speech_queued = self.frame_buffer.snapshot()
                     follow_speech = (nxt is not None and nxt[1] == "speech") or after_tag == "speech"
                     if cur[1] != "speech" and speech_started and not speech_done and follow_speech:
                         raise RuntimeError("idle frame inside speech")
 
+                    ramp_trigger = speech_queued or follow_speech or (cur[1] == "speech" and not speech_closed)
                     if k == 0 and mode in ("idle", "ramp_down") and ramp_trigger:
                         mode = "ramp_up"
                         ramp = list(IDLE_RAMP_UP)
