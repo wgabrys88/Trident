@@ -1,8 +1,7 @@
 """Create the NVIDIA environment, download models, and compile the avatar library.
-Python 3.12+. Creates .venv beside this file, installs numpy, soxr, sounddevice, Pokka, Pillow,
-MediaPipe, and OpenCV, clones AvatarForcing at the pinned commit, applies the Win32 and speed patches,
-builds avatarforcing.dll with CUDA, downloads avatarforcing-f16.gguf and the face landmarker, and
-loads Pokka on CPU so its weights are present.
+Python 3.12+. Creates .venv beside this file, installs numpy, soxr, sounddevice, Pokka, and Pillow,
+clones AvatarForcing at the pinned commit, applies the Win32 and speed patches, builds avatarforcing.dll
+with CUDA, downloads avatarforcing-f16.gguf, and loads Pokka on CPU so its weights are present.
 Does not start main.py or helpers.py.
 """
 import base64
@@ -22,18 +21,7 @@ ROOT = Path(__file__).resolve().parent
 AF_REPO_URL = "https://github.com/mudler/avatarforcing.cpp"
 POKKA_HF_REVISION = "1d01f1defb43f71f35869675f0dd00be3a366ed1"  # bgub/pokka: Pokka 1.1 weights
 AF_GGUF_URL = "https://huggingface.co/mudler/avatarforcing-cpp-gguf/resolve/main/avatarforcing-f16.gguf"
-PACKAGES = (
-    "numpy==2.4.6",
-    "soxr==1.2.0",
-    "sounddevice==0.5.6",
-    "pokka-tts==1.2.0",
-    "Pillow==13.0.0",
-    "mediapipe==1.5.0",
-    "opencv-contrib-python==5.1.0.95",
-)
-FACE_LANDMARKER_URL = (
-    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
-)
+PACKAGES = ("numpy==2.4.6", "soxr==1.2.0", "sounddevice==0.5.6", "pokka-tts==1.2.0", "Pillow==13.0.0")
 _NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
 
 # Exact 6-file Win32 native build patch for mudler/avatarforcing.cpp@193d102 (gzip + base64)
@@ -291,22 +279,9 @@ def install_packages():
     wrong = package_mismatches()
     if wrong:
         raise RuntimeError("package versions do not match the pins: " + "; ".join(wrong))
-    import numpy, soxr, sounddevice, pokka, PIL, mediapipe, cv2
+    import numpy, soxr, sounddevice, pokka, PIL
     from pokka.inference.tts import PokkaTTS
     PokkaTTS.from_pretrained(backend="cpu", revision=POKKA_HF_REVISION)
-
-
-def ensure_face_landmarker(home):
-    dest = helpers.face_landmarker_path(home)
-    if helpers.is_face_landmarker_ready(home):
-        return
-    download_file(FACE_LANDMARKER_URL, dest, "face_landmarker.task")
-    if not helpers.is_face_landmarker_ready(home):
-        if os.path.isfile(dest):
-            os.remove(dest)
-        raise RuntimeError(
-            f"face_landmarker.task SHA-256 mismatch; expected {helpers.FACE_LANDMARKER_SHA256}"
-        )
 
 
 def prepare_clean_engine_src(src_dir, home):
@@ -428,14 +403,12 @@ def setup_nvidia():
     install_packages()
     home = helpers.default_home_dir()
     if helpers.is_home_ready(home):
-        ensure_face_landmarker(home)
         print(f"Avatar home ready: {home}")
         print(f"GGUF SHA-256 {helpers.AF_GGUF_SHA256}")
         return
     bootstrap_home(home)
     if not helpers.is_home_ready(home):
         raise SystemExit(f"Avatar home is not ready: {home}")
-    ensure_face_landmarker(home)
     print(f"Avatar home ready: {home}")
     print(f"GGUF SHA-256 {helpers.AF_GGUF_SHA256}")
 
