@@ -1125,10 +1125,10 @@ class PersistentBody:
                 "audio_mode": "raw",
                 "live_queue_blocks": 6,
                 "live_max_ahead_seconds": 30,
-                "live_reanchor_every": 38,
+                "live_reanchor_every": 8,
                 "live_reanchor_max_defer": 75,
-                "live_reanchor_fade": "pixel",
-                "live_reanchor_fade_frames": 10,
+                "live_reanchor_fade": "latent",
+                "live_reanchor_fade_frames": 25,
             }
             sess = lib.open_session(ctx, self.portrait, session_opts)
             self.frame_pool = FramePool(frame_bytes)
