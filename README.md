@@ -327,6 +327,7 @@ All positions are in screen pixels. A region is `(left, top, width, height)`.
 | Input | `wheel(x, y, notches)` | Scroll. Positive is up |
 | Input | `keys(*names)` | Press a combination such as `keys('ctrl', 's')` |
 | Input | `write(text)` | Type Unicode text |
+| Input | `clipboard()` | Read the Windows clipboard as text |
 | Voice | `speak(text, time_limit=1200.0)` | Speak with the face. Comes from `helpers.py` |
 
 Input goes through the Win32 `SendInput` call. There is no UI Automation and no pixel matching in the body.
