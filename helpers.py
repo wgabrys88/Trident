@@ -338,6 +338,12 @@ def parse_args():
     src.add_argument("--say-file", default=None, help="UTF-8 text file to synthesize")
     src.add_argument("--serve-body", action="store_true", help="Run the persistent speech body server")
     parser.add_argument("--time-limit", type=float, default=TIME_LIMIT_S)
+    parser.add_argument(
+        "--record-mp4",
+        metavar="PATH",
+        default=None,
+        help="After the run, write shown window frames to this MP4 (default: disabled)",
+    )
     return parser.parse_args()
 
 
@@ -724,9 +730,10 @@ class PAINTSTRUCT(ctypes.Structure):
 
 
 class LiveScreen:
-    def __init__(self, width, height):
+    def __init__(self, width, height, shown_rgb=None):
         self.width = int(width)
         self.height = int(height)
+        self.shown_rgb = shown_rgb
         self.closed = False
         self.hwnd = None
         self.hdc = None
@@ -897,6 +904,8 @@ class LiveScreen:
         self._last_rgb_ptr = rgb_ptr
         self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
         self.gdi32.SwapBuffers(self.hdc)
+        if self.shown_rgb is not None:
+            self.shown_rgb.append(ctypes.string_at(rgb_ptr, self.width * self.height * 3))
 
     def close(self):
         self._last_rgb_ptr = 0
@@ -1055,10 +1064,41 @@ class SpeechState:
         self.error = None
 
 
+def write_shown_mp4(path, frames, width, height):
+    if not frames:
+        raise RuntimeError("no shown frames to write")
+    dest = os.path.abspath(path)
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    proc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{int(width)}x{int(height)}", "-r", "25", "-i", "-",
+            "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", dest,
+        ],
+        stdin=subprocess.PIPE,
+        **_NO_WINDOW,
+    )
+    try:
+        for frame in frames:
+            proc.stdin.write(frame)
+        proc.stdin.close()
+        rc = proc.wait()
+    except BaseException:
+        proc.kill()
+        raise
+    if rc != 0:
+        raise RuntimeError(f"ffmpeg mp4 write failed: {rc}")
+    print(f"[body] wrote {len(frames)} shown frames to {dest}", flush=True)
+
+
 class PersistentBody:
-    def __init__(self, on_fatal=_ignore_fatal):
+    def __init__(self, on_fatal=_ignore_fatal, record_mp4=None):
         if sys.version_info < (3, 12):
             raise RuntimeError("This runner needs Python 3.12 or newer for Pokka.")
+        self.record_mp4 = record_mp4
+        self.shown_rgb = [] if record_mp4 else None
         self.home = os.path.abspath(default_home_dir())
         if not is_home_ready(self.home):
             raise RuntimeError(f"avatar home is not ready: {self.home}")
@@ -1474,7 +1514,7 @@ class PersistentBody:
         retired = None
         try:
             pin_current_thread_to_physical_core(-1)
-            live = LiveScreen(self.width, self.height)
+            live = LiveScreen(self.width, self.height, self.shown_rgb)
             self._paint_ready.set()
             frame_bytes = self.width * self.height * 3
             scratch = (ctypes.c_uint8 * frame_bytes)()
@@ -1767,9 +1807,14 @@ class PersistentBody:
                 if item is None:
                     break
                 self.frame_pool.release(item[0])
-        if self._usage_started:
-            self._usage_started = False
-            USAGE_LOGGER.stop(raise_error=raise_usage_error)
+        try:
+            if self.record_mp4 and self.shown_rgb:
+                write_shown_mp4(self.record_mp4, self.shown_rgb, self.width, self.height)
+                self.shown_rgb = []
+        finally:
+            if self._usage_started:
+                self._usage_started = False
+                USAGE_LOGGER.stop(raise_error=raise_usage_error)
 
 
 def _pipe_call(pipe_addr, auth_hex, payload):
@@ -1794,7 +1839,7 @@ def _send_reply(conn, resp):
         conn.close()
 
 
-def run_body_server():
+def run_body_server(record_mp4=None):
     pipe_addr = os.environ["TRIDENT_BODY_PIPE"]
     auth_hex = os.environ["TRIDENT_BODY_AUTH"]
     if not pipe_addr or not auth_hex:
@@ -1806,7 +1851,7 @@ def run_body_server():
     def on_fatal(exc):
         req_queue.put((None, {"op": "fatal", "error": str(exc)}))
 
-    with PersistentBody(on_fatal=on_fatal) as body:
+    with PersistentBody(on_fatal=on_fatal, record_mp4=record_mp4) as body:
         listener = Listener(pipe_addr, family="AF_PIPE", authkey=bytes.fromhex(auth_hex))
 
         def accept_loop():
@@ -1901,9 +1946,9 @@ def speak(text, time_limit=TIME_LIMIT_S):
         raise RuntimeError(resp["error"])
 
 
-def run_standalone(texts, time_limit):
+def run_standalone(texts, time_limit, record_mp4=None):
     print("[cli] starting standalone persistent body", flush=True)
-    body = PersistentBody()
+    body = PersistentBody(record_mp4=record_mp4)
     try:
         for item in texts:
             body.say(item, time_limit=time_limit)
@@ -1916,7 +1961,7 @@ if __name__ == "__main__":
     _need_venv()
     args = parse_args()
     if args.serve_body:
-        run_body_server()
+        run_body_server(args.record_mp4)
     else:
         texts = load_texts(args)
         if os.environ.get("TRIDENT_BODY_PIPE"):
@@ -1924,4 +1969,4 @@ if __name__ == "__main__":
             for item in texts:
                 speak(item, time_limit=args.time_limit)
         else:
-            run_standalone(texts, args.time_limit)
+            run_standalone(texts, args.time_limit, args.record_mp4)
