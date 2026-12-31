@@ -8,7 +8,8 @@ glDrawPixels RGB) and audio (core -2, persistent sounddevice OutputStream)
 threads, and steps one 10-frame warm-up block so the portrait is live before
 BODY_READY. The face window opens in idle and stays open for the whole body
 life. During silence the producer steps AvatarForcing with no phrase so the
-face keeps closed-mouth idle motion. Mind scripts run as separate child
+face keeps closed-mouth idle motion at 5 fps, then ramps into and out of
+speech. Mind scripts run as separate child
 processes and call speak() over a local Win32 Named Pipe
 (multiprocessing.connection AF_PIPE, JSON framing).
 Standalone helpers.py --say starts the same body, speaks, and keeps the window
@@ -49,7 +50,11 @@ POKKA_HF_REVISION = "1d01f1defb43f71f35869675f0dd00be3a366ed1"  # bgub/pokka: Po
 PREFILL_BATCHES = 4
 FRAME_INTERVAL_S = 0.040
 SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
-IDLE_LEAD_FRAMES = 25
+IDLE_LEAD_FRAMES = 10
+IDLE_HOLD_TICKS = 5
+IDLE_RAMP_UP = (5, 4, 3, 2, 1)
+IDLE_RAMP_DOWN = (1, 2, 3, 4, 5)
+IDLE_RETURN_AFTER_FADE = (2, 3, 4, 5)
 USAGE_LOG_FILE = os.path.join(ROOT, "usage_log.csv")
 USAGE_LOG_INTERVAL_S = 0.2
 _NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
@@ -1077,13 +1082,13 @@ class PersistentBody:
     def _producer_idle_tick(self, step_one_block, lib, sess):
         depth = self.frame_buffer.snapshot()[0]
         queued = int(lib.stats(sess)["queued_frames"])
-        if depth + queued + self.block_frames <= IDLE_LEAD_FRAMES:
+        if depth + queued < IDLE_LEAD_FRAMES:
             step_one_block()
 
     def _producer_wait_stretch_idle(self, step_one_block, lib, sess, deadline):
         depth = self.frame_buffer.snapshot()[0]
         queued = int(lib.stats(sess)["queued_frames"])
-        if depth + queued + self.block_frames <= IDLE_LEAD_FRAMES:
+        if depth + queued < IDLE_LEAD_FRAMES:
             step_one_block(deadline)
 
     def _producer_loop(self):
@@ -1095,6 +1100,8 @@ class PersistentBody:
         sess = None
         pulled_index = 0
         speech_spans = collections.deque()
+        fade_ranges = collections.deque()
+        reanchors_seen = 0
         in_speech = False
 
         try:
@@ -1133,6 +1140,17 @@ class PersistentBody:
             if self._fatal_error is not None:
                 raise self._fatal_error
 
+            def tag_for(idx):
+                while speech_spans and speech_spans[0][1] <= idx:
+                    speech_spans.popleft()
+                while fade_ranges and fade_ranges[0][1] <= idx:
+                    fade_ranges.popleft()
+                if speech_spans and speech_spans[0][0] <= idx < speech_spans[0][1]:
+                    return "speech"
+                if fade_ranges and fade_ranges[0][0] <= idx < fade_ranges[0][1]:
+                    return "fade"
+                return "idle"
+
             def pull_ready():
                 nonlocal pulled_index
                 held = []
@@ -1147,12 +1165,18 @@ class PersistentBody:
                         break
                     idx = pulled_index
                     pulled_index += 1
-                    while speech_spans and speech_spans[0][1] <= idx:
-                        speech_spans.popleft()
-                    tag = "speech" if (speech_spans and speech_spans[0][0] <= idx) else "idle"
-                    held.append((slot, tag))
+                    held.append((slot, tag_for(idx)))
                 if held:
                     self.frame_buffer.add_pulled(held)
+
+            def note_reanchor():
+                nonlocal reanchors_seen
+                st = lib.stats(sess)
+                if st["reanchors"] > reanchors_seen:
+                    reanchors_seen = st["reanchors"]
+                    start = st["last_reanchor_frame"]
+                    fade_ranges.append((start, start + st["reanchor_fade_frames"]))
+                return st
 
             def step_one_block(deadline=None):
                 while True:
@@ -1165,6 +1189,8 @@ class PersistentBody:
                     if rc == AVATARFORCING_LIVE_QUEUE_FULL:
                         pull_ready()
                         continue
+                    if rc >= 0:
+                        note_reanchor()
                     pull_ready()
                     return rc
 
@@ -1336,55 +1362,179 @@ class PersistentBody:
                 lib.lib.avatarforcing_free(ctx)
 
     def _paint_loop(self):
+        import numpy as np
+
         live = None
-        last_frame = None
+        cur = None
+        nxt = None
+        last_ptr = None
+        retired = None
         try:
             pin_current_thread_to_physical_core(-1)
             live = LiveScreen(self.width, self.height)
             self._paint_ready.set()
-            next_present = time.perf_counter()
+            frame_bytes = self.width * self.height * 3
+            scratch = (ctypes.c_uint8 * frame_bytes)()
+            scratch_np = np.ctypeslib.as_array(scratch)
+            blend_a = np.empty(frame_bytes, dtype=np.uint16)
+            blend_b = np.empty(frame_bytes, dtype=np.uint16)
+            cur_np = None
+            nxt_np = None
+            mode = "idle"
+            ramp = []
+            k = 0
+            hold = IDLE_HOLD_TICKS
+            cur_counted = False
             speech_started = False
+            speech_closed = False
+            closed_speech_id = None
+            pending_advance = False
+            retired = None
+            next_present = time.perf_counter()
+
+            def show_ptr(rgb_ptr):
+                nonlocal last_ptr, retired
+                live.show_rgb(rgb_ptr)
+                last_ptr = rgb_ptr
+                self._first_frame_shown.set()
+                if retired is not None:
+                    self.frame_pool.release(retired)
+                    retired = None
+
+            def show_blend():
+                if nxt is None or k == 0 or cur[1] != "idle" or nxt[1] != "idle":
+                    show_ptr(ctypes.addressof(cur[0]))
+                    return
+                np.copyto(blend_a, cur_np)
+                np.copyto(blend_b, nxt_np)
+                blend_a[:] *= (hold - k)
+                blend_b[:] *= k
+                blend_a[:] += blend_b
+                blend_a[:] //= hold
+                np.copyto(scratch_np, blend_a, casting="unsafe")
+                show_ptr(ctypes.addressof(scratch))
+
+            def next_hold(tag):
+                nonlocal mode, ramp
+                if tag == "fade":
+                    mode = "fade"
+                    return 1
+                if mode == "fade":
+                    mode = "return"
+                    ramp = list(IDLE_RETURN_AFTER_FADE)
+                if mode in ("ramp_up", "ramp_down", "return"):
+                    if ramp:
+                        return ramp.pop(0)
+                    mode = "drain_idle" if mode == "ramp_up" else "idle"
+                if mode == "idle":
+                    return IDLE_HOLD_TICKS
+                return 1
+
+            def finish_speech(speech):
+                nonlocal speech_started, speech_closed, closed_speech_id, mode, ramp
+                if speech is not None:
+                    speech.shown.mark_done()
+                    closed_speech_id = speech.speech_id
+                speech_started = False
+                speech_closed = True
+                self._utterance_idle.set()
+                mode = "ramp_down"
+                ramp = list(IDLE_RAMP_DOWN)
+
+            def pop_displayable(speech_ready):
+                _, _, _, _, tag = self.frame_buffer.snapshot()
+                if tag is None:
+                    return None
+                if tag == "speech" and not speech_ready:
+                    return None
+                return self.frame_buffer.pop()
+
+            def bind_cur(frame):
+                nonlocal cur, cur_np, cur_counted
+                cur = frame
+                cur_np = np.ctypeslib.as_array(cur[0])
+                cur_counted = False
+
+            def bind_nxt(frame):
+                nonlocal nxt, nxt_np
+                nxt = frame
+                nxt_np = np.ctypeslib.as_array(nxt[0]) if nxt is not None else None
+
+            def advance_cur():
+                nonlocal cur, nxt, cur_np, nxt_np, cur_counted, pending_advance, k, retired
+                retired = cur[0]
+                cur = nxt
+                cur_np = nxt_np
+                nxt = None
+                nxt_np = None
+                cur_counted = False
+                pending_advance = False
+                k = 0
 
             while not self._stop_event.is_set():
                 with self._state_lock:
                     speech = self._active_speech
+                if speech is not None and closed_speech_id is not None and speech.speech_id != closed_speech_id:
+                    speech_closed = False
                 depth, speech_frames, speech_done, produced_done, next_tag = self.frame_buffer.snapshot()
                 speech_ready = (speech_frames >= PREFILL_BATCHES * self.block_frames) or (speech_done and speech_frames > 0)
+                ramp_trigger = speech_frames >= 1 or (speech_done and speech_frames > 0)
 
-                cur = None
-                if next_tag == "speech":
-                    if not speech_started and speech_ready:
-                        speech_started = True
-                    if speech_started:
-                        cur = self.frame_buffer.pop()
-                elif next_tag is not None:
-                    cur = self.frame_buffer.pop()
+                if pending_advance and cur is not None and nxt is not None:
+                    advance_cur()
+
+                if cur is None:
+                    taken = pop_displayable(speech_ready)
+                    if taken is None:
+                        live._pump()
+                        if last_ptr is not None:
+                            live.show_rgb(last_ptr)
+                    else:
+                        bind_cur(taken)
 
                 if cur is not None:
+                    if nxt is None:
+                        taken = pop_displayable(speech_ready)
+                        if taken is not None:
+                            bind_nxt(taken)
                     _, _, _, _, after_tag = self.frame_buffer.snapshot()
-                    if cur[1] != "speech" and speech_started and not speech_done and after_tag == "speech":
+                    follow_speech = (nxt is not None and nxt[1] == "speech") or after_tag == "speech"
+                    if cur[1] != "speech" and speech_started and not speech_done and follow_speech:
                         raise RuntimeError("idle frame inside speech")
-                    live.show_rgb(ctypes.addressof(cur[0]))
-                    if last_frame is not None and last_frame is not cur[0]:
-                        self.frame_pool.release(last_frame)
-                    last_frame = cur[0]
-                    self._first_frame_shown.set()
-                    if cur[1] == "speech" and speech is not None:
-                        speech.shown.add()
-                    elif speech_started and speech_done and cur[1] != "speech":
-                        if speech is not None:
-                            speech.shown.mark_done()
-                        speech_started = False
-                        self._utterance_idle.set()
-                else:
-                    live._pump()
-                    if last_frame is not None:
-                        live.show_rgb(ctypes.addressof(last_frame))
-                    if speech_started and speech_done and next_tag is None:
-                        if speech is not None:
-                            speech.shown.mark_done()
-                        speech_started = False
-                        self._utterance_idle.set()
+
+                    if k == 0 and mode in ("idle", "ramp_down") and ramp_trigger:
+                        mode = "ramp_up"
+                        ramp = list(IDLE_RAMP_UP)
+
+                    if cur[1] == "speech" and not speech_closed:
+                        mode = "speech"
+                        speech_started = True
+                    elif speech_started and speech_done:
+                        finish_speech(speech)
+
+                    if mode == "speech" and cur[1] == "speech":
+                        show_ptr(ctypes.addressof(cur[0]))
+                        if speech is not None and not cur_counted:
+                            speech.shown.add()
+                            cur_counted = True
+                        if nxt is not None:
+                            pending_advance = True
+                    else:
+                        waiting_for_speech = nxt is not None and nxt[1] == "speech" and not speech_ready
+                        if nxt is None or waiting_for_speech:
+                            show_ptr(ctypes.addressof(cur[0]))
+                        else:
+                            if k == 0:
+                                hold = next_hold(cur[1])
+                            show_blend()
+                            k += 1
+                            if k >= hold:
+                                pending_advance = True
+
+                    if speech_started and speech_done and cur[1] == "speech" and nxt is None and after_tag is None:
+                        finish_speech(speech)
+                elif speech_started and speech_done and next_tag is None:
+                    finish_speech(speech)
 
                 next_present += FRAME_INTERVAL_S
                 now = time.perf_counter()
@@ -1398,8 +1548,15 @@ class PersistentBody:
                 self._set_fatal(exc)
         finally:
             self._utterance_idle.set()
-            if last_frame is not None and self.frame_pool is not None:
-                self.frame_pool.release(last_frame)
+            if retired is not None and self.frame_pool is not None:
+                self.frame_pool.release(retired)
+                retired = None
+            if cur is not None and self.frame_pool is not None:
+                self.frame_pool.release(cur[0])
+                cur = None
+            if nxt is not None and self.frame_pool is not None:
+                self.frame_pool.release(nxt[0])
+                nxt = None
             if live is not None:
                 live.close()
 
