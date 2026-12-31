@@ -1,7 +1,7 @@
 """Trident's body. The heartbeat at the bottom gives turns, images and memory; everything above it is what a turn can use.
 From a script: import sys; sys.path.insert(0, r'<this folder>'); import <this file's name> as body.
 The brain can run without the speech stack and without the avatar stack. Speech and avatar support stay in helpers.py."""
-import argparse, base64, ctypes, inspect, io, json, math, mimetypes, os, queue, random, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
+import argparse, base64, ctypes, inspect, io, json, math, mimetypes, os, queue, random, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
 from ctypes import wintypes as W
 from datetime import datetime
@@ -20,9 +20,10 @@ if __name__ == '__main__': _need_venv()
 from PIL import Image, ImageGrab
 
 try:
-    from helpers import speak
+    from helpers import speak, _stop_body_pipe
 except Exception:
     speak = None
+    _stop_body_pipe = None
 
 BODY = Path(__file__).resolve()
 ROOT = BODY.parent
@@ -266,6 +267,48 @@ class Life:
         self.inbox, self.waiting, self.sent, self.read, self.looks, self.again = queue.Queue(), {}, 0, 0, 0, None
         self.asked, self.working, self.sessions, self.names, self.shown, self.tools = {}, set(), {}, {}, {}, {}
         self.pulse = Pulse()
+        self.body, self.body_pipe, self.body_auth = None, None, None
+    def _start_body(self):
+        if speak is None:
+            return
+        self.body_pipe = rf'\\.\pipe\trident_body_{self.life}'
+        self.body_auth = secrets.token_hex(32)
+        os.environ['TRIDENT_BODY_PIPE'] = self.body_pipe
+        os.environ['TRIDENT_BODY_AUTH'] = self.body_auth
+        cmd = [sys.executable, '-B', '-u', str(ROOT / 'helpers.py'), '--serve-body']
+        env = dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1')
+        self.body = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=None, creationflags=0x08000000)
+        ready = False
+        for raw in self.body.stdout:
+            line = raw.decode('utf-8', 'replace').rstrip()
+            if line == 'BODY_READY':
+                ready = True
+                break
+            if line:
+                print(line, flush=True)
+        if not ready:
+            rc = self.body.poll()
+            print(f'Trident speech body failed to start (exit {rc})', flush=True)
+            return
+        threading.Thread(target=self._forward_body_stdout, args=(self.body.stdout,), daemon=True).start()
+    def _forward_body_stdout(self, stdout):
+        for raw in stdout:
+            line = raw.decode('utf-8', 'replace').rstrip()
+            if line:
+                print(line, flush=True)
+    def _stop_body(self):
+        body = self.body
+        self.body = None
+        if body is not None and body.poll() is None:
+            try:
+                _stop_body_pipe(self.body_pipe, self.body_auth)
+                body.wait(timeout=10)
+            except Exception as exc:
+                print(f'[body] stop failed: {exc}', flush=True)
+                subprocess.run(['taskkill', '/PID', str(body.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
+        os.environ.pop('TRIDENT_BODY_PIPE', None)
+        os.environ.pop('TRIDENT_BODY_AUTH', None)
+        self.body_pipe = self.body_auth = None
     def live(self):
         before, born = BODY.read_bytes(), time.time()
         self.journal.say('body', 'life', json.dumps(dict(life=self.life, born=now(), model=self.model, body=str(BODY), work=str(self.work), owner_said=self.words), ensure_ascii=False))
@@ -276,11 +319,13 @@ class Life:
         settings = json.loads((config / 'cli-config.json').read_text(encoding='utf-8')) if (config / 'cli-config.json').exists() else {'ver' + 'sion': 1}
         settings.update(permissions=dict(allow=[], deny=[]), approvalMode='allowlist', sandbox=dict(mode='disabled'))
         (config / 'cli-config.json').write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
+        self.agent = None
+        print('Starting Trident.', flush=True)
+        self._start_body()
         self.agent = subprocess.Popen(['powershell.exe', '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(Path(os.environ['LOCALAPPDATA']) / 'cursor-agent/agent.ps1'), '--trust', '--workspace', str(self.work), 'acp'],
                                       cwd=self.work, env=dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1', CURSOR_CONFIG_DIR=str(config), CURSOR_DATA_DIR=str(self.work / 'agent/data')),
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
         for pipe in (self.agent.stdout, self.agent.stderr): threading.Thread(target=self.listen, args=(pipe,), daemon=True).start()
-        print('Starting Trident.', flush=True)
         try:
             self.step('body', self.birth())
             while True:
@@ -302,7 +347,9 @@ class Life:
                 elif not line: raise EOFError('the agent closed while a mind was working')
                 else: self.hear(json.loads(line))
         finally:
-            subprocess.run(['taskkill', '/PID', str(self.agent.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
+            if self.agent is not None:
+                subprocess.run(['taskkill', '/PID', str(self.agent.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
+            self._stop_body()
             again = self.pulse.ending(sys.exc_info()[1] is not None)
             self.journal.say('body', 'rest', json.dumps(dict(ended=now(), seconds=round(time.time() - born), minds=self.sessions, body_changed=BODY.read_bytes() != before, error=sys.exc_info()[1] and repr(sys.exc_info()[1]), rebirth=again), ensure_ascii=False))
             if again is not None:

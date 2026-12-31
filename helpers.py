@@ -1,35 +1,28 @@
-"""NVIDIA speech for Trident. Callers use speak().
+"""NVIDIA persistent speech body for Trident. Callers use speak().
 
-Pokka runs on the CPU. The whole text is one string. Pokka streams audio, and
-each spoken stretch is collected until Pokka's own pause ends it. That whole
-16 kHz stretch is pushed into AvatarForcing. Pokka keeps streaming while the
-avatar steps. The same 16 kHz PCM stays in memory for playback.
-Each raw RGB frame from the model is pulled straight into the buffer the window
-paints. There is no staging copy and no extra frame copy. GDI 24-bit DIBs are
-BGR, so the window uses WGL and glDrawPixels(GL_RGB) to blit the model bytes
-with no channel swap. The model still produces 10-frame batches. Those batches
-stay in memory until 4 batches are ready, then frames are shown in order every
-40 ms while the GPU keeps producing later batches. If the buffer runs empty, the
-last frame is held until the next batch arrives. Window painting runs on its own
-thread, started before speech begins, and that thread is pinned to one physical
-CPU core. Audio playback runs on its own thread, started once, and that thread
-is pinned to a separate physical CPU core. The Windows default playback device
-pulls 16 kHz samples on its own clock. That playback thread releases the next
-40 ms of the PCM that entered the model only when a new picture frame is shown.
-A held last frame does not release more audio. The paint thread does not play
-audio. No pygame, no OpenCV, no ffplay, no MP4, and no pixel log. The path keeps
-the model RGB bytes.
+The body warms up once at start in two levels: Level 1 loads Pokka (CPU,
+2 threads) and AvatarForcing (CUDA, single pass cfg 1.0, stride-2 full res,
+nfe 3). Level 2 encodes reference.wav into an in-RAM voice latent, opens the
+persistent AvatarForcing session, starts the core-pinned paint (core -1, WGL
+glDrawPixels RGB) and audio (core -2, persistent sounddevice OutputStream)
+threads, and steps one 10-frame warm-up block so the portrait is live before
+BODY_READY. The face window opens in idle and stays open for the whole body
+life. Mind scripts run as separate child processes and call speak() over a
+local Win32 Named Pipe (multiprocessing.connection AF_PIPE, JSON framing).
+Standalone helpers.py --say starts the same body, speaks, and keeps the window
+open in idle until the window is closed or Ctrl-C.
 No TCP server, no HTTP viewer, no browser.
 """
 import argparse
 import collections
 import ctypes
 from ctypes import wintypes
-import functools
-import glob
 from datetime import datetime
+import glob
 import hashlib
 import json
+from multiprocessing import AuthenticationError
+from multiprocessing.connection import Client, Listener
 import os
 import queue
 import shutil
@@ -56,7 +49,7 @@ FRAME_INTERVAL_S = 0.040
 SAMPLES_PER_FRAME = int(round(SAMPLE_RATE * FRAME_INTERVAL_S))
 USAGE_LOG_FILE = os.path.join(ROOT, "usage_log.csv")
 USAGE_LOG_INTERVAL_S = 0.2
-_NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
 def default_home_dir():
@@ -151,10 +144,10 @@ def portrait_size(path):
 def resolve_ref(explicit):
     path = os.path.abspath(explicit) if explicit else default_ref_path()
     if not os.path.isfile(path):
-        raise SystemExit(f"portrait not found: {path}")
+        raise RuntimeError(f"portrait not found: {path}")
     width, height = portrait_size(path)
     if (width, height) != (512, 512):
-        raise SystemExit(f"portrait must be 512x512, got {width}x{height}: {path}")
+        raise RuntimeError(f"portrait must be 512x512, got {width}x{height}: {path}")
     return path
 
 
@@ -171,7 +164,7 @@ class AvatarForcingLib:
 
         lib = ctypes.CDLL(dll_path)
         self.lib = lib
-        abi_fn = getattr(lib, "avatarforcing_abi_" + "ver" + "sion")
+        abi_fn = lib.avatarforcing_abi_version
         abi_fn.argtypes = []
         abi_fn.restype = ctypes.c_int
         self._abi_fn = abi_fn
@@ -245,8 +238,8 @@ class AvatarForcingLib:
             raise RuntimeError("avatar phrase has no samples")
         c_ptr = samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         rc = self.lib.avatarforcing_session_push_phrase(sess, c_ptr, n, sample_rate, at_frame)
-        if rc == -1:
-            raise RuntimeError(f"avatarforcing_session_push_phrase failed: {self.last_error(ctx)}")
+        if rc < 0:
+            raise RuntimeError(f"avatarforcing_session_push_phrase failed (rc={rc}): {self.last_error(ctx)}")
         return int(rc)
 
     def step(self, ctx, sess):
@@ -269,38 +262,41 @@ class AvatarForcingLib:
         return json.loads(s) if s else {}
 
 
-def load_pokka_cpu(voice_path, max_ref_seconds):
+def load_pokka_model():
     if any(name == "pokka" or name.startswith("pokka.") for name in sys.modules):
-        raise SystemExit("Pokka was imported before the thread cap was set")
+        raise RuntimeError("Pokka was imported before the thread cap was set")
     wanted = str(POKKA_CPU_THREADS)
     preset = os.environ.get("RAYON_NUM_THREADS")
     if preset is not None and preset != wanted:
-        raise SystemExit(f"RAYON_NUM_THREADS={preset!r} conflicts with Pokka cap {wanted}")
+        raise RuntimeError(f"RAYON_NUM_THREADS={preset!r} conflicts with Pokka cap {wanted}")
     os.environ["RAYON_NUM_THREADS"] = wanted
     print(f"[pokka] cpu threads capped: RAYON_NUM_THREADS={wanted}", flush=True)
     from importlib import metadata
     have = metadata.version("pokka-tts")
     if have != POKKA_VERSION:
-        raise SystemExit(f"pokka-tts {POKKA_VERSION} required, got {have}; run setup_trident.py")
+        raise RuntimeError(f"pokka-tts {POKKA_VERSION} required, got {have}; run setup_trident.py")
     from pokka.inference.tts import PokkaTTS
 
-    if not os.path.isfile(voice_path):
-        raise SystemExit(f"reference wav not found: {voice_path}")
     tts = PokkaTTS.from_pretrained(backend="cpu", revision=POKKA_HF_REVISION)
     resolved = str(tts.backend)
     engine_backend = str(tts.model.engine.backend)
     if resolved != "cpu" or engine_backend != "cpu":
-        raise SystemExit(
+        raise RuntimeError(
             f"Pokka CPU backend required, got tts.backend={resolved!r} engine.backend={engine_backend!r}"
         )
+    sample_rate = int(PokkaTTS.SAMPLE_RATE)
+    if sample_rate != POKKA_SAMPLE_RATE:
+        raise RuntimeError(f"Pokka sample rate must be {POKKA_SAMPLE_RATE}, got {sample_rate}")
+    return tts
+
+
+def encode_pokka_voice(tts, voice_path, max_ref_seconds):
+    if not os.path.isfile(voice_path):
+        raise RuntimeError(f"reference wav not found: {voice_path}")
     seconds = float(max_ref_seconds)
     if seconds <= 0:
-        raise SystemExit("max_ref_seconds must be positive")
-    voice = tts.encode_voice(voice_path, max_seconds=seconds)
-    sample_rate = int(getattr(tts, "SAMPLE_RATE", PokkaTTS.SAMPLE_RATE))
-    if sample_rate != POKKA_SAMPLE_RATE:
-        raise SystemExit(f"Pokka sample rate must be {POKKA_SAMPLE_RATE}, got {sample_rate}")
-    return tts, voice
+        raise RuntimeError("max_ref_seconds must be positive")
+    return tts.encode_voice(voice_path, max_seconds=seconds)
 
 
 MAX_REF_SECONDS = 5.0
@@ -315,8 +311,9 @@ TIME_LIMIT_S = 1200.0
 def parse_args():
     parser = argparse.ArgumentParser(description="Speak text on this NVIDIA computer.")
     src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("--say", default=None, help="Text to synthesize")
+    src.add_argument("--say", action="append", default=None, help="Text to synthesize (repeatable)")
     src.add_argument("--say-file", default=None, help="UTF-8 text file to synthesize")
+    src.add_argument("--serve-body", action="store_true", help="Run the persistent speech body server")
     parser.add_argument("--time-limit", type=float, default=TIME_LIMIT_S)
     return parser.parse_args()
 
@@ -326,17 +323,24 @@ class FrameBuffer:
         self.block_frames = int(block_frames)
         self._lock = threading.Lock()
         self._frames = collections.deque()
-        self.batches = 0
+        self.speech_frames = 0
+        self.speech_done = False
         self.produced_done = False
 
     def add_pulled(self, frames):
-        n = len(frames)
-        batches = n // self.block_frames
-        if n and batches == 0:
-            batches = 1
+        n_speech = sum(1 for _, tag in frames if tag == "speech")
         with self._lock:
             self._frames.extend(frames)
-            self.batches += batches
+            self.speech_frames += n_speech
+
+    def mark_speech_done(self):
+        with self._lock:
+            self.speech_done = True
+
+    def reset_utterance(self):
+        with self._lock:
+            self.speech_frames = 0
+            self.speech_done = False
 
     def mark_done(self):
         with self._lock:
@@ -344,7 +348,8 @@ class FrameBuffer:
 
     def snapshot(self):
         with self._lock:
-            return len(self._frames), self.batches, self.produced_done
+            next_tag = self._frames[0][1] if self._frames else None
+            return len(self._frames), self.speech_frames, self.speech_done, self.produced_done, next_tag
 
     def pop(self):
         with self._lock:
@@ -357,28 +362,55 @@ class PcmMemory:
     def __init__(self):
         self._lock = threading.Lock()
         self._parts = []
+        self._total = 0
+        self._read_idx = 0
         self.done = False
 
     def append(self, wav_16k):
         import numpy as np
 
         samples = np.ascontiguousarray(wav_16k, dtype=np.float32).reshape(-1)
+        if not samples.size:
+            return
         with self._lock:
-            self._parts.append(samples)
+            self._parts.append((self._total, samples))
+            self._total += int(samples.size)
 
     def mark_done(self):
         with self._lock:
             self.done = True
 
-    def snapshot(self):
+    def total_and_done(self):
+        with self._lock:
+            return self._total, self.done
+
+    def read_slice(self, start, end):
         import numpy as np
 
         with self._lock:
-            if self._parts:
-                pcm = np.concatenate(self._parts)
-            else:
-                pcm = np.zeros(0, dtype=np.float32)
-            return pcm, self.done
+            hi = end if end < self._total else self._total
+            if hi <= start:
+                return np.zeros(0, dtype=np.float32)
+            idx = self._read_idx
+            if idx >= len(self._parts) or self._parts[idx][0] > start:
+                idx = 0
+            while idx < len(self._parts) and self._parts[idx][0] + int(self._parts[idx][1].size) <= start:
+                idx += 1
+            self._read_idx = idx
+            out = []
+            j = idx
+            while j < len(self._parts):
+                offset, arr = self._parts[j]
+                if offset >= hi:
+                    break
+                part_end = offset + int(arr.size)
+                lo_i = start - offset if start > offset else 0
+                hi_i = hi - offset if hi < part_end else int(arr.size)
+                out.append(arr[lo_i:hi_i])
+                j += 1
+            if len(out) == 1:
+                return out[0]
+            return np.concatenate(out)
 
 
 class ShownFrames:
@@ -505,14 +537,14 @@ class FramePool:
             self._free.append(slot)
 
 
-def load_text(args):
+def load_texts(args):
     if args.say is not None:
-        text = str(args.say).strip()
+        texts = [str(item).strip() for item in args.say]
     else:
-        text = open(args.say_file, "r", encoding="utf-8").read().strip()
-    if not text:
+        texts = [open(args.say_file, "r", encoding="utf-8").read().strip()]
+    if not texts or any(not item for item in texts):
         raise SystemExit("text is empty")
-    return text
+    return texts
 
 
 LRESULT = ctypes.c_ssize_t
@@ -527,6 +559,8 @@ PM_REMOVE = 0x0001
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_QUIT = 0x0012
+WM_PAINT = 0x000F
+WM_ERASEBKGND = 0x0014
 PFD_DRAW_TO_WINDOW = 0x00000004
 PFD_SUPPORT_OPENGL = 0x00000020
 PFD_DOUBLEBUFFER = 0x00000001
@@ -595,76 +629,97 @@ class MSG(ctypes.Structure):
     ]
 
 
+class PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("hdc", wintypes.HDC),
+        ("fErase", wintypes.BOOL),
+        ("rcPaint", wintypes.RECT),
+        ("fRestore", wintypes.BOOL),
+        ("fIncUpdate", wintypes.BOOL),
+        ("rgbReserved", ctypes.c_byte * 32),
+    ]
+
+
 class LiveScreen:
     def __init__(self, width, height):
         self.width = int(width)
         self.height = int(height)
         self.closed = False
+        self.hwnd = None
+        self.hdc = None
+        self.glrc = None
+        self.class_registered = False
+        self._last_rgb_ptr = 0
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self.opengl32 = ctypes.WinDLL("opengl32", use_last_error=True)
         self._bind()
-        self.user32.SetProcessDPIAware()
-        self._wndproc = WNDPROC(self._wnd_proc)
-        self.hinstance = self.kernel32.GetModuleHandleW(None)
-        self.class_name = "nvidia_live_speech_hwnd"
-        wndclass = WNDCLASSW()
-        wndclass.style = CS_OWNDC
-        wndclass.lpfnWndProc = self._wndproc
-        wndclass.hInstance = self.hinstance
-        wndclass.lpszClassName = self.class_name
-        if not self.user32.RegisterClassW(ctypes.byref(wndclass)):
-            raise RuntimeError(f"RegisterClassW failed: {ctypes.get_last_error()}")
-        style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
-        rect = wintypes.RECT(0, 0, self.width, self.height)
-        self.user32.AdjustWindowRect(ctypes.byref(rect), style, False)
-        self.hwnd = self.user32.CreateWindowExW(
-            0,
-            self.class_name,
-            "nvidia-live-speech",
-            style | WS_VISIBLE,
-            80,
-            80,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            self.hinstance,
-            None,
-        )
-        if not self.hwnd:
-            raise RuntimeError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
-        self.user32.ShowWindow(self.hwnd, SW_SHOW)
-        self.user32.UpdateWindow(self.hwnd)
-        self.hdc = self.user32.GetDC(self.hwnd)
-        if not self.hdc:
-            raise RuntimeError(f"GetDC failed: {ctypes.get_last_error()}")
-        pfd = PIXELFORMATDESCRIPTOR()
-        pfd.nSize = ctypes.sizeof(PIXELFORMATDESCRIPTOR)
-        pfd.nFmt = 1
-        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
-        pfd.iPixelType = PFD_TYPE_RGBA
-        pfd.cColorBits = 24
-        pixel_format = self.gdi32.ChoosePixelFormat(self.hdc, ctypes.byref(pfd))
-        if pixel_format == 0:
-            raise RuntimeError(f"ChoosePixelFormat failed: {ctypes.get_last_error()}")
-        if not self.gdi32.SetPixelFormat(self.hdc, pixel_format, ctypes.byref(pfd)):
-            raise RuntimeError(f"SetPixelFormat failed: {ctypes.get_last_error()}")
-        self.glrc = self.opengl32.wglCreateContext(self.hdc)
-        if not self.glrc:
-            raise RuntimeError(f"wglCreateContext failed: {ctypes.get_last_error()}")
-        if not self.opengl32.wglMakeCurrent(self.hdc, self.glrc):
-            raise RuntimeError(f"wglMakeCurrent failed: {ctypes.get_last_error()}")
-        self.opengl32.glViewport(0, 0, self.width, self.height)
-        self.opengl32.glMatrixMode(GL_PROJECTION)
-        self.opengl32.glLoadIdentity()
-        self.opengl32.glOrtho(0.0, float(self.width), 0.0, float(self.height), -1.0, 1.0)
-        self.opengl32.glMatrixMode(GL_MODELVIEW)
-        self.opengl32.glLoadIdentity()
-        self.opengl32.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
-        self.opengl32.glRasterPos2i(0, self.height)
-        self.opengl32.glPixelZoom(1.0, -1.0)
+        try:
+            self.user32.SetProcessDPIAware()
+            self._wndproc = WNDPROC(self._wnd_proc)
+            self.hinstance = self.kernel32.GetModuleHandleW(None)
+            self.class_name = "nvidia_live_speech_hwnd"
+            wndclass = WNDCLASSW()
+            wndclass.style = CS_OWNDC
+            wndclass.lpfnWndProc = self._wndproc
+            wndclass.hInstance = self.hinstance
+            wndclass.lpszClassName = self.class_name
+            if not self.user32.RegisterClassW(ctypes.byref(wndclass)):
+                raise RuntimeError(f"RegisterClassW failed: {ctypes.get_last_error()}")
+            self.class_registered = True
+            style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+            rect = wintypes.RECT(0, 0, self.width, self.height)
+            self.user32.AdjustWindowRect(ctypes.byref(rect), style, False)
+            self.hwnd = self.user32.CreateWindowExW(
+                0,
+                self.class_name,
+                "nvidia-live-speech",
+                style | WS_VISIBLE,
+                80,
+                80,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                None,
+                None,
+                self.hinstance,
+                None,
+            )
+            if not self.hwnd:
+                raise RuntimeError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
+            self.user32.ShowWindow(self.hwnd, SW_SHOW)
+            self.user32.UpdateWindow(self.hwnd)
+            self.hdc = self.user32.GetDC(self.hwnd)
+            if not self.hdc:
+                raise RuntimeError(f"GetDC failed: {ctypes.get_last_error()}")
+            pfd = PIXELFORMATDESCRIPTOR()
+            pfd.nSize = ctypes.sizeof(PIXELFORMATDESCRIPTOR)
+            pfd.nFmt = 1
+            pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+            pfd.iPixelType = PFD_TYPE_RGBA
+            pfd.cColorBits = 24
+            pixel_format = self.gdi32.ChoosePixelFormat(self.hdc, ctypes.byref(pfd))
+            if pixel_format == 0:
+                raise RuntimeError(f"ChoosePixelFormat failed: {ctypes.get_last_error()}")
+            if not self.gdi32.SetPixelFormat(self.hdc, pixel_format, ctypes.byref(pfd)):
+                raise RuntimeError(f"SetPixelFormat failed: {ctypes.get_last_error()}")
+            self.glrc = self.opengl32.wglCreateContext(self.hdc)
+            if not self.glrc:
+                raise RuntimeError(f"wglCreateContext failed: {ctypes.get_last_error()}")
+            if not self.opengl32.wglMakeCurrent(self.hdc, self.glrc):
+                raise RuntimeError(f"wglMakeCurrent failed: {ctypes.get_last_error()}")
+            self.opengl32.glViewport(0, 0, self.width, self.height)
+            self.opengl32.glMatrixMode(GL_PROJECTION)
+            self.opengl32.glLoadIdentity()
+            self.opengl32.glOrtho(0.0, float(self.width), 0.0, float(self.height), -1.0, 1.0)
+            self.opengl32.glMatrixMode(GL_MODELVIEW)
+            self.opengl32.glLoadIdentity()
+            self.opengl32.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+            self.opengl32.glRasterPos2i(0, self.height)
+            self.opengl32.glPixelZoom(1.0, -1.0)
+        except BaseException:
+            self.close()
+            raise
 
     def _bind(self):
         user32 = self.user32
@@ -675,6 +730,12 @@ class LiveScreen:
         user32.DefWindowProcW.restype = LRESULT
         user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
         user32.RegisterClassW.restype = wintypes.ATOM
+        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        user32.UnregisterClassW.restype = wintypes.BOOL
+        user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+        user32.BeginPaint.restype = wintypes.HDC
+        user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+        user32.EndPaint.restype = wintypes.BOOL
         user32.CreateWindowExW.argtypes = [
             wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -718,6 +779,16 @@ class LiveScreen:
         opengl32.glDrawPixels.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_ERASEBKGND:
+            return 1
+        if msg == WM_PAINT:
+            ps = PAINTSTRUCT()
+            self.user32.BeginPaint(hwnd, ctypes.byref(ps))
+            if self._last_rgb_ptr and self.glrc is not None and self.hdc is not None:
+                self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, self._last_rgb_ptr)
+                self.gdi32.SwapBuffers(self.hdc)
+            self.user32.EndPaint(hwnd, ctypes.byref(ps))
+            return 0
         if msg == WM_CLOSE:
             self.user32.DestroyWindow(hwnd)
             return 0
@@ -740,20 +811,25 @@ class LiveScreen:
 
     def show_rgb(self, rgb_ptr):
         self._pump()
+        self._last_rgb_ptr = rgb_ptr
         self.opengl32.glDrawPixels(self.width, self.height, GL_RGB, GL_UNSIGNED_BYTE, rgb_ptr)
         self.gdi32.SwapBuffers(self.hdc)
 
     def close(self):
-        if getattr(self, "glrc", None):
+        self._last_rgb_ptr = 0
+        if self.glrc is not None:
             self.opengl32.wglMakeCurrent(None, None)
             self.opengl32.wglDeleteContext(self.glrc)
             self.glrc = None
-        if getattr(self, "hdc", None) and getattr(self, "hwnd", None):
+        if self.hdc is not None and self.hwnd is not None:
             self.user32.ReleaseDC(self.hwnd, self.hdc)
             self.hdc = None
-        if getattr(self, "hwnd", None):
+        if self.hwnd is not None:
             self.user32.DestroyWindow(self.hwnd)
             self.hwnd = None
+        if self.class_registered:
+            self.user32.UnregisterClassW(self.class_name, self.hinstance)
+            self.class_registered = False
 
 
 class UsageLogger:
@@ -880,79 +956,151 @@ class UsageLogger:
 USAGE_LOGGER = UsageLogger()
 
 
-def with_usage_log(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
+def _ignore_fatal(exc):
+    return
+
+
+class SpeechState:
+    def __init__(self, speech_id, text, time_limit):
+        self.speech_id = int(speech_id)
+        self.text = text
+        self.time_limit = float(time_limit)
+        self.deadline = time.time() + self.time_limit
+        self.pcm = PcmMemory()
+        self.shown = ShownFrames()
+        self.audio_done = threading.Event()
+        self.error = None
+
+
+class PersistentBody:
+    def __init__(self, on_fatal=_ignore_fatal):
+        if sys.version_info < (3, 12):
+            raise RuntimeError("This runner needs Python 3.12 or newer for Pokka.")
+        self.home = os.path.abspath(default_home_dir())
+        if not is_home_ready(self.home):
+            raise RuntimeError(f"avatar home is not ready: {self.home}")
+        self.portrait = resolve_ref(None)
+        self.voice_path = default_voice_path()
+        if not os.path.isfile(self.voice_path):
+            raise RuntimeError(f"reference wav not found: {self.voice_path}")
+
+        self._on_fatal = on_fatal
+        self._state_lock = threading.Lock()
+        self._say_lock = threading.Lock()
+        self._fatal_error = None
+        self._stop_event = threading.Event()
+        self._speech_queue = queue.Queue()
+        self._speech_wake = threading.Event()
+        self._utterance_idle = threading.Event()
+        self._utterance_idle.set()
+        self._active_speech = None
+        self._next_speech_id = 1
+        self._usage_started = False
+
+        self._l2_ready = threading.Event()
+        self._paint_ready = threading.Event()
+        self._audio_ready = threading.Event()
+        self._first_frame_shown = threading.Event()
+        self._warm_ready = threading.Event()
+
+        self.width = 0
+        self.height = 0
+        self.block_frames = 0
+        self.frame_pool = None
+        self.frame_buffer = None
+        self.play_queue = PlayQueue()
+
+        self._producer_thread = None
+        self._paint_thread = None
+        self._audio_thread = None
+
         USAGE_LOGGER.start()
+        self._usage_started = True
         try:
-            result = fn(*args, **kwargs)
+            self._producer_thread = threading.Thread(target=self._producer_loop, name="nvidia-live-produce", daemon=True)
+            self._producer_thread.start()
+            self._l2_ready.wait()
+            if self._fatal_error is not None:
+                raise self._fatal_error
+
+            self._paint_thread = threading.Thread(target=self._paint_loop, name="nvidia-live-paint", daemon=True)
+            self._audio_thread = threading.Thread(target=self._audio_loop, name="nvidia-live-audio", daemon=True)
+            self._paint_thread.start()
+            self._audio_thread.start()
+            self._paint_ready.wait()
+            self._audio_ready.wait()
+            if self._fatal_error is not None:
+                raise self._fatal_error
+
+            self._warm_ready.wait()
+            if self._fatal_error is not None:
+                raise self._fatal_error
+            self._first_frame_shown.wait()
+            if self._fatal_error is not None:
+                raise self._fatal_error
         except BaseException:
-            try:
-                USAGE_LOGGER.stop(raise_error=False)
-            except Exception as exc:
-                print(f"usage log cleanup failed: {exc}", file=sys.stderr, flush=True)
+            self.close(raise_usage_error=False)
             raise
-        try:
-            return result
-        finally:
-            USAGE_LOGGER.stop()
-    return wrapper
 
+    def __enter__(self):
+        return self
 
-@with_usage_log
-def speak(text, time_limit=TIME_LIMIT_S):
-    """Speak text on this NVIDIA computer: Pokka on CPU, avatar on GPU, window and speakers."""
-    py_info = getattr(sys, "ver" + "sion_info")
-    if py_info < (3, 12):
-        raise SystemExit("This runner needs Python 3.12 or newer for Pokka.")
-    import numpy as np
-    import soxr
+    def __exit__(self, exc_type, exc, tb):
+        self.close(raise_usage_error=(exc_type is None))
 
-    text = str(text).strip()
-    if not text:
-        raise SystemExit("text is empty")
-    home = os.path.abspath(default_home_dir())
-    if not is_home_ready(home):
-        raise SystemExit(f"avatar home is not ready: {home}")
-    portrait = resolve_ref(None)
-    voice_path = default_voice_path()
+    def _set_fatal(self, exc):
+        notify = False
+        with self._state_lock:
+            if self._fatal_error is None:
+                self._fatal_error = exc
+                notify = True
+            speech = self._active_speech
+        self._stop_event.set()
+        self._l2_ready.set()
+        self._paint_ready.set()
+        self._audio_ready.set()
+        self._warm_ready.set()
+        self._first_frame_shown.set()
+        self._speech_wake.set()
+        self._utterance_idle.set()
+        if speech is not None:
+            speech.pcm.mark_done()
+            speech.shown.mark_done()
+            speech.audio_done.set()
+        if notify:
+            print(f"[body] fatal error: {exc}", file=sys.stderr, flush=True)
+            self._on_fatal(exc)
 
-    deadline = time.time() + float(time_limit)
-    producer_error = []
-    paint_error = []
-    audio_error = []
-    producer_info = {}
-    info_ready = threading.Event()
-    paint_ready = threading.Event()
-    audio_ready = threading.Event()
-    stop_display = threading.Event()
-    live = None
-    frame_buffer = None
-    frame_pool = None
-    pcm_memory = PcmMemory()
-    shown_frames = ShownFrames()
-    play_queue = PlayQueue()
+    def _producer_idle_tick(self, step_one_block, lib, sess):
+        return
 
-    def check_deadline():
-        if time.time() >= deadline:
-            raise RuntimeError(f"time limit {time_limit} s exceeded")
+    def _producer_wait_stretch_idle(self, step_one_block, lib, sess, deadline):
+        return
 
-    def producer():
-        nonlocal frame_buffer, frame_pool
-        pcm_samples = 0
+    def _producer_loop(self):
+        import numpy as np
+        import soxr
+
         lib = None
         ctx = None
         sess = None
+        pulled_index = 0
+        speech_spans = collections.deque()
+        in_speech = False
+
         try:
-            tts, voice = load_pokka_cpu(voice_path, MAX_REF_SECONDS)
-            p = home_paths(home)
+            tts = load_pokka_model()
+            p = home_paths(self.home)
             lib = AvatarForcingLib(p["dll"])
             ctx = lib.load(p["gguf"], {"backend": BACKEND, "overlap": OVERLAP})
             info = lib.info(ctx)
-            width = int(info["width"])
-            height = int(info["height"])
-            block_frames = int(info["block_frames"])
-            frame_bytes = width * height * 3
+            self.width = int(info["width"])
+            self.height = int(info["height"])
+            self.block_frames = int(info["block_frames"])
+            frame_bytes = self.width * self.height * 3
+            print("[body] L1 ready: pokka cpu (2 threads) + avatarforcing cuda", flush=True)
+
+            voice = encode_pokka_voice(tts, self.voice_path, MAX_REF_SECONDS)
             session_opts = {
                 "live": True,
                 "cfg_scale": float(CFG_SCALE),
@@ -966,41 +1114,43 @@ def speak(text, time_limit=TIME_LIMIT_S):
                 "live_reanchor_fade": "pixel",
                 "live_reanchor_fade_frames": 10,
             }
-            sess = lib.open_session(ctx, portrait, session_opts)
-            frame_pool = FramePool(frame_bytes)
-            frame_buffer = FrameBuffer(block_frames)
-            producer_info.update({
-                "width": width,
-                "height": height,
-            })
-            info_ready.set()
-            paint_ready.wait()
-            audio_ready.wait()
-            if paint_error:
-                raise paint_error[0]
-            if audio_error:
-                raise audio_error[0]
+            sess = lib.open_session(ctx, self.portrait, session_opts)
+            self.frame_pool = FramePool(frame_bytes)
+            self.frame_buffer = FrameBuffer(self.block_frames)
+            self._l2_ready.set()
+
+            self._paint_ready.wait()
+            self._audio_ready.wait()
+            if self._fatal_error is not None:
+                raise self._fatal_error
 
             def pull_ready():
+                nonlocal pulled_index
                 held = []
                 while True:
                     ready = lib.frames_ready(sess)
                     if ready <= 0:
                         break
-                    slot = frame_pool.acquire()
+                    slot = self.frame_pool.acquire()
                     n = lib.pull_frames(ctx, sess, slot, 1)
                     if n <= 0:
-                        frame_pool.release(slot)
+                        self.frame_pool.release(slot)
                         break
-                    held.append(slot)
+                    idx = pulled_index
+                    pulled_index += 1
+                    while speech_spans and speech_spans[0][1] <= idx:
+                        speech_spans.popleft()
+                    tag = "speech" if (speech_spans and speech_spans[0][0] <= idx) else "idle"
+                    held.append((slot, tag))
                 if held:
-                    frame_buffer.add_pulled(held)
+                    self.frame_buffer.add_pulled(held)
 
-            def step_one_block():
+            def step_one_block(deadline=None):
                 while True:
-                    check_deadline()
-                    if stop_display.is_set():
-                        raise RuntimeError("live window closed")
+                    if deadline is not None and time.time() >= deadline:
+                        raise RuntimeError("time limit exceeded")
+                    if self._stop_event.is_set():
+                        raise RuntimeError("body stopped")
                     pull_ready()
                     rc = lib.step(ctx, sess)
                     if rc == AVATARFORCING_LIVE_QUEUE_FULL:
@@ -1008,6 +1158,23 @@ def speak(text, time_limit=TIME_LIMIT_S):
                         continue
                     pull_ready()
                     return rc
+
+            def drain_session():
+                drain_deadline = time.time() + 30.0
+                while time.time() < drain_deadline:
+                    if self._stop_event.is_set():
+                        raise RuntimeError("body stopped")
+                    pull_ready()
+                    st = lib.stats(sess)
+                    if int(st["queued_frames"]) == 0 and lib.frames_ready(sess) == 0:
+                        return
+                    time.sleep(0.002)
+                raise RuntimeError("avatar session failed to drain within 30 s")
+
+            step_one_block()
+            drain_session()
+            self._warm_ready.set()
+            print("[body] L2 ready: voice latent + portrait session + window + audio", flush=True)
 
             def resample_stretch(parts_24k):
                 resampler = soxr.ResampleStream(POKKA_SAMPLE_RATE, SAMPLE_RATE, 1, dtype="float32")
@@ -1023,241 +1190,455 @@ def speak(text, time_limit=TIME_LIMIT_S):
                     raise RuntimeError("spoken stretch produced 0 samples at 16 kHz")
                 return np.concatenate(out_parts)
 
-            def push_spoken_stretch(parts_24k):
-                nonlocal pcm_samples
-                wav_16k = resample_stretch(parts_24k)
-                pcm_samples += int(wav_16k.size)
-                pcm_memory.append(wav_16k)
-                lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
-                st = lib.stats(sess)
-                while st.get("next_frame", 0) + block_frames <= st.get("speech_end", 0):
-                    step_one_block()
-                    st = lib.stats(sess)
-
-            stretch_queue = queue.Queue()
-            speech_error = []
-            speech_stop = threading.Event()
-            stretch_end = object()
-
-            def finish_stretch(parts_24k):
-                stretch_queue.put(parts_24k)
-
-            def speech_worker():
-                stretch = []
+            while not self._stop_event.is_set():
                 try:
-                    for pcm in tts.stream(
-                        text,
-                        lang="en",
-                        voice=voice,
-                        variety="en-US",
-                        temp=0.25,
-                    ):
-                        check_deadline()
-                        if speech_stop.is_set() or stop_display.is_set():
-                            raise RuntimeError("live window closed")
-                        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
-                        if not arr.size:
-                            continue
-                        pause = not np.any(arr)
-                        if pause:
-                            if stretch:
-                                finish_stretch(stretch)
-                                stretch = []
-                            continue
-                        stretch.append(arr)
-                    if stretch:
-                        finish_stretch(stretch)
-                except Exception as exc:
-                    speech_error.append(exc)
-                finally:
-                    stretch_queue.put(stretch_end)
+                    speech = self._speech_queue.get(timeout=0.05)
+                except queue.Empty:
+                    pull_ready()
+                    self._producer_idle_tick(step_one_block, lib, sess)
+                    continue
 
-            speech_thread = threading.Thread(target=speech_worker, name="nvidia-live-speech", daemon=True)
-            speech_thread.start()
-            try:
-                while True:
-                    check_deadline()
-                    if stop_display.is_set():
-                        raise RuntimeError("live window closed")
+                self._utterance_idle.wait()
+                if self._stop_event.is_set():
+                    break
+                self._utterance_idle.clear()
+                self.frame_buffer.reset_utterance()
+                in_speech = False
+                pcm_samples = 0
+                stretch_queue = queue.Queue()
+                speech_error = []
+                speech_stop = threading.Event()
+                stretch_end = object()
+
+                def speech_worker():
+                    stretch = []
+                    try:
+                        for pcm in tts.stream(
+                            speech.text,
+                            lang="en",
+                            voice=voice,
+                            variety="en-US",
+                            temp=0.25,
+                        ):
+                            if time.time() >= speech.deadline:
+                                raise RuntimeError(f"time limit {speech.time_limit} s exceeded")
+                            if speech_stop.is_set() or self._stop_event.is_set():
+                                raise RuntimeError("body stopped")
+                            arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+                            if not arr.size:
+                                continue
+                            if not np.any(arr):
+                                if stretch:
+                                    stretch_queue.put(stretch)
+                                    stretch = []
+                                continue
+                            stretch.append(arr)
+                        if stretch:
+                            stretch_queue.put(stretch)
+                    except BaseException as exc:
+                        speech_error.append(exc)
+                    finally:
+                        stretch_queue.put(stretch_end)
+
+                worker = threading.Thread(target=speech_worker, name="nvidia-live-speech", daemon=True)
+                worker.start()
+                try:
+                    while True:
+                        if time.time() >= speech.deadline:
+                            raise RuntimeError(f"time limit {speech.time_limit} s exceeded")
+                        if self._stop_event.is_set():
+                            raise RuntimeError("body stopped")
+                        if speech_error:
+                            raise speech_error[0]
+                        try:
+                            item = stretch_queue.get(timeout=0.05)
+                        except queue.Empty:
+                            pull_ready()
+                            if not in_speech:
+                                self._producer_wait_stretch_idle(step_one_block, lib, sess, speech.deadline)
+                            continue
+                        if item is stretch_end:
+                            break
+                        wav_16k = resample_stretch(item)
+                        n_frames = max(1, (int(wav_16k.size) + SAMPLES_PER_FRAME - 1) // SAMPLES_PER_FRAME)
+                        padded_samples = n_frames * SAMPLES_PER_FRAME
+                        if int(wav_16k.size) < padded_samples:
+                            padded = np.zeros(padded_samples, dtype=np.float32)
+                            padded[: int(wav_16k.size)] = wav_16k
+                            wav_16k = padded
+                        start = lib.push_phrase(ctx, sess, wav_16k, SAMPLE_RATE, -1)
+                        in_speech = True
+                        pcm_samples += int(wav_16k.size)
+                        speech.pcm.append(wav_16k)
+                        speech_spans.append((start, start + n_frames))
+                        st = lib.stats(sess)
+                        while int(st["next_frame"]) + self.block_frames <= int(st["speech_end"]):
+                            step_one_block(speech.deadline)
+                            st = lib.stats(sess)
                     if speech_error:
                         raise speech_error[0]
-                    try:
-                        item = stretch_queue.get(timeout=0.05)
-                    except queue.Empty:
-                        pull_ready()
-                        continue
-                    if item is stretch_end:
-                        break
-                    push_spoken_stretch(item)
-                if speech_error:
-                    raise speech_error[0]
-                if pcm_samples == 0:
-                    raise RuntimeError("no 16 kHz PCM entered the model")
-            finally:
-                speech_stop.set()
-                speech_thread.join()
+                    if pcm_samples == 0:
+                        raise RuntimeError("no 16 kHz PCM entered the model")
 
-            st = lib.stats(sess)
-            while st.get("next_frame", 0) < st.get("speech_end", 0):
-                step_one_block()
-                st = lib.stats(sess)
-            drain_deadline = time.time() + 30.0
-            while time.time() < drain_deadline:
-                pull_ready()
-                st = lib.stats(sess)
-                if st.get("queued_frames", 0) == 0 and lib.frames_ready(sess) == 0:
-                    break
-            pull_ready()
-        except Exception as exc:
-            producer_error.append(exc)
-            info_ready.set()
+                    st = lib.stats(sess)
+                    while int(st["next_frame"]) < int(st["speech_end"]):
+                        step_one_block(speech.deadline)
+                        st = lib.stats(sess)
+                    drain_session()
+                    pull_ready()
+                except BaseException as exc:
+                    speech.error = exc
+                    if in_speech or self._stop_event.is_set():
+                        raise
+                finally:
+                    speech_stop.set()
+                    worker.join()
+                    in_speech = False
+                    speech.pcm.mark_done()
+                    self.frame_buffer.mark_speech_done()
+                    if speech.error is not None:
+                        speech.shown.mark_done()
+                        speech.audio_done.set()
+                        self._utterance_idle.set()
+        except BaseException as exc:
+            if not self._stop_event.is_set():
+                self._set_fatal(exc)
         finally:
-            pcm_memory.mark_done()
-            if frame_buffer is not None:
-                frame_buffer.mark_done()
+            if self.frame_buffer is not None:
+                self.frame_buffer.mark_done()
+            self._utterance_idle.set()
             if sess is not None and lib is not None:
                 lib.lib.avatarforcing_session_close(sess)
             if ctx is not None and lib is not None:
                 lib.lib.avatarforcing_free(ctx)
 
-    def paint():
-        nonlocal live
+    def _paint_loop(self):
+        live = None
+        last_frame = None
         try:
             pin_current_thread_to_physical_core(-1)
-            live = LiveScreen(producer_info["width"], producer_info["height"])
-            paint_ready.set()
-            last_frame = None
-            started = False
-            next_present = None
-            while True:
-                if producer_error:
-                    raise producer_error[0]
-                depth, batches, produced_done = frame_buffer.snapshot()
-                if not started:
+            live = LiveScreen(self.width, self.height)
+            self._paint_ready.set()
+            next_present = time.perf_counter()
+            speech_started = False
+
+            while not self._stop_event.is_set():
+                with self._state_lock:
+                    speech = self._active_speech
+                depth, speech_frames, speech_done, produced_done, next_tag = self.frame_buffer.snapshot()
+                speech_ready = (speech_frames >= PREFILL_BATCHES * self.block_frames) or (speech_done and speech_frames > 0)
+
+                cur = None
+                if next_tag == "speech":
+                    if not speech_started and speech_ready:
+                        speech_started = True
+                    if speech_started:
+                        cur = self.frame_buffer.pop()
+                elif next_tag is not None:
+                    cur = self.frame_buffer.pop()
+
+                if cur is not None:
+                    _, _, _, _, after_tag = self.frame_buffer.snapshot()
+                    if cur[1] != "speech" and speech_started and not speech_done and after_tag == "speech":
+                        raise RuntimeError("idle frame inside speech")
+                    live.show_rgb(ctypes.addressof(cur[0]))
+                    if last_frame is not None and last_frame is not cur[0]:
+                        self.frame_pool.release(last_frame)
+                    last_frame = cur[0]
+                    self._first_frame_shown.set()
+                    if cur[1] == "speech" and speech is not None:
+                        speech.shown.add()
+                    elif speech_started and speech_done and cur[1] != "speech":
+                        if speech is not None:
+                            speech.shown.mark_done()
+                        speech_started = False
+                        self._utterance_idle.set()
+                else:
                     live._pump()
-                    if batches >= PREFILL_BATCHES or (produced_done and depth > 0):
-                        started = True
-                        next_present = time.perf_counter()
-                    elif produced_done:
-                        break
-                    else:
-                        time.sleep(0.005)
-                        continue
-                frame = frame_buffer.pop()
-                held = False
-                if frame is None:
-                    if last_frame is None:
-                        if produced_done:
-                            break
-                        time.sleep(0.005)
-                        continue
-                    if produced_done:
-                        break
-                    frame = last_frame
-                    held = True
-                elif last_frame is not None and last_frame is not frame:
-                    frame_pool.release(last_frame)
-                live.show_rgb(ctypes.addressof(frame))
-                if not held:
-                    shown_frames.add()
-                last_frame = frame
+                    if last_frame is not None:
+                        live.show_rgb(ctypes.addressof(last_frame))
+                    if speech_started and speech_done and next_tag is None:
+                        if speech is not None:
+                            speech.shown.mark_done()
+                        speech_started = False
+                        self._utterance_idle.set()
+
                 next_present += FRAME_INTERVAL_S
-                delay = next_present - time.perf_counter()
+                now = time.perf_counter()
+                delay = next_present - now
                 if delay > 0:
                     time.sleep(delay)
-        except Exception as exc:
-            paint_error.append(exc)
-            paint_ready.set()
+                elif delay < -FRAME_INTERVAL_S:
+                    next_present = now
+        except BaseException as exc:
+            if not self._stop_event.is_set():
+                self._set_fatal(exc)
         finally:
-            shown_frames.mark_done()
-            stop_display.set()
+            self._utterance_idle.set()
+            if last_frame is not None and self.frame_pool is not None:
+                self.frame_pool.release(last_frame)
             if live is not None:
                 live.close()
 
-    def play_audio():
+    def _audio_loop(self):
+        import sounddevice as sd
+
+        def on_audio(outdata, frames, time_info, status):
+            if status:
+                print(f"[audio] portaudio status: {status}", file=sys.stderr, flush=True)
+            outdata[:, 0] = self.play_queue.pull(frames)
+
+        stream = sd.OutputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            callback=on_audio,
+        )
         try:
-            import sounddevice as sd
-
             pin_current_thread_to_physical_core(-2)
-
-            def on_audio(outdata, frames, time_info, status):
-                outdata[:, 0] = play_queue.pull(frames)
-
-            audio_ready.set()
-            while True:
-                if producer_error:
-                    raise producer_error[0]
-                if paint_error:
-                    raise paint_error[0]
-                if stop_display.is_set():
-                    return
-                depth, batches, produced_done = frame_buffer.snapshot()
-                pcm, pcm_done = pcm_memory.snapshot()
-                if (batches >= PREFILL_BATCHES or (produced_done and depth > 0)) and pcm.size:
-                    break
-                if produced_done and pcm_done and pcm.size == 0:
-                    return
-                time.sleep(0.005)
-            stream = sd.OutputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                callback=on_audio,
-            )
             stream.start()
-            queued = 0
-            try:
-                while True:
-                    if producer_error:
-                        raise producer_error[0]
-                    if paint_error:
-                        raise paint_error[0]
-                    shown, shown_done = shown_frames.snapshot()
-                    pcm, pcm_done = pcm_memory.snapshot()
-                    target = shown * SAMPLES_PER_FRAME
-                    if target > int(pcm.size):
-                        target = int(pcm.size)
-                    if shown_done and pcm_done:
-                        target = int(pcm.size)
-                    if target > queued:
-                        play_queue.push(pcm[queued:target])
-                        queued = target
-                    if shown_done and pcm_done and queued >= int(pcm.size) and play_queue.remaining() == 0:
+            self._audio_ready.set()
+
+            while not self._stop_event.is_set():
+                if not stream.active:
+                    raise RuntimeError("audio output stream stopped unexpectedly")
+                with self._state_lock:
+                    speech = self._active_speech
+                if speech is None or speech.audio_done.is_set():
+                    self._speech_wake.wait(0.05)
+                    self._speech_wake.clear()
+                    continue
+
+                queued = 0
+                while not self._stop_event.is_set():
+                    if not stream.active:
+                        raise RuntimeError("audio output stream stopped unexpectedly")
+                    if speech.error is not None:
+                        speech.audio_done.set()
                         break
-                    shown_frames.changed.clear()
-                    shown_frames.changed.wait(0.001)
-            finally:
-                stream.stop()
-                stream.close()
-        except Exception as exc:
-            audio_error.append(exc)
-            audio_ready.set()
+                    shown, shown_done = speech.shown.snapshot()
+                    pcm_total, pcm_done = speech.pcm.total_and_done()
+                    target = shown * SAMPLES_PER_FRAME
+                    if target > pcm_total:
+                        target = pcm_total
+                    if shown_done and pcm_done:
+                        target = pcm_total
+                    if target > queued:
+                        self.play_queue.push(speech.pcm.read_slice(queued, target))
+                        queued = target
+                    if shown_done and pcm_done and queued >= pcm_total and self.play_queue.remaining() == 0:
+                        speech.audio_done.set()
+                        break
+                    speech.shown.changed.clear()
+                    speech.shown.changed.wait(0.001)
+        except BaseException as exc:
+            if not self._stop_event.is_set():
+                self._set_fatal(exc)
+        finally:
+            stream.stop()
+            stream.close()
 
-    worker = threading.Thread(target=producer, name="nvidia-live-produce", daemon=True)
-    worker.start()
-    info_ready.wait()
-    if producer_error:
-        raise producer_error[0]
+    def say(self, text, time_limit=TIME_LIMIT_S):
+        clean = str(text).strip()
+        if not clean:
+            raise ValueError("text is empty")
+        with self._say_lock:
+            if self._fatal_error is not None:
+                raise self._fatal_error
+            speech = SpeechState(self._next_speech_id, clean, time_limit)
+            self._next_speech_id += 1
+            with self._state_lock:
+                self._active_speech = speech
+            self._speech_queue.put(speech)
+            self._speech_wake.set()
+            print("[body] speaking", flush=True)
+            speech.audio_done.wait()
+            print("[body] speech done", flush=True)
+            with self._state_lock:
+                self._active_speech = None
+            if self._fatal_error is not None:
+                raise self._fatal_error
+            if speech.error is not None:
+                raise speech.error
 
-    painter = threading.Thread(target=paint, name="nvidia-live-paint", daemon=True)
-    audio = threading.Thread(target=play_audio, name="nvidia-live-audio", daemon=True)
-    painter.start()
-    audio.start()
-    paint_ready.wait()
-    audio_ready.wait()
-    painter.join()
-    audio.join()
-    worker.join()
+    def wait_until_closed(self):
+        while not self._stop_event.is_set():
+            if self._fatal_error is not None:
+                if str(self._fatal_error) == "live window closed":
+                    return
+                raise self._fatal_error
+            time.sleep(0.05)
+        if self._fatal_error is not None and str(self._fatal_error) != "live window closed":
+            raise self._fatal_error
 
-    if paint_error:
-        raise paint_error[0]
-    if audio_error:
-        raise audio_error[0]
-    if producer_error:
-        raise producer_error[0]
+    def close(self, raise_usage_error=True):
+        self._stop_event.set()
+        self._speech_wake.set()
+        self._utterance_idle.set()
+        for thread in (self._paint_thread, self._audio_thread, self._producer_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=10.0)
+        if self.frame_buffer is not None and self.frame_pool is not None:
+            while True:
+                item = self.frame_buffer.pop()
+                if item is None:
+                    break
+                self.frame_pool.release(item[0])
+        if self._usage_started:
+            self._usage_started = False
+            USAGE_LOGGER.stop(raise_error=raise_usage_error)
+
+
+def _pipe_call(pipe_addr, auth_hex, payload):
+    conn = Client(pipe_addr, family="AF_PIPE", authkey=bytes.fromhex(auth_hex))
+    try:
+        conn.send_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        return json.loads(conn.recv_bytes().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def _stop_body_pipe(pipe_addr, auth_hex):
+    _pipe_call(pipe_addr, auth_hex, {"op": "shutdown"})
+
+
+def _send_reply(conn, resp):
+    try:
+        conn.send_bytes(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+    except BrokenPipeError:
+        print("[body] client disconnected before reply", file=sys.stderr, flush=True)
+    finally:
+        conn.close()
+
+
+def run_body_server():
+    pipe_addr = os.environ["TRIDENT_BODY_PIPE"]
+    auth_hex = os.environ["TRIDENT_BODY_AUTH"]
+    if not pipe_addr or not auth_hex:
+        raise SystemExit("TRIDENT_BODY_PIPE and TRIDENT_BODY_AUTH must be set for --serve-body")
+
+    req_queue = queue.Queue()
+    stop_accept = threading.Event()
+
+    def on_fatal(exc):
+        req_queue.put((None, {"op": "fatal", "error": str(exc)}))
+
+    with PersistentBody(on_fatal=on_fatal) as body:
+        listener = Listener(pipe_addr, family="AF_PIPE", authkey=bytes.fromhex(auth_hex))
+
+        def accept_loop():
+            try:
+                while not stop_accept.is_set():
+                    try:
+                        conn = listener.accept()
+                    except (AuthenticationError, EOFError) as exc:
+                        print(f"[body] rejected pipe client: {exc}", file=sys.stderr, flush=True)
+                        continue
+                    except OSError as exc:
+                        if stop_accept.is_set():
+                            break
+                        raise RuntimeError(f"pipe accept failed: {exc}") from exc
+                    if not conn.poll(2.0):
+                        print("[body] pipe client timed out before sending request", file=sys.stderr, flush=True)
+                        conn.close()
+                        continue
+                    try:
+                        req = json.loads(conn.recv_bytes().decode("utf-8"))
+                    except (EOFError, BrokenPipeError):
+                        print("[body] pipe client closed before sending request", file=sys.stderr, flush=True)
+                        conn.close()
+                        continue
+                    req_queue.put((conn, req))
+            except BaseException as exc:
+                if not stop_accept.is_set():
+                    req_queue.put((None, {"op": "fatal", "error": str(exc)}))
+
+        threading.Thread(target=accept_loop, name="body-pipe-accept", daemon=True).start()
+        print("BODY_READY", flush=True)
+
+        fatal_exit = None
+        try:
+            while True:
+                conn, req = req_queue.get()
+                op = req["op"]
+                if op == "fatal":
+                    fatal_exit = req["error"]
+                    break
+                if op == "ping":
+                    _send_reply(conn, {"ok": True})
+                    continue
+                if op == "shutdown":
+                    _send_reply(conn, {"ok": True})
+                    break
+                if op == "speak":
+                    text = req["text"]
+                    limit = float(req["time_limit"])
+                    try:
+                        body.say(text, time_limit=limit)
+                        resp = {"ok": True}
+                    except Exception as exc:
+                        fatal = body._fatal_error is not None
+                        _send_reply(conn, {"ok": False, "error": str(exc), "fatal": fatal})
+                        if fatal:
+                            fatal_exit = str(exc)
+                            break
+                        continue
+                    _send_reply(conn, resp)
+                    continue
+                _send_reply(conn, {"ok": False, "error": f"unknown op: {op}", "fatal": False})
+        finally:
+            stop_accept.set()
+            err_msg = fatal_exit or "body shutting down"
+            while True:
+                try:
+                    q_conn, _ = req_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if q_conn is not None:
+                    _send_reply(q_conn, {"ok": False, "error": err_msg, "fatal": True})
+            listener.close()
+        if fatal_exit is not None:
+            raise SystemExit(f"body exited with fatal error: {fatal_exit}")
+
+
+def speak(text, time_limit=TIME_LIMIT_S):
+    """Speak text on this NVIDIA computer: Pokka on CPU, avatar on GPU, window and speakers."""
+    clean = str(text).strip()
+    if not clean:
+        raise SystemExit("text is empty")
+    pipe_addr = os.environ.get("TRIDENT_BODY_PIPE")
+    auth_hex = os.environ.get("TRIDENT_BODY_AUTH")
+    if not pipe_addr or not auth_hex:
+        raise RuntimeError("Trident speech body is not running")
+    try:
+        resp = _pipe_call(pipe_addr, auth_hex, {"op": "speak", "text": clean, "time_limit": float(time_limit)})
+    except (OSError, EOFError, AuthenticationError) as exc:
+        raise RuntimeError(f"Trident speech body is not running: {exc}") from exc
+    if not resp["ok"]:
+        raise RuntimeError(resp["error"])
+
+
+def run_standalone(texts, time_limit):
+    print("[cli] starting standalone persistent body", flush=True)
+    body = PersistentBody()
+    try:
+        for item in texts:
+            body.say(item, time_limit=time_limit)
+        body.wait_until_closed()
+    finally:
+        body.close()
 
 
 if __name__ == "__main__":
     _need_venv()
     args = parse_args()
-    speak(load_text(args), time_limit=args.time_limit)
+    if args.serve_body:
+        run_body_server()
+    else:
+        texts = load_texts(args)
+        if os.environ.get("TRIDENT_BODY_PIPE"):
+            print("[cli] using running body pipe", flush=True)
+            for item in texts:
+                speak(item, time_limit=args.time_limit)
+        else:
+            run_standalone(texts, args.time_limit)
