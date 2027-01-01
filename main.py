@@ -162,15 +162,22 @@ def _openrouter_key():
         raw = path.read_text(encoding='utf-8-sig')
     except OSError:
         raise RuntimeError('OpenRouter key file missing or unreadable.') from None
+    named, bare = False, []
     for line in raw.splitlines():
         clean = line.strip()
-        if not clean or clean.startswith('#') or '=' not in clean: continue
-        name, value = clean.split('=', 1)
-        if name.strip() != 'OPENROUTER_API_KEY': continue
-        val = value.strip()
+        if not clean or clean.startswith('#'): continue
+        if '=' in clean:
+            named = True
+            name, value = clean.split('=', 1)
+            if name.strip() != 'OPENROUTER_API_KEY': continue
+            val = value.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"): val = val[1:-1].strip()
+            if val: return val
+            raise RuntimeError('OPENROUTER_API_KEY is empty in .env.')
+        val = clean
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"): val = val[1:-1].strip()
-        if val: return val
-        raise RuntimeError('OPENROUTER_API_KEY is empty in .env.')
+        if val: bare.append(val)
+    if not named and len(bare) == 1: return bare[0]
     raise RuntimeError('OPENROUTER_API_KEY not found in .env.')
 def fast(prompt, images=(), max_tokens=400):
     """Ask GPT-6 Luna on OpenRouter, never Cursor. Cheap, fast, stateless, reasoning off. Trident decides when it helps. prompt is text. images may be empty, one image() dict, path or region, or a list of those. Returns {text, model, usage}."""
