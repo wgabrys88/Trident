@@ -17,7 +17,8 @@ def _need_venv():
 
 if __name__ == '__main__': _need_venv()
 
-from PIL import Image, ImageGrab
+from PIL import Image, ImageDraw, ImageFont, ImageGrab
+from PIL.PngImagePlugin import PngInfo
 
 try:
     from helpers import speak, _stop_body_pipe
@@ -28,6 +29,9 @@ except Exception:
 BODY = Path(__file__).resolve()
 ROOT = BODY.parent
 JEV = 'typesafe/jev-1.14'
+FACE_WINDOW_TITLE = 'nvidia-live-speech'
+FACE_DEFAULT = (80, 80)
+MEMORY_STRIP_H = 78
 BUTTONS = dict(left=0x02, right=0x08, middle=0x20)
 KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
             pageup=0x21, pagedown=0x22, left=0x25, up=0x26, right=0x27, down=0x28, **{f'f{number}': 0x6F + number for number in range(1, 13)})
@@ -61,6 +65,63 @@ def _part(sheet):
     return dict(type='image_url', image_url=dict(url='data:image/png;base64,' + base64.b64encode(data.getvalue()).decode()))
 def _attach(path):
     return [dict(type='text', text=path), dict(type='image', mimeType=mimetypes.guess_type(path)[0], data=base64.b64encode(Path(path).read_bytes()).decode())]
+def _parse_face_pos(text):
+    if not text: return None
+    parts = [part.strip() for part in str(text).split(',')]
+    if len(parts) != 2: return None
+    try: return int(parts[0]), int(parts[1])
+    except ValueError: return None
+def _clamp_face_pos(pos):
+    x, y = int(pos[0]), int(pos[1])
+    try:
+        left, top, width, height = screen()
+        if width > 0 and height > 0:
+            x = max(left, min(left + width - 120, x))
+            y = max(top, min(top + height - 120, y))
+    except Exception:
+        pass
+    return x, y
+def _load_face_pos(work):
+    path = Path(work) / 'memory.png'
+    if not path.is_file(): return None
+    try:
+        with Image.open(path) as picture:
+            return _parse_face_pos((picture.info or {}).get('trident_face'))
+    except Exception:
+        return None
+def _current_face_pos():
+    for win in windows(FACE_WINDOW_TITLE):
+        if not win.get('minimized'):
+            return int(win['left']), int(win['top'])
+    return None
+def _stamp_memory(work, pos):
+    """Python owns the bottom strip of memory.png: the handoff line and the last face window position. Trident must not draw over that strip."""
+    path = Path(work) / 'memory.png'
+    x, y = _clamp_face_pos(pos)
+    if path.is_file():
+        with Image.open(path) as opened:
+            picture = opened.convert('RGB')
+    else:
+        picture = Image.new('RGB', (1400, 900), (16, 16, 16))
+    width, height = picture.size
+    strip = MEMORY_STRIP_H if height > MEMORY_STRIP_H + 40 else max(24, height // 5)
+    top = height - strip
+    draw = ImageDraw.Draw(picture)
+    draw.rectangle((0, top, width, height), fill=(12, 12, 12))
+    text = ('This image is the handoff. Always read and update it. No other text files.\n'
+            'Do not draw on this strip. Last face window position: %d, %d' % (x, y))
+    try: font = ImageFont.truetype('arial.ttf', 18)
+    except Exception: font = ImageFont.load_default()
+    draw.multiline_text((12, top + 10), text, fill=(235, 235, 235), font=font, spacing=4)
+    info = PngInfo()
+    info.add_text('trident_face', '%d,%d' % (x, y))
+    info.add_text('trident_handoff', '1')
+    if path.is_file():
+        with Image.open(path) as current:
+            same = current.size == picture.size and current.convert('RGB').tobytes() == picture.tobytes() and (current.info or {}).get('trident_face') == '%d,%d' % (x, y)
+        if same: return x, y
+    picture.save(path, 'PNG', pnginfo=info)
+    return x, y
 def _lay(value, depth=0):
     if isinstance(value, dict): return '\n'.join(' ' * depth + f'{key}:' + ('\n' + _lay(item, depth + 1) if isinstance(item, (dict, list)) or '\n' in str(item) else f' {item}') for key, item in value.items())
     if isinstance(value, list): return '\n'.join(_lay(item, depth) for item in value)
@@ -292,8 +353,9 @@ class Journal:
 
 class Life:
     """The heartbeat: starts Cursor's agent, gives a turn for every wake still asked for, and stops when rebirth(seconds) is set or when no mind is working and none is queued."""
-    def __init__(self, work, words, model):
+    def __init__(self, work, words, model, face_pos=None):
         self.work, self.words, self.model, self.life = work, words, model, time.strftime('%Y%m%d_%H%M%S_') + str(os.getpid())
+        self.face_pos = _clamp_face_pos(face_pos or _load_face_pos(work) or FACE_DEFAULT)
         self.folder = work / 'evidence' / self.life
         self.folder.mkdir(parents=True)
         self.journal, self.wakes = Journal(work / f'life_{self.life}.md'), self.folder / 'wakes.jsonl'
@@ -310,7 +372,7 @@ class Life:
         self.body_auth = secrets.token_hex(32)
         os.environ['TRIDENT_BODY_PIPE'] = self.body_pipe
         os.environ['TRIDENT_BODY_AUTH'] = self.body_auth
-        cmd = [sys.executable, '-B', '-u', str(ROOT / 'helpers.py'), '--serve-body']
+        cmd = [sys.executable, '-B', '-u', str(ROOT / 'helpers.py'), '--serve-body', '--window-x', str(self.face_pos[0]), '--window-y', str(self.face_pos[1])]
         env = dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1')
         self.body = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=None, creationflags=0x08000000)
         ready = False
@@ -357,6 +419,9 @@ class Life:
         self.agent = None
         print('Starting Trident.', flush=True)
         self._start_body()
+        self.face_pos = _clamp_face_pos(_current_face_pos() or self.face_pos)
+        try: self.face_pos = _stamp_memory(self.work, self.face_pos)
+        except Exception as exc: print(f'[memory] stamp failed: {exc}', flush=True)
         self.agent = subprocess.Popen(['powershell.exe', '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(Path(os.environ['LOCALAPPDATA']) / 'cursor-agent/agent.ps1'), '--trust', '--workspace', str(self.work), 'acp'],
                                       cwd=self.work, env=dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1', CURSOR_CONFIG_DIR=str(config), CURSOR_DATA_DIR=str(self.work / 'agent/data')),
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
@@ -384,12 +449,19 @@ class Life:
         finally:
             if self.agent is not None:
                 subprocess.run(['taskkill', '/PID', str(self.agent.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
+            self.face_pos = _clamp_face_pos(_current_face_pos() or self.face_pos)
+            try:
+                self.face_pos = _stamp_memory(self.work, self.face_pos)
+                memory = self.work / 'memory.png'
+                if memory.is_file():
+                    shutil.copy2(memory, self.work / f'memory_{self.life}.png')
+            except Exception as exc: print(f'[memory] archive failed: {exc}', flush=True)
             self._stop_body()
             again = self.pulse.ending(sys.exc_info()[1] is not None)
             self.journal.say('body', 'rest', json.dumps(dict(ended=now(), seconds=round(time.time() - born), minds=self.sessions, body_changed=BODY.read_bytes() != before, error=sys.exc_info()[1] and repr(sys.exc_info()[1]), rebirth=again), ensure_ascii=False))
             if again is not None:
                 time.sleep(again)
-                cmd = [sys.executable, '-B', '-u', '-X', 'utf8', str(BODY), '--model', self.model, '--work', str(self.work)]
+                cmd = [sys.executable, '-B', '-u', '-X', 'utf8', str(BODY), '--model', self.model, '--work', str(self.work), '--face-pos', '%d,%d' % self.face_pos]
                 subprocess.Popen(cmd, creationflags=0x10)
     def listen(self, pipe):
         for line in pipe: self.inbox.put((pipe, line))
@@ -429,6 +501,9 @@ class Life:
             asked = self.pulse.take_for(name)
     def waking(self, name, asked):
         views, images, memory, new = [], [], self.work / 'memory.png', name not in self.shown
+        try:
+            self.face_pos = _stamp_memory(self.work, _current_face_pos() or self.face_pos)
+        except Exception as exc: print(f'[memory] stamp failed: {exc}', flush=True)
         for item in asked.get('see') or ():
             try:
                 if isinstance(item, str) and item != 'screen': view = dict(image=str(self.work / item))
@@ -483,12 +558,16 @@ class Life:
 
 def main():
     parser = argparse.ArgumentParser(description='Start one life of Trident.')
-    parser.add_argument('--sentence', default='', help='words from the owner, if any; the organism hears them once')
+    parser.add_argument('--sentence', default='', help='opening words from the owner, if any; the organism hears them once')
     parser.add_argument('--model', default='grok-4.7-medium-fast', help='family-effort or family-effort-fast')
     parser.add_argument('--work', default=str(ROOT), help='the workspace; a copy lives in its own')
+    parser.add_argument('--face-pos', default='', help='face window position as X,Y; default 80,80 or the last position stored in memory.png')
     chosen = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     work = Path(chosen.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    Life(work, chosen.sentence.strip(), chosen.model).live()
+    face_pos = _parse_face_pos(chosen.face_pos) if chosen.face_pos else None
+    if chosen.face_pos and face_pos is None:
+        raise SystemExit('--face-pos must be X,Y integers, for example 80,80')
+    Life(work, chosen.sentence.strip(), chosen.model, face_pos=face_pos).live()
 if __name__ == '__main__': main()
