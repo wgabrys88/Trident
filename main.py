@@ -29,6 +29,7 @@ BODY = Path(__file__).resolve()
 ROOT = BODY.parent
 JEV = 'typesafe/jev-1.14'
 LUNA = 'openai/gpt-6-luna'
+FACE_WINDOW_TITLE = 'nvidia-live-speech'
 BUTTONS = dict(left=0x02, right=0x08, middle=0x20)
 KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
             pageup=0x21, pagedown=0x22, left=0x25, up=0x26, right=0x27, down=0x28, **{f'f{number}': 0x6F + number for number in range(1, 13)})
@@ -63,6 +64,41 @@ def _part(sheet):
     return dict(type='image_url', image_url=dict(url='data:image/png;base64,' + base64.b64encode(data.getvalue()).decode()))
 def _attach(path):
     return [dict(type='text', text=path), dict(type='image', mimeType=mimetypes.guess_type(path)[0], data=base64.b64encode(Path(path).read_bytes()).decode())]
+def _parse_pos(text):
+    if not text: return None
+    parts = [p.strip() for p in str(text).split(',')]
+    if len(parts) != 2: return None
+    try: return int(parts[0]), int(parts[1])
+    except ValueError: return None
+def _clamp_pos(pos):
+    x, y = int(pos[0]), int(pos[1])
+    try:
+        sl, st, sw, sh = screen()
+        if sw > 0 and sh > 0:
+            x = max(sl, min(sl + sw - 120, x))
+            y = max(st, min(st + sh - 120, y))
+    except Exception:
+        pass
+    return x, y
+def _load_face_pos(work):
+    state = Path(work) / 'evidence' / 'face_pos.json'
+    if not state.is_file(): return None
+    try:
+        data = json.loads(state.read_text(encoding='utf-8'))
+        return int(data['x']), int(data['y'])
+    except Exception:
+        return None
+def _save_face_pos(work, pos, life_id):
+    state = Path(work) / 'evidence' / 'face_pos.json'
+    state.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state.with_suffix('.tmp')
+    tmp.write_text(json.dumps(dict(x=int(pos[0]), y=int(pos[1]), life=str(life_id), updated=now()), ensure_ascii=False), encoding='utf-8')
+    os.replace(tmp, state)
+def _current_face_pos():
+    for win in windows(FACE_WINDOW_TITLE):
+        if not win.get('minimized'):
+            return int(win['left']), int(win['top'])
+    return None
 def _lay(value, depth=0):
     if isinstance(value, dict): return '\n'.join(' ' * depth + f'{key}:' + ('\n' + _lay(item, depth + 1) if isinstance(item, (dict, list)) or '\n' in str(item) else f' {item}') for key, item in value.items())
     if isinstance(value, list): return '\n'.join(_lay(item, depth) for item in value)
@@ -280,7 +316,7 @@ WAKE = """You are waking. This text comes from your body, {body}; the owner did 
 You are Trident, an organism living on this Windows computer. Nothing here is an order. What you do, whether you do anything, how many minds you are, when you rest and whether you live again are yours to decide. Your body is a small Python file you can rewrite; the next life runs what you leave.
 Sight: the images attached to a turn are what you see. Each view in the state below names its file and, for the screen, its left, top, width and height in screen pixels; an image may reach you smaller than its file. To see while you work, ask Jev (decide, locate), or ask for a turn with wake() and name what you want to see.
 Brains: you have three brains. You are the main mind. Your fast brain is fast() (GPT-6 Luna via OpenRouter, never Cursor): cheap, stateless, no reasoning, answers almost instantly on text or pictures; use it whenever the situation calls for speed. Jev is your typed-judgment brain, reached with decide() and locate(): it answers typed questions and bounding boxes in about a tenth of a second for a few hundredths of a cent.
-Memory: {work}\\memory.png is one image, yours to draw on, shown to every new mind and again when it changes. You will read it as a picture. A life can end at any moment without warning; then only memory.png, your files and your body remain.
+Memory: {work}\\memory.png is one image, yours to draw on, shown to every new mind and again when it changes. You will read it as a picture. Each life's final memory.png is archived on disk as memory_<life>.png alongside your journal without editing memory.png. A life can end at any moment without warning; then only memory.png, your files and your body remain.
 Turns: a turn comes only when someone asks with wake(); one you ask for yourself begins when your reply ends this turn. Your reply is plain words for the journal. When no mind is working and none is asked for, this life ends; that is rest. After rest nothing of you runs until someone launches you, unless you asked for rebirth(): then your body starts your next life by itself.
 Body: a Python file that begins with "import sys; sys.path.insert(0, r'{root}'); import {module} as body" can call what is listed here; run it with {python}. Every position is in screen pixels. A function with a docstring that you add to the body appears in this list in the next life.
 {helpers}
@@ -338,10 +374,11 @@ class Journal:
 
 class Life:
     """The heartbeat: starts Cursor's agent, gives a turn for every wake still asked for, and stops when rebirth(seconds) is set or when no mind is working and none is queued."""
-    def __init__(self, work, words, model):
+    def __init__(self, work, words, model, face_pos=None):
         if 'luna' in str(model).lower():
             raise ValueError('Luna must be called via OpenRouter fast(), never through Cursor --model.')
         self.work, self.words, self.model, self.life = work, words, model, time.strftime('%Y%m%d_%H%M%S_') + str(os.getpid())
+        self.face_pos = _clamp_pos(face_pos or _load_face_pos(work) or (80, 80))
         self.folder = work / 'evidence' / self.life
         self.folder.mkdir(parents=True)
         self.journal, self.wakes = Journal(work / f'life_{self.life}.md'), self.folder / 'wakes.jsonl'
@@ -358,7 +395,7 @@ class Life:
         self.body_auth = secrets.token_hex(32)
         os.environ['TRIDENT_BODY_PIPE'] = self.body_pipe
         os.environ['TRIDENT_BODY_AUTH'] = self.body_auth
-        cmd = [sys.executable, '-B', '-u', str(ROOT / 'helpers.py'), '--serve-body']
+        cmd = [sys.executable, '-B', '-u', str(ROOT / 'helpers.py'), '--serve-body', '--window-x', str(self.face_pos[0]), '--window-y', str(self.face_pos[1])]
         env = dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1')
         self.body = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=None, creationflags=0x08000000)
         ready = False
@@ -432,12 +469,22 @@ class Life:
         finally:
             if self.agent is not None:
                 subprocess.run(['taskkill', '/PID', str(self.agent.pid), '/T', '/F'], capture_output=True, creationflags=0x08000000)
+            final_pos = _current_face_pos() or self.face_pos
+            self.face_pos = _clamp_pos(final_pos)
+            try: _save_face_pos(self.work, self.face_pos, self.life)
+            except Exception as exc: print(f'[face] save position failed: {exc}', flush=True)
+            memory = self.work / 'memory.png'
+            if memory.is_file():
+                try:
+                    shutil.copy2(memory, self.folder / f'memory_final_{time.strftime("%H%M%S")}.png')
+                    shutil.copy2(memory, self.work / f'memory_{self.life}.png')
+                except Exception as exc: print(f'[memory] archive failed: {exc}', flush=True)
             self._stop_body()
             again = self.pulse.ending(sys.exc_info()[1] is not None)
             self.journal.say('body', 'rest', json.dumps(dict(ended=now(), seconds=round(time.time() - born), minds=self.sessions, body_changed=BODY.read_bytes() != before, error=sys.exc_info()[1] and repr(sys.exc_info()[1]), rebirth=again), ensure_ascii=False))
             if again is not None:
                 time.sleep(again)
-                cmd = [sys.executable, '-B', '-u', '-X', 'utf8', str(BODY), '--model', self.model, '--work', str(self.work)]
+                cmd = [sys.executable, '-B', '-u', '-X', 'utf8', str(BODY), '--model', self.model, '--work', str(self.work), f'--face-pos={self.face_pos[0]},{self.face_pos[1]}']
                 subprocess.Popen(cmd, creationflags=0x10)
     def listen(self, pipe):
         for line in pipe: self.inbox.put((pipe, line))
@@ -500,7 +547,7 @@ class Life:
         return [dict(type='text', text=full)] + images
     def welcome(self):
         helpers = '\n'.join(f'  {name}{inspect.signature(thing)}: {inspect.getdoc(thing)}' for name, thing in globals().items() if inspect.isfunction(thing) and thing.__module__ in (__name__, 'helpers') and thing.__doc__ and not name.startswith('_'))
-        left = sorted((path for path in self.work.iterdir() if path.is_file() and path != self.journal.path), key=lambda path: path.stat().st_mtime)[-12:]
+        left = sorted((path for path in self.work.iterdir() if path.is_file() and path != self.journal.path and not (path.name.startswith('memory_') and path.suffix == '.png')), key=lambda path: path.stat().st_mtime)[-12:]
         return WAKE.format(body=BODY, root=ROOT, module=BODY.stem, python=sys.executable, work=self.work, journal=self.journal.path, folder=self.folder, wakes=self.wakes, helpers=helpers, left=', '.join(path.name for path in left))
     def hear(self, message):
         if 'method' not in message:
@@ -534,9 +581,13 @@ def main():
     parser.add_argument('--sentence', default='', help='words from the owner, if any; the organism hears them once')
     parser.add_argument('--model', default='grok-4.7-medium-fast', help='family-effort or family-effort-fast')
     parser.add_argument('--work', default=str(ROOT), help='the workspace; a copy lives in its own')
+    parser.add_argument('--face-pos', default=None, help='initial face window position as X,Y (overrides saved evidence/face_pos.json)')
     chosen = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     work = Path(chosen.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    Life(work, chosen.sentence.strip(), chosen.model).live()
+    face_pos = _parse_pos(chosen.face_pos)
+    if chosen.face_pos and face_pos is None:
+        raise SystemExit('--face-pos must be X,Y integers, for example 1288,508')
+    Life(work, chosen.sentence.strip(), chosen.model, face_pos=face_pos).live()
 if __name__ == '__main__': main()
