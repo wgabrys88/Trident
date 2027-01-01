@@ -388,8 +388,10 @@ class Life:
         self.asked, self.working, self.sessions, self.names, self.shown, self.tools = {}, set(), {}, {}, {}, {}
         self.pulse = Pulse()
         self.body, self.body_pipe, self.body_auth = None, None, None
+        self.body_ready = threading.Event()
     def _start_body(self):
         if speak is None:
+            self.body_ready.set()
             return
         self.body_pipe = rf'\\.\pipe\trident_body_{self.life}'
         self.body_auth = secrets.token_hex(32)
@@ -398,24 +400,27 @@ class Life:
         cmd = [sys.executable, '-B', '-u', str(ROOT / 'helpers.py'), '--serve-body', '--window-x', str(self.face_pos[0]), '--window-y', str(self.face_pos[1])]
         env = dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1')
         self.body = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=None, creationflags=0x08000000)
+        threading.Thread(target=self._watch_body_stdout, args=(self.body, self.body.stdout), daemon=True).start()
+    def _watch_body_stdout(self, proc, stdout):
         ready = False
-        for raw in self.body.stdout:
-            line = raw.decode('utf-8', 'replace').rstrip()
-            if line == 'BODY_READY':
-                ready = True
-                break
-            if line:
-                print(line, flush=True)
-        if not ready:
-            rc = self.body.poll()
-            print(f'Trident speech body failed to start (exit {rc})', flush=True)
-            return
-        threading.Thread(target=self._forward_body_stdout, args=(self.body.stdout,), daemon=True).start()
-    def _forward_body_stdout(self, stdout):
-        for raw in stdout:
-            line = raw.decode('utf-8', 'replace').rstrip()
-            if line:
-                print(line, flush=True)
+        try:
+            for raw in stdout:
+                line = raw.decode('utf-8', 'replace').rstrip()
+                if not ready and line == 'BODY_READY':
+                    ready = True
+                    self.body_ready.set()
+                    continue
+                if line:
+                    print(line, flush=True)
+        finally:
+            if not ready:
+                rc = proc.poll()
+                print(f'Trident speech body failed to start (exit {rc})', flush=True)
+            self.body_ready.set()
+    def _wait_body_ready(self, timeout=120):
+        if not self.body_ready.is_set():
+            if not self.body_ready.wait(timeout=timeout):
+                print(f'Trident speech body did not report ready within {timeout} s; continuing.', flush=True)
     def _stop_body(self):
         body = self.body
         self.body = None
@@ -523,6 +528,7 @@ class Life:
             self.journal.say(name, 'turn', f"{ended['stopReason']} after {round(time.time() - began)} s")
             asked = self.pulse.take_for(name)
     def waking(self, name, asked):
+        self._wait_body_ready()
         views, images, memory, new = [], [], self.work / 'memory.png', name not in self.shown
         for item in asked.get('see') or ():
             try:
@@ -581,15 +587,19 @@ class Life:
 def main():
     parser = argparse.ArgumentParser(description='Start one life of Trident.')
     parser.add_argument('--sentence', default='', help='words from the owner, if any; the organism hears them once')
+    parser.add_argument('--sentence-file', default=None, help='UTF-8 file with opening words from the owner (avoids shell quoting issues)')
     parser.add_argument('--model', default='grok-4.7-medium-fast', help='family-effort or family-effort-fast')
     parser.add_argument('--work', default=str(ROOT), help='the workspace; a copy lives in its own')
     parser.add_argument('--face-pos', default=None, help='initial face window position as X,Y (overrides saved evidence/face_pos.json)')
     chosen = parser.parse_args()
+    if chosen.sentence and chosen.sentence_file:
+        raise SystemExit('Use either --sentence or --sentence-file, not both.')
+    words = Path(chosen.sentence_file).read_text(encoding='utf-8-sig').strip() if chosen.sentence_file else chosen.sentence.strip()
     sys.stdout.reconfigure(encoding='utf-8')
     work = Path(chosen.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     face_pos = _parse_pos(chosen.face_pos)
     if chosen.face_pos and face_pos is None:
         raise SystemExit('--face-pos must be X,Y integers, for example 1288,508')
-    Life(work, chosen.sentence.strip(), chosen.model, face_pos=face_pos).live()
+    Life(work, words, chosen.model, face_pos=face_pos).live()
 if __name__ == '__main__': main()
