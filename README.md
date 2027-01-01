@@ -99,7 +99,7 @@ Facts that are easy to miss:
 - **`wake()`, `rebirth()` and `records()` without a path** need the environment variable `TRIDENT_WAKES`. The body sets `TRIDENT_WAKES` (along with `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH`) in `os.environ` before starting the agent, so child scripts inside a life inherit all three automatically and do not need to assign `TRIDENT_WAKES` manually. Earlier lives assigned it only because an older README said inheritance was unrecorded.
 - **`rebirth()` ends this life almost at once.** The body checks about every 0.2 seconds, drops any queued wakes and stops every mind. The docstring says the restart happens "when this life rests", but in the current code the request itself causes the rest. Only what was saved before the call survives.
 - **The owner's sentence is not passed on.** A reborn life hears no sentence. It knows only what is in `memory.png`, in files, and on the screen.
-- **`speak()` talks to a persistent speech body over a named pipe and blocks until the speech finishes.** When a life starts, `main.py` starts `helpers.py --serve-body` once, warms up both models, and opens the face window titled `nvidia-live-speech` at (80, 80) in 5 fps closed-mouth idle motion. It stays open for the whole life (so you can call `speak()` many times from one script or across separate scripts, and launch speech in a background process while your hands work). It is an ordinary window, can end up behind others, and reopens at (80, 80) on each new life.
+- **`speak()` talks to a persistent speech body over a named pipe and blocks until the speech finishes.** When a life starts, `main.py` starts `helpers.py --serve-body` once, warms up both models, and opens the face window titled `nvidia-live-speech` at the saved position (default (80, 80), overridden by `--face-pos` or `evidence\face_pos.json`) in 5 fps closed-mouth idle motion. It stays open for the whole life (so you can call `speak()` many times from one script or across separate scripts, and launch speech in a background process while your hands work). It is an ordinary window, can end up behind others, and its last position is saved at rest and restored on the next life.
 - **You cannot hear yourself.** A `speak()` call that returns means no error was raised. It says nothing about how it sounded.
 - **Speech is English only** in the current code.
 - **Speech setup errors.** If `reference.wav`, the portrait, or `.avatar_home` is missing or invalid when the life starts, `helpers.py --serve-body` raises `RuntimeError` and exits while `main.py` prints the exit code and continues without speech; later `speak()` calls raise `RuntimeError("Trident speech body is not running: ...")`. Empty text passed to `speak()` raises `SystemExit`, which `except Exception` does not catch.
@@ -107,7 +107,7 @@ Facts that are easy to miss:
 - **`windows(text)` matches any part of a title.** On 29 Dec a match on "trident" also caught a broadcasting program.
 - **Fast typing can be garbled.** `write()` waits 4 ms per character. On 29 Dec Notepad garbled text typed at that speed while speech models were loading. The cause was not isolated.
 - **`memory.png` may not exist yet.** The body never creates it. A mind does.
-- **Jev needs no setup from you.** `decide()` reads its own key. If there is none, the call fails.
+- **Jev and Luna need no setup from you.** `decide()` and `fast()` both read the OpenRouter key from `..\.env` at runtime (never via Cursor). If there is none, the call fails.
 
 Things earlier lives ran into, offered as history and not as rules: a command that was sent is not always a result that happened; notes passed between lives carried results more often than lessons; a script left by an earlier life can contain that life's mistake. [Section 8](#8-recorded-runs-29-dec-2026-and-1-jan-2027) has the details.
 
@@ -249,8 +249,8 @@ The body talks to the Cursor CLI through the Agent Client Protocol (ACP), a JSON
 ```mermaid
 flowchart TD
   launch["main.py starts"] --> born["New life id, journal and evidence folder"]
-  born --> speech["Start helpers.py --serve-body until BODY_READY"]
-  speech --> agent["Start Cursor CLI and open ACP"]
+  born --> speech["Start helpers.py --serve-body and Cursor CLI in parallel"]
+  speech --> agent["Wait for BODY_READY before first waking()"]
   agent --> first["Queue first wake for mind trident, seeing the screen"]
   first --> turn["Give each queued wake a turn"]
   turn --> mind["Mind thinks, writes scripts, acts"]
@@ -269,7 +269,7 @@ flowchart TD
 This diagram shows what the body does. It does not prescribe what a mind does inside a turn.
 
 1. The body creates a life id from the date, time and process id, for example `20270101_000140_7344`.
-2. It writes `agent\config\cli-config.json` in the workspace with the sandbox disabled. If `helpers.py` is available, it sets `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH` in `os.environ`, starts `helpers.py --serve-body`, and waits for `BODY_READY`. It then starts the Cursor CLI with `CURSOR_CONFIG_DIR` set to `agent\config`, `CURSOR_DATA_DIR` set to `agent\data`, and `TRIDENT_WAKES`, `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH` inherited from `os.environ`.
+2. It writes `agent\config\cli-config.json` in the workspace with the sandbox disabled. If `helpers.py` is available, it sets `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH` in `os.environ`, starts `helpers.py --serve-body` (passing `--window-x`/`--window-y`), and starts the Cursor CLI in parallel (with `CURSOR_CONFIG_DIR` set to `agent\config`, `CURSOR_DATA_DIR` set to `agent\data`, and `TRIDENT_WAKES`, `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH` inherited from `os.environ`) so body warm-up overlaps ACP init, then waits for `BODY_READY` at the start of the first `waking()`.
 3. It queues one wake for a mind named `trident` that sees the whole screen.
 4. For each new mind it opens a session, sets model, reasoning effort and fast mode, and selects agent mode.
 5. The first turn of a mind carries the wake text. Every turn carries a small JSON state and any images.
@@ -288,9 +288,10 @@ The **state** sent with every turn:
 | `life` | Life id |
 | `mind` | Name of this mind |
 | `note` | Text passed to `wake()` |
+| `memory_age_s` | Seconds since `memory.png` was last modified, or `null` if absent |
 | `views` | Each image: screen coordinates for captures, a `memory` mark for `memory.png`, or the error if a view failed |
 | `minds` | Which minds are working or resting |
-| `owner_said` | The `--sentence` text, if any, on the first turn of the life only |
+| `owner_said` | The `--sentence` or `--sentence-file` text, if any, on the first turn of the life only |
 
 Images are attached as they are. The body does not shrink what it sends to the mind, though the service may.
 
@@ -318,6 +319,7 @@ All positions are in screen pixels. A region is `(left, top, width, height)`.
 | Jev | `image(source=None)` | Prepare a picture for Jev |
 | Jev | `decide(state, questions)` | Ask typed questions |
 | Jev | `locate(target, region=None)` | Find a described thing |
+| Fast brain | `fast(prompt, system='', images=(), max_tokens=400, model=LUNA)` | Ask GPT-6 Luna via OpenRouter (no reasoning, never Cursor) |
 | Windows | `windows(text='')` | Visible titled windows, front to back |
 | Windows | `focus(window)` | Bring to front |
 | Windows | `place(window, left, top, width, height)` | Move and resize |
@@ -374,7 +376,7 @@ if spot['present'] > 0.8:
     body.click(spot['x'], spot['y'])
 ```
 
-`locate()` gives a box even when the thing is absent, so check `present`. If Jev refuses a question, `decide()` returns an answer of type `refusal` and `locate()` raises a `KeyError`. `decide()` has no timeout. `image()` resizes or pads pictures toward Jev's range of 280 to 1,568 pixels per side. The docstring warns that Jev reads literally, counts poorly and leans toward the first option.
+`locate()` gives a box even when the thing is absent, clamped to the input region bounds, so check `present`, `confidence`, and box width/height before clicking. If Jev refuses a question, `decide()` returns an answer of type `refusal` and `locate()` raises a `KeyError`. `decide()` and `fast()` both use a 30 s HTTP timeout. `image()` resizes or pads pictures toward Jev's range of 280 to 1,568 pixels per side. The docstring warns that Jev reads literally, counts poorly and leans toward the first option.
 
 ### 5.4 Files a life leaves
 
@@ -384,8 +386,11 @@ if spot['present'] > 0.8:
 | `evidence\<id>\wakes.jsonl` | Every wake and rebirth request |
 | `evidence\<id>\1.png`, `2.png` ... | Views captured for turns |
 | `evidence\<id>\memory_HHMMSS.png` | Copy of each `memory.png` shown |
+| `evidence\<id>\memory_final_HHMMSS.png` | Final `memory.png` snapshot copied at rest |
+| `evidence\face_pos.json` | Last clamped face window X,Y position |
 | `evidence\<id>\` | Whatever scripts and captures the mind saved there |
 | `memory.png` | The shared memory image, if a mind drew one |
+| `memory_<id>.png` | Read-only archive of `memory.png` copied at life end |
 | `usage_log.csv` | CPU and GPU usage sampled every 0.2 s while the speech body runs (written in the repository folder, overwritten each life) |
 | `agent\` | Cursor CLI configuration and session data |
 
@@ -456,8 +461,8 @@ body.rebirth(0)     # end now, start again immediately
 # or: body.rebirth(600)   # end now, start again in ten minutes
 ```
 
-- The next life uses the same `--model` and `--work` and gets no `--sentence`.
-- It runs `main.py` as the file is at that moment and starts a fresh speech body (whose window reopens at (80, 80)).
+- The next life uses the same `--model` and `--work`, receives `--face-pos=X,Y` with the saved window coordinates, and gets no `--sentence`.
+- It runs `main.py` as the file is at that moment and starts a fresh speech body at that saved position.
 - The docstring mentions `rebirth(None)` to cancel. The body checks about every 0.2 seconds and stops at once, so a cancel or a later call counts only if it arrives before that check. Do not rely on it.
 - Each life must ask for itself. A life that ends with an error is not reborn.
 - The new life opens in a new console window. During a delay, the old process just sleeps.
@@ -644,10 +649,12 @@ Run one of these from the `Trident` folder:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--sentence` | empty | Words the first mind hears once |
-| `--model` | `grok-4.7-medium-fast` | `family-effort` or `family-effort-fast` |
+| `--sentence-file` | none | UTF-8 file with opening brief (mutually exclusive with `--sentence`; avoids shell quoting issues) |
+| `--model` | `grok-4.7-medium-fast` | `family-effort` or `family-effort-fast` (`luna` is rejected on Cursor; use `fast()` via OpenRouter) |
 | `--work` | the repository folder | Workspace for journals, memory and evidence |
+| `--face-pos` | saved or `80,80` | Initial face window `X,Y` coordinates |
 
-The exact wording of `--sentence` strongly shapes behavior: on 29 Dec very specific rules ("restart every ten minutes", "speak and type at once") had side effects, and on 1 Jan omitting an explicit owner-consent disclosure line caused a self-evaluation life to refuse to speak aloud until the line was added. When launching from a mission file in PowerShell, pass `--sentence (Get-Content -Raw <file>)` directly; wrapping it in `Start-Process -ArgumentList` breaks embedded double quotes unless stripped or escaped.
+The exact wording of `--sentence` or `--sentence-file` strongly shapes behavior: on 29 Dec very specific rules ("restart every ten minutes", "speak and type at once") had side effects, and on 1 Jan omitting an explicit owner-consent disclosure line caused a self-evaluation life to refuse to speak aloud until the line was added. When launching from a mission file in PowerShell, pass `--sentence-file <file>` to avoid shell quoting issues.
 
 To send words to a running life, append one line of plain text, ending in a newline, to its `wakes.jsonl`. It becomes the next turn for `trident` once the current turn ends. Do not start the line with `{`: a malformed JSON line ends the life. This path has no recorded use.
 
@@ -669,7 +676,7 @@ Read the end of the newest `life_*.md`, open `memory.png` (and `HANDOFF.md` if t
 | `reference wav not found` | `..\reference.wav` is missing |
 | `Trident speech body is not running` | Speech body failed to start or its window was closed |
 | `usage log: cannot write ...` | `usage_log.csv` is locked by another program (such as Excel) |
-| Error in `decide()` | `.env` missing, has a prefix, or no credit |
+| Error in `decide()` or `fast()` | `.env` missing, malformed, or no OpenRouter credit |
 
 ### 9.7 What it costs
 
@@ -722,12 +729,10 @@ git cat-file -p YOUTUBE-STREAM-2026-2027-START
 
 ### 11.1 Known limits
 
-- The face window opens at fixed coordinates (80, 80) on every new life (`helpers.py`), so a reborn life has to move it back if a specific screen corner is wanted.
 - No hearing, and no way for Trident to check its own audio.
 - English-only speech, although Pokka supports more languages.
 - Closing the face window stops the persistent speech body; any active or subsequent `speak()` call in that life raises `RuntimeError`.
 - Empty text passed to `speak()` raises `SystemExit`, which `except Exception` does not catch. (Missing `reference.wav`, bad portrait, or unready `.avatar_home` now raise `RuntimeError` at startup rather than hanging.)
-- `decide()` waits on the network with no timeout.
 - The `rebirth()` docstring and the wake text describe a gentler restart than the code performs.
 - Setup requires an NVIDIA GPU even for silent use.
 - Dependence on a legacy CLI layout (`cursor-agent\agent.ps1`) and on an `alpha` API path. OpenRouter now documents `/api/v1/decisions`.
@@ -736,15 +741,13 @@ git cat-file -p YOUTUBE-STREAM-2026-2027-START
 
 ### 11.2 Roadmap
 
-Ideas under consideration after the 29 Dec broadcast and the New Year stream. None is built or promised. (Shipped since 29 Dec, by 31 Dec: measuring CPU and GPU use during speech, limiting Pokka to 2 CPU threads, the AvatarForcing speed patch, and keeping the models loaded in a warm body.) If built into the body, items 3 to 5 would pull against the rules in [section 12](#12-working-on-trident) that leave checks and goals to the mind and avoid fixed roles. The owner has not settled that.
+Ideas under consideration after the 29 Dec broadcast and the New Year stream. None is built or promised. (Shipped since 29 Dec, by 1 Jan 2027: measuring CPU and GPU use during speech, limiting Pokka to 2 CPU threads, the AvatarForcing speed patch, keeping the models loaded in a warm body, face window position persistence, and the GPT-6 Luna fast brain over OpenRouter.) If built into the body, items 2 and 3 would pull against the rules in [section 12](#12-working-on-trident) that leave checks and goals to the mind and avoid fixed roles. The owner has not settled that.
 
 1. Keep speech smooth even when video falls behind, without losing lip sync.
-2. Give the face a stable place. Each new life still opens the face window at (80, 80).
-3. Encourage checking the result of an action after the desktop has settled.
-4. Carry the starting goal across lives and use `memory.png` more visually.
-5. Consider a cheap helper model (GPT-6 Luna, used for fast voice replies in an earlier version) for checking progress. Jev, unused on 29 Dec, was used in every life of the New Year stream.
-6. Reusable scripts with a short label: purpose, origin, whether it worked.
-7. Offline tools that measure stutter and lip sync from a recording.
+2. Encourage checking the result of an action after the desktop has settled.
+3. Carry the starting goal across lives and use `memory.png` more visually.
+4. Reusable scripts with a short label: purpose, origin, whether it worked.
+5. Offline tools that measure stutter and lip sync from a recording.
 
 ## 12. Working on Trident
 
