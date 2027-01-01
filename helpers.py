@@ -345,8 +345,6 @@ def parse_args():
         default=None,
         help="After the run, write shown window frames to this MP4 (default: disabled)",
     )
-    parser.add_argument("--window-x", type=int, default=80, help="Initial X position of the face window in screen pixels")
-    parser.add_argument("--window-y", type=int, default=80, help="Initial Y position of the face window in screen pixels")
     return parser.parse_args()
 
 
@@ -733,11 +731,9 @@ class PAINTSTRUCT(ctypes.Structure):
 
 
 class LiveScreen:
-    def __init__(self, width, height, shown_rgb=None, x=80, y=80):
+    def __init__(self, width, height, shown_rgb=None):
         self.width = int(width)
         self.height = int(height)
-        self.x = int(x)
-        self.y = int(y)
         self.shown_rgb = shown_rgb
         self.closed = False
         self.hwnd = None
@@ -771,8 +767,8 @@ class LiveScreen:
                 self.class_name,
                 "nvidia-live-speech",
                 style | WS_VISIBLE,
-                self.x,
-                self.y,
+                80,
+                80,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
                 None,
@@ -1099,12 +1095,10 @@ def write_shown_mp4(path, frames, width, height):
 
 
 class PersistentBody:
-    def __init__(self, on_fatal=_ignore_fatal, record_mp4=None, window_x=80, window_y=80):
+    def __init__(self, on_fatal=_ignore_fatal, record_mp4=None):
         if sys.version_info < (3, 12):
             raise RuntimeError("This runner needs Python 3.12 or newer for Pokka.")
         self.record_mp4 = record_mp4
-        self.window_x = int(window_x)
-        self.window_y = int(window_y)
         self.shown_rgb = [] if record_mp4 else None
         self.home = os.path.abspath(default_home_dir())
         if not is_home_ready(self.home):
@@ -1521,7 +1515,7 @@ class PersistentBody:
         retired = None
         try:
             pin_current_thread_to_physical_core(-1)
-            live = LiveScreen(self.width, self.height, self.shown_rgb, x=self.window_x, y=self.window_y)
+            live = LiveScreen(self.width, self.height, self.shown_rgb)
             self._paint_ready.set()
             frame_bytes = self.width * self.height * 3
             scratch = (ctypes.c_uint8 * frame_bytes)()
@@ -1854,7 +1848,7 @@ def _send_reply(conn, resp):
         conn.close()
 
 
-def run_body_server(record_mp4=None, window_x=80, window_y=80):
+def run_body_server(record_mp4=None):
     pipe_addr = os.environ["TRIDENT_BODY_PIPE"]
     auth_hex = os.environ["TRIDENT_BODY_AUTH"]
     if not pipe_addr or not auth_hex:
@@ -1866,7 +1860,7 @@ def run_body_server(record_mp4=None, window_x=80, window_y=80):
     def on_fatal(exc):
         req_queue.put((None, {"op": "fatal", "error": str(exc)}))
 
-    with PersistentBody(on_fatal=on_fatal, record_mp4=record_mp4, window_x=window_x, window_y=window_y) as body:
+    with PersistentBody(on_fatal=on_fatal, record_mp4=record_mp4) as body:
         listener = Listener(pipe_addr, family="AF_PIPE", authkey=bytes.fromhex(auth_hex))
 
         def accept_loop():
@@ -1961,9 +1955,9 @@ def speak(text, time_limit=TIME_LIMIT_S):
         raise RuntimeError(resp["error"])
 
 
-def run_standalone(texts, time_limit, record_mp4=None, window_x=80, window_y=80):
+def run_standalone(texts, time_limit, record_mp4=None):
     print("[cli] starting standalone persistent body", flush=True)
-    body = PersistentBody(record_mp4=record_mp4, window_x=window_x, window_y=window_y)
+    body = PersistentBody(record_mp4=record_mp4)
     try:
         for item in texts:
             body.say(item, time_limit=time_limit)
@@ -1976,7 +1970,7 @@ if __name__ == "__main__":
     _need_venv()
     args = parse_args()
     if args.serve_body:
-        run_body_server(args.record_mp4, window_x=args.window_x, window_y=args.window_y)
+        run_body_server(args.record_mp4)
     else:
         texts = load_texts(args)
         if os.environ.get("TRIDENT_BODY_PIPE"):
@@ -1984,4 +1978,4 @@ if __name__ == "__main__":
             for item in texts:
                 speak(item, time_limit=args.time_limit)
         else:
-            run_standalone(texts, args.time_limit, args.record_mp4, window_x=args.window_x, window_y=args.window_y)
+            run_standalone(texts, args.time_limit, args.record_mp4)
