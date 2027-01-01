@@ -29,6 +29,7 @@ except Exception:
 BODY = Path(__file__).resolve()
 ROOT = BODY.parent
 JEV = 'typesafe/jev-1.14'
+LUNA = 'openai/gpt-6-luna'
 FACE_WINDOW_TITLE = 'nvidia-live-speech'
 FACE_DEFAULT = (80, 80)
 MEMORY_STRIP_H = 78
@@ -155,6 +156,38 @@ def decide(state, questions):
     try:
         with urllib.request.urlopen(request) as reply: return json.load(reply)
     except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8')) from None
+def _openrouter_key():
+    path = ROOT.parent / '.env'
+    try:
+        raw = path.read_text(encoding='utf-8-sig')
+    except OSError:
+        raise RuntimeError('OpenRouter key file missing or unreadable.') from None
+    for line in raw.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith('#') or '=' not in clean: continue
+        name, value = clean.split('=', 1)
+        if name.strip() != 'OPENROUTER_API_KEY': continue
+        val = value.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"): val = val[1:-1].strip()
+        if val: return val
+        raise RuntimeError('OPENROUTER_API_KEY is empty in .env.')
+    raise RuntimeError('OPENROUTER_API_KEY not found in .env.')
+def fast(prompt, images=(), max_tokens=400):
+    """Ask GPT-6 Luna on OpenRouter, never Cursor. Cheap, fast, stateless, reasoning off. Trident decides when it helps. prompt is text. images may be empty, one image() dict, path or region, or a list of those. Returns {text, model, usage}."""
+    is_region = isinstance(images, (tuple, list)) and len(images) == 4 and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in images)
+    items = [images] if isinstance(images, (str, Path, dict)) or is_region else list(images or ())
+    content = ([dict(type='text', text=str(prompt))] + [item if isinstance(item, dict) else image(item) for item in items]) if items else str(prompt)
+    payload = dict(model=LUNA, reasoning=dict(effort='none'), max_tokens=int(max_tokens), messages=[dict(role='user', content=content)])
+    request = urllib.request.Request('https://openrouter.ai/api/v1/chat/completions', json.dumps(payload).encode('utf-8'),
+                                     {'Authorization': 'Bearer ' + _openrouter_key(), 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(request) as reply: data = json.load(reply)
+    except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
+    if not isinstance(data, dict) or data.get('error') or not data.get('choices'):
+        raise RuntimeError(json.dumps(data.get('error') if isinstance(data, dict) and data.get('error') else data, ensure_ascii=False))
+    raw = (data['choices'][0].get('message') or {}).get('content') or ''
+    if isinstance(raw, list): raw = ' '.join(part.get('text', '') for part in raw if isinstance(part, dict))
+    return dict(text=str(raw).strip(), model=data.get('model', LUNA), usage=data.get('usage') or {})
 def locate(target, region=None):
     """Ask Jev where a thing you describe is: on the screen, in a region of it (left, top, width, height), or in an image file. Returns {x, y, left, top, width, height, present, confidence, usage}; x, y is the middle of its box, in screen pixels, or in the image file's own pixels. It always gives a box, so present is its probability that the thing is there at all; usage is Jev's, with its cost in dollars."""
     sheet, scale, (left, top) = _look(region)
@@ -354,6 +387,8 @@ class Journal:
 class Life:
     """The heartbeat: starts Cursor's agent, gives a turn for every wake still asked for, and stops when rebirth(seconds) is set or when no mind is working and none is queued."""
     def __init__(self, work, words, model, face_pos=None):
+        if 'luna' in str(model).lower():
+            raise ValueError('Refusing a model name that contains luna. Luna is reached only through OpenRouter fast(), never Cursor.')
         self.work, self.words, self.model, self.life = work, words, model, time.strftime('%Y%m%d_%H%M%S_') + str(os.getpid())
         self.face_pos = _clamp_face_pos(face_pos or _load_face_pos(work) or FACE_DEFAULT)
         self.folder = work / 'evidence' / self.life
@@ -564,6 +599,8 @@ def main():
     parser.add_argument('--face-pos', default='', help='face window position as X,Y; default 80,80 or the last position stored in memory.png')
     chosen = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
+    if 'luna' in chosen.model.lower():
+        raise SystemExit('Refusing --model that contains luna. Luna is reached only through OpenRouter fast(), never Cursor.')
     work = Path(chosen.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     face_pos = _parse_face_pos(chosen.face_pos) if chosen.face_pos else None
