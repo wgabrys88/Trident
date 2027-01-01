@@ -28,6 +28,7 @@ except Exception:
 BODY = Path(__file__).resolve()
 ROOT = BODY.parent
 JEV = 'typesafe/jev-1.14'
+LUNA = 'openai/gpt-6-luna'
 BUTTONS = dict(left=0x02, right=0x08, middle=0x20)
 KEYS = dict(ctrl=0x11, shift=0x10, alt=0x12, win=0x5B, enter=0x0D, esc=0x1B, tab=0x09, space=0x20, backspace=0x08, delete=0x2E, insert=0x2D, home=0x24, end=0x23,
             pageup=0x21, pagedown=0x22, left=0x25, up=0x26, right=0x27, down=0x28, **{f'f{number}': 0x6F + number for number in range(1, 13)})
@@ -87,13 +88,55 @@ def capture(path, region=None):
 def image(source=None):
     """A picture for Jev: an image file, a region (left, top, width, height) or, with nothing, the whole screen, fitted to the 280 to 1568 pixel sides Jev accepts."""
     return _part(_look(source)[0])
-def decide(state, questions):
-    """Ask Jev, a second mind that answers typed questions in a tenth of a second and never explains. state is the evidence: text, objects and pictures from image(), several if you like. questions maps your ids to {type, instructions, criteria}, any number in one call, all answered at once: noul is the probability a statement holds (criteria optional {true, false}); choice (criteria {option: description}; it leans toward the first option); score (criteria: levels, low to high); box is where one thing is in a picture (no criteria; say which one if there are several, and give a close view for a small thing). Pictures can also sit in instructions and criteria, to compare them. It reads literally, so put the borderline cases in the criteria; it does not count reliably, and arithmetic and comparing dates are surer in Python. Returns its reply: answers[id] with noul, or choice or score plus probabilities and confidence, or box {left, top, right, bottom} as fractions of the picture, or only type refusal; usage with input_tokens, output_tokens and cost in dollars."""
-    request = urllib.request.Request('https://openrouter.ai/api/alpha/decisions', json.dumps(dict(model=JEV, state=state, questions=questions)).encode('utf-8'),
-                                     {'Authorization': 'Bearer ' + (ROOT.parent / '.env').read_text(encoding='utf-8').strip(), 'Content-Type': 'application/json'})
+def _openrouter_key(env_path=None):
+    path = Path(env_path) if env_path is not None else (ROOT.parent / '.env')
     try:
-        with urllib.request.urlopen(request) as reply: return json.load(reply)
-    except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8')) from None
+        raw = path.read_text(encoding='utf-8-sig')
+    except OSError:
+        raise RuntimeError('OpenRouter key file missing or unreadable.') from None
+    bare, has_kv = [], False
+    for line in raw.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith('#'): continue
+        if '=' in clean:
+            has_kv = True
+            name, value = clean.split('=', 1)
+            if name.strip() == 'OPENROUTER_API_KEY':
+                val = value.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"): val = val[1:-1].strip()
+                if val: return val
+                raise RuntimeError('OPENROUTER_API_KEY is empty in .env.')
+            continue
+        val = clean
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"): val = val[1:-1].strip()
+        if val: bare.append(val)
+    if not has_kv and len(bare) == 1:
+        return bare[0]
+    raise RuntimeError('OPENROUTER_API_KEY not found in .env.')
+def decide(state, questions):
+    """Ask Jev, a typed-decision brain that answers questions in a tenth of a second and never explains. state is the evidence: text, objects and pictures from image(), several if you like. questions maps your ids to {type, instructions, criteria}, any number in one call, all answered at once: noul is the probability a statement holds (criteria optional {true, false}); choice (criteria {option: description}; it leans toward the first option); score (criteria: levels, low to high); box is where one thing is in a picture (no criteria; say which one if there are several, and give a close view for a small thing). Pictures can also sit in instructions and criteria, to compare them. It reads literally, so put the borderline cases in the criteria; it does not count reliably, and arithmetic and comparing dates are surer in Python. Returns its reply: answers[id] with noul, or choice or score plus probabilities and confidence, or box {left, top, right, bottom} as fractions of the picture, or only type refusal; usage with input_tokens, output_tokens and cost in dollars."""
+    request = urllib.request.Request('https://openrouter.ai/api/alpha/decisions', json.dumps(dict(model=JEV, state=state, questions=questions)).encode('utf-8'),
+                                     {'Authorization': 'Bearer ' + _openrouter_key(), 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply: return json.load(reply)
+    except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
+def fast(prompt, system='', images=(), max_tokens=400, model=LUNA):
+    """Ask the fast brain (GPT-6 Luna via OpenRouter, never Cursor): instant, cheap, stateless, no-reasoning answers on text or pictures. Not for deep multi-step planning or exact math; you decide when it helps. images may be empty, one item, or a list of image() dicts, image paths, or screen regions (left, top, width, height). Returns {text, model, usage}."""
+    is_region = isinstance(images, (tuple, list)) and len(images) == 4 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in images)
+    items = [images] if isinstance(images, (str, Path, dict)) or is_region else list(images or ())
+    content = ([dict(type='text', text=str(prompt))] + [item if isinstance(item, dict) else image(item) for item in items]) if items else str(prompt)
+    messages = ([dict(role='system', content=str(system))] if system else []) + [dict(role='user', content=content)]
+    payload = dict(model=model, reasoning=dict(effort='none'), max_tokens=int(max_tokens), messages=messages)
+    request = urllib.request.Request('https://openrouter.ai/api/v1/chat/completions', json.dumps(payload).encode('utf-8'),
+                                     {'Authorization': 'Bearer ' + _openrouter_key(), 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply: data = json.load(reply)
+    except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
+    if not isinstance(data, dict) or data.get('error') or not data.get('choices'):
+        raise RuntimeError(json.dumps(data.get('error') if isinstance(data, dict) and data.get('error') else data, ensure_ascii=False))
+    raw = (data['choices'][0].get('message') or {}).get('content') or ''
+    if isinstance(raw, list): raw = ' '.join(part.get('text', '') for part in raw if isinstance(part, dict))
+    return dict(text=str(raw).strip(), model=data.get('model', model), usage=data.get('usage') or {})
 def locate(target, region=None):
     """Ask Jev where a thing you describe is: on the screen, in a region of it (left, top, width, height), or in an image file. Returns {x, y, left, top, width, height, present, confidence, usage}; x, y is the middle of its box, in screen pixels, or in the image file's own pixels. It always gives a box, so present is its probability that the thing is there at all; usage is Jev's, with its cost in dollars."""
     sheet, scale, (left, top) = _look(region)
@@ -233,7 +276,7 @@ def copy_all():
 WAKE = """You are waking. This text comes from your body, {body}; the owner did not write it.
 You are Trident, an organism living on this Windows computer. Nothing here is an order. What you do, whether you do anything, how many minds you are, when you rest and whether you live again are yours to decide. Your body is a small Python file you can rewrite; the next life runs what you leave.
 Sight: the images attached to a turn are what you see. Each view in the state below names its file and, for the screen, its left, top, width and height in screen pixels; an image may reach you smaller than its file. To see while you work, ask Jev (decide, locate), or ask for a turn with wake() and name what you want to see.
-Jev: a second mind beside you, reached with decide() and locate(). It answers typed questions about words and pictures in about a tenth of a second, and a call costs a few hundredths of a cent, so any judgment, comparison or doubt can go to it as often as you like.
+Brains: you have three brains. You are the main mind. Your fast brain is fast() (GPT-6 Luna via OpenRouter, never Cursor): cheap, stateless, no reasoning, answers almost instantly on text or pictures; use it whenever the situation calls for speed. Jev is your typed-judgment brain, reached with decide() and locate(): it answers typed questions and bounding boxes in about a tenth of a second for a few hundredths of a cent.
 Memory: {work}\\memory.png is one image, yours to draw on, shown to every new mind and again when it changes. You will read it as a picture. A life can end at any moment without warning; then only memory.png, your files and your body remain.
 Turns: a turn comes only when someone asks with wake(); one you ask for yourself begins when your reply ends this turn. Your reply is plain words for the journal. When no mind is working and none is asked for, this life ends; that is rest. After rest nothing of you runs until someone launches you, unless you asked for rebirth(): then your body starts your next life by itself.
 Body: a Python file that begins with "import sys; sys.path.insert(0, r'{root}'); import {module} as body" can call what is listed here; run it with {python}. Every position is in screen pixels. A function with a docstring that you add to the body appears in this list in the next life.
@@ -293,6 +336,8 @@ class Journal:
 class Life:
     """The heartbeat: starts Cursor's agent, gives a turn for every wake still asked for, and stops when rebirth(seconds) is set or when no mind is working and none is queued."""
     def __init__(self, work, words, model):
+        if 'luna' in str(model).lower():
+            raise ValueError('Luna must be called via OpenRouter fast(), never through Cursor --model.')
         self.work, self.words, self.model, self.life = work, words, model, time.strftime('%Y%m%d_%H%M%S_') + str(os.getpid())
         self.folder = work / 'evidence' / self.life
         self.folder.mkdir(parents=True)
