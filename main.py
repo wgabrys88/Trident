@@ -51,11 +51,12 @@ def _look(source=None):
     else:
         left, top, width, height = source or screen()
         picture, corner = ImageGrab.grab(bbox=(left, top, left + width, top + height), all_screens=True).convert('RGB'), (left, top)
-    scale = min(1568 / max(picture.size), max(1, 280 / min(picture.size)))
-    picture = picture.resize(tuple(round(side * scale) for side in picture.size))
+    orig_size = picture.size
+    scale = min(1568 / max(orig_size), max(1, 280 / min(orig_size)))
+    picture = picture.resize(tuple(round(side * scale) for side in orig_size))
     sheet = Image.new('RGB', tuple(max(side, 280) for side in picture.size))
     sheet.paste(picture)
-    return sheet, scale, corner
+    return sheet, scale, corner, orig_size
 def _part(sheet):
     data = io.BytesIO()
     sheet.save(data, 'PNG')
@@ -138,14 +139,16 @@ def fast(prompt, system='', images=(), max_tokens=400, model=LUNA):
     if isinstance(raw, list): raw = ' '.join(part.get('text', '') for part in raw if isinstance(part, dict))
     return dict(text=str(raw).strip(), model=data.get('model', model), usage=data.get('usage') or {})
 def locate(target, region=None):
-    """Ask Jev where a thing you describe is: on the screen, in a region of it (left, top, width, height), or in an image file. Returns {x, y, left, top, width, height, present, confidence, usage}; x, y is the middle of its box, in screen pixels, or in the image file's own pixels. It always gives a box, so present is its probability that the thing is there at all; usage is Jev's, with its cost in dollars."""
-    sheet, scale, (left, top) = _look(region)
+    """Ask Jev where a thing you describe is: on the screen, in a region of it (left, top, width, height), or in an image file. Returns {x, y, left, top, width, height, present, confidence, usage}; x, y is the middle of its box, clamped to the input bounds, in screen pixels or in the image file's own pixels. It always gives a box, so present is its probability that the thing is there at all and confidence is how sure it is of the box; check present, confidence, and box width/height before clicking (if confidence is low or the box is oversized, re-crop tightly instead of clicking blindly); usage is Jev's, with its cost in dollars."""
+    sheet, scale, (left, top), (img_w, img_h) = _look(region)
     reply = decide(['A picture:', _part(sheet)], dict(where=dict(type='box', instructions=target + ', in the picture'),
                                                       there=dict(type='noul', instructions='The picture shows ' + target + '.')))
     answers = reply['answers']
     box = answers['where']['box']
-    x0, x1 = (left + box[edge] * sheet.width / scale for edge in ('left', 'right'))
-    y0, y1 = (top + box[edge] * sheet.height / scale for edge in ('top', 'bottom'))
+    x0 = max(left, min(left + img_w, left + box['left'] * sheet.width / scale))
+    x1 = max(x0, min(left + img_w, left + box['right'] * sheet.width / scale))
+    y0 = max(top, min(top + img_h, top + box['top'] * sheet.height / scale))
+    y1 = max(y0, min(top + img_h, top + box['bottom'] * sheet.height / scale))
     return dict(x=round((x0 + x1) / 2), y=round((y0 + y1) / 2), left=round(x0), top=round(y0), width=round(x1 - x0), height=round(y1 - y0), present=answers['there']['noul'], confidence=answers['where']['confidence'], usage=reply['usage'])
 def windows(text=''):
     """Visible windows whose title contains text, any case, front to back: [{window, title, left, top, width, height, minimized}]. The frame includes a few pixels of invisible border."""
