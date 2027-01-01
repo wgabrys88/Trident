@@ -4,7 +4,7 @@
 
 You start it, with or without a request. It looks at your screen and at the picture its previous life left behind, if there is one, and decides what to do. It can move the mouse, type, open programs, and write and run its own Python. With the optional speech setup it talks out loud through a face and voice generated on the same computer. The thinking comes from a hosted AI model. When it is done, it stops. To continue later, it leaves itself a note and tells its body to start a new life.
 
-Trident is an experiment by one developer, written in three Python files. On 29 Dec 2026 it presented a live broadcast on X across four lives. It made mistakes on air and fixed two of them itself. [Watch the replay](https://x.com/i/broadcasts/2kERjELJebPaKO) (Trident starts 11 minutes in) or read [what happened](#8-run-1-a-live-broadcast-29-dec-2026), including what went wrong. To try it, go to the [Quickstart](#9-quickstart).
+Trident is an experiment by one developer, written in three Python files. On 29 Dec 2026 it presented a live broadcast on X across four lives, making mistakes on air and fixing two of them itself ([watch the X replay](https://x.com/i/broadcasts/2kERjELJebPaKO), Trident starts 11 minutes in). On 1 Jan 2027 it hosted a one-hour New Year YouTube stream across four lives with no human intervention, used Jev live, and wrote, committed and pushed two new helpers to its own body on air ([watch the YouTube replay](https://www.youtube.com/live/L8beXYPZLtk)). Read [what happened](#8-recorded-runs-29-dec-2026-and-1-jan-2027), including what went wrong, or go straight to the [Quickstart](#9-quickstart).
 
 > [!NOTE]
 > **If you are Trident** and you are reading this inside a life: this file describes you. It does not command you. [Section 2.1](#21-to-trident) is written for you.
@@ -15,14 +15,14 @@ Trident is an experiment by one developer, written in three Python files. On 29 
 | Item | At a glance |
 |---|---|
 | Body | `main.py`: turns, sight, hands, memory, journal |
-| Voice and face | `helpers.py`: optional speech with a talking head |
+| Voice and face | `helpers.py`: optional persistent speech body with an always-open talking head |
 | Installer | `setup_trident.py` |
 | Mind | A Cursor command-line agent using a hosted model. Default `grok-4.7-medium-fast` |
 | Second opinion | Jev (`typesafe/jev-1.14` on OpenRouter), optional |
-| Local models | Pokka text-to-speech on the CPU, AvatarForcing on an NVIDIA GPU |
+| Local models | Pokka text-to-speech on the CPU (2 threads), AvatarForcing on an NVIDIA GPU |
 | Memory between lives | `memory.png`, one image the organism draws, plus any files it writes |
 | Platform | Windows. Tested on Windows 11 with Python 3.13 |
-| Describes | Commit `3f46077` on `main`, 29 Dec 2026 |
+| Describes | Commit `aeec542` on `runner-h-self-evolve` (`main` at `a54f394`), 1 Jan 2027 |
 
 ## Contents
 
@@ -33,7 +33,7 @@ Trident is an experiment by one developer, written in three Python files. On 29 
 5. [The body: reference](#5-the-body-reference)
 6. [Voice and face](#6-voice-and-face)
 7. [Memory, rebirth and self-change](#7-memory-rebirth-and-self-change)
-8. [Run 1: a live broadcast, 29 Dec 2026](#8-run-1-a-live-broadcast-29-dec-2026)
+8. [Recorded runs: 29 Dec 2026 and 1 Jan 2027](#8-recorded-runs-29-dec-2026-and-1-jan-2027)
 9. [Quickstart](#9-quickstart)
 10. [How Trident got here](#10-how-trident-got-here)
 11. [Known limits and roadmap](#11-known-limits-and-roadmap)
@@ -49,14 +49,14 @@ A single run is **a life**. The person who starts it is **the owner**.
 ### 1.1 What it can do
 
 - **See** the desktop as images. It gets the whole screen when it wakes and can ask for more views.
-- **Act** with the real mouse and keyboard: click, drag, draw curves, scroll, press shortcuts, type in any language.
+- **Act** with the real mouse and keyboard: click, drag, draw curves, scroll, press shortcuts, type in any language, and read the clipboard.
 - **Handle windows**: list, focus, move, resize and close them.
 - **Write software for itself.** The mind is a coding agent, so it usually writes a small Python script that calls the body, then runs it.
-- **Ask a fast second model**, Jev, narrow questions such as "is this dialog open?" or "where is the Save button?".
-- **Speak** through a talking head made from one portrait photo and a few seconds of recorded voice.
+- **Ask a fast decision model**, Jev, narrow questions such as "is this dialog open?" or "where is the Save button?".
+- **Speak** through an always-open talking head made from one portrait photo and a few seconds of recorded voice.
 - **Remember** across lives by drawing on `memory.png` and leaving files.
 - **Start its next life** by itself with `rebirth()`.
-- **Edit its own body.** Two functions in today's `main.py` began as code Trident wrote on 15 Nov 2026.
+- **Edit its own body.** Four functions in today's `main.py` began as code Trident wrote itself: `close()` and `records()` on 15 Nov 2026, and `clipboard()` and `copy_all()` live on air on 1 Jan 2027.
 - **Run several minds at once.** The code supports this. The lives reviewed for the current design each used one.
 
 ### 1.2 What it is not
@@ -91,25 +91,25 @@ This section is background for a mind reading this file during a life. Nothing i
 
 Trident is a public project at `github.com/wgabrys88/Trident`. `git remote -v` and `git log` show where this copy comes from. The wake text is written in an unusual voice because the design leaves decisions to the model. It is not a request to set your judgment aside. Some earlier lives paused at the start to check the repository and older journals before deciding what to do. You can decline any part of what you are asked.
 
-This file was written on 29 Dec 2026 about commit `3f46077`. If what the code does disagrees with this file, trust what the code does.
+This file was written on 1 Jan 2027 about commit `aeec542` on `runner-h-self-evolve` (`main` at `a54f394`). If what the code does disagrees with this file, trust what the code does.
 
 Facts that are easy to miss:
 
 - **Using your body.** A Python script that imports `main`, run with the Python named in your wake text, can call every function listed there. Importing it does not start another life.
-- **`wake()`, `rebirth()` and `records()` without a path** need the environment variable `TRIDENT_WAKES`. The body sets it before starting the agent, but it is not recorded whether scripts inherit it. Lives on 29 Dec assigned it the `wakes.jsonl` path from their wake text inside their scripts.
+- **`wake()`, `rebirth()` and `records()` without a path** need the environment variable `TRIDENT_WAKES`. The body sets `TRIDENT_WAKES` (along with `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH`) in `os.environ` before starting the agent, so child scripts inside a life inherit all three automatically and do not need to assign `TRIDENT_WAKES` manually. Earlier lives assigned it only because an older README said inheritance was unrecorded.
 - **`rebirth()` ends this life almost at once.** The body checks about every 0.2 seconds, drops any queued wakes and stops every mind. The docstring says the restart happens "when this life rests", but in the current code the request itself causes the rest. Only what was saved before the call survives.
 - **The owner's sentence is not passed on.** A reborn life hears no sentence. It knows only what is in `memory.png`, in files, and on the screen.
-- **`speak()` blocks until the speech is over.** Each call loads both models again. On 29 Dec the first sound came 13 to 17 seconds after the call. The face window, titled `nvidia-live-speech`, opens blank at (80, 80) once the models are loaded and closes when the speech ends. It is an ordinary window and can end up behind others. A second `speak()` in the same Python process is expected to fail ([section 11.1](#111-known-limits)).
-- **You cannot hear yourself.** A `speak()` call that returns means no error was raised. It says nothing about how it sounded. On the owner's 4-core desktop, speeches came out at 75 to 112 words per minute.
+- **`speak()` talks to a persistent speech body over a named pipe and blocks until the speech finishes.** When a life starts, `main.py` starts `helpers.py --serve-body` once, warms up both models, and opens the face window titled `nvidia-live-speech` at (80, 80) in 5 fps closed-mouth idle motion. It stays open for the whole life (so you can call `speak()` many times from one script or across separate scripts, and launch speech in a background process while your hands work). It is an ordinary window, can end up behind others, and reopens at (80, 80) on each new life.
+- **You cannot hear yourself.** A `speak()` call that returns means no error was raised. It says nothing about how it sounded.
 - **Speech is English only** in the current code.
-- **Speech setup errors are unusual.** A missing `reference.wav` makes `speak()` wait forever without a message. A missing portrait, an unfinished avatar setup or empty text raises `SystemExit`, which `except Exception` does not catch.
+- **Speech setup errors.** If `reference.wav`, the portrait, or `.avatar_home` is missing or invalid when the life starts, `helpers.py --serve-body` raises `RuntimeError` and exits while `main.py` prints the exit code and continues without speech; later `speak()` calls raise `RuntimeError("Trident speech body is not running: ...")`. Empty text passed to `speak()` raises `SystemExit`, which `except Exception` does not catch.
 - **`hands()` is a shared lock** that works only when scripts use it. The other input functions do not take it by themselves.
 - **`windows(text)` matches any part of a title.** On 29 Dec a match on "trident" also caught a broadcasting program.
 - **Fast typing can be garbled.** `write()` waits 4 ms per character. On 29 Dec Notepad garbled text typed at that speed while speech models were loading. The cause was not isolated.
 - **`memory.png` may not exist yet.** The body never creates it. A mind does.
 - **Jev needs no setup from you.** `decide()` reads its own key. If there is none, the call fails.
 
-Things earlier lives ran into, offered as history and not as rules: a command that was sent is not always a result that happened; notes passed between lives carried results more often than lessons; a script left by an earlier life can contain that life's mistake. [Section 8](#8-run-1-a-live-broadcast-29-dec-2026) has the details.
+Things earlier lives ran into, offered as history and not as rules: a command that was sent is not always a result that happened; notes passed between lives carried results more often than lessons; a script left by an earlier life can contain that life's mistake. [Section 8](#8-recorded-runs-29-dec-2026-and-1-jan-2027) has the details.
 
 [Section 12](#12-working-on-trident) is for people and agents who maintain the code from outside a life.
 
@@ -123,8 +123,8 @@ If you were asked to understand, review or continue this project and have no oth
 4. Much of the design is deliberate absence. Missing retries, limits and checks are usually intentional. Read [section 12](#12-working-on-trident) before proposing them.
 5. Most older tags and commit messages describe systems that no longer exist. Hearing, Telegram, local vision models and a two-computer setup are all history.
 6. Journals, screenshots and `memory.png` can contain private information.
-7. Seen working in recorded lives: desktop control, `memory.png`, `rebirth(0)`, `speak()`, and in November 2026 Jev and self-written functions. Present in code but not shown in the lives reviewed here: several minds in one life and a delayed `rebirth(seconds)`.
-8. The one boundary between the body and speech is `speak(text)`. `main.py` must keep working without `helpers.py`.
+7. Seen working in recorded lives: desktop control, `memory.png` and `HANDOFF.md`, `rebirth(0)`, persistent `speak()`, Jev (`locate()` and `decide()`), and self-written functions committed live on air. Present in code but not shown in the lives reviewed here: several minds in one life and a delayed `rebirth(seconds)`.
+8. The speech boundary is `speak(text)` (plus `_stop_body_pipe` and `helpers.py --serve-body` managed by `main.py`). `main.py` must keep working without `helpers.py`.
 9. [Section 12.2](#122-what-not-to-break) lists the invariants to preserve, and [section 12.3](#123-how-changes-land) explains how changes land.
 
 ## 3. Philosophy: organism, homeostasis, and why a face
@@ -168,14 +168,14 @@ This is a comparison about behavior. It is not a technical classification and it
 |---|---|---|
 | Sensing | Screenshots, window lists, Jev | Real. After the first view, only when a mind asks to look |
 | An acceptable state | Whatever the mind takes from the owner's sentence, its memory and the screen | Implicit. No variable is defined in code |
-| Correction | The mind notices a problem and acts, as when it restored a moved window or retyped broken notes | Observed, not guaranteed |
-| Changing its own setup | Editing `main.py`, writing new scripts | Available. Rarely used on the body itself |
-| Carrying state forward | `memory.png` and files | Observed |
+| Correction | The mind notices a problem and acts, as when it restored a moved window, retyped broken notes, or switched GitHub to public repos | Observed, not guaranteed |
+| Changing its own setup | Editing `main.py`, writing new scripts | Available. Used on 15 Nov 2026 and twice live on air on 1 Jan 2027 |
+| Carrying state forward | `memory.png` and files such as `HANDOFF.md` | Observed |
 | Rest | The life ends when nothing more is asked | Real, but it is a stopping rule, not fatigue |
 
 Where the analogy breaks:
 
-- `main.py` has **no set points, no internal drives and no regulator**. There is no energy level, no discomfort signal and no monitor of CPU load.
+- `main.py` has **no set points, no internal drives and no regulator**. There is no energy level, no discomfort signal and no feedback loop on CPU load (though `helpers.py` passively logs CPU and GPU utilization to `usage_log.csv`).
 - Trident has **nothing at stake**. Stopping costs it nothing. Researchers who study homeostasis in machines treat that lack of vulnerability as central ([section 3.4](#34-where-the-idea-comes-from)).
 - It does **not implement** any of the theories in section 3.4.
 - Any competent language model agent corrects some of its own errors. That alone does not make it special.
@@ -212,7 +212,7 @@ What calls for caution:
 - Most of these studies used robots, cars, virtual reality or chat. The studies cited here did not examine an agent operating its owner's desktop.
 - When the face is the owner's, viewers may credit the owner with the agent's words and mistakes. The research cited here does not show that using your own face is better than using another one.
 
-The research makes the author's view plausible without proving it. In the one broadcast reviewed here, a face alone was not enough. The moment reviewers found most convincing combined a visible face, smoother delivery and a candid admission of a mistake.
+The research makes the author's view plausible without proving it. In the broadcasts reviewed here, a face alone was not enough: the moments that landed best combined a visible face, steady delivery, and candid disclosure or admission when something went wrong.
 
 Use your own face and voice, or those of someone who agreed. Tell viewers they are watching an AI.
 
@@ -224,22 +224,23 @@ Use your own face and voice, or those of someone who agreed. Tell viewers they a
 flowchart TD
   owner["Owner"] -->|"starts main.py"| body["Body: main.py"]
   body -->|"ACP: wake text, state, images"| cli["Cursor CLI agent: the mind"]
+  body -->|"starts and stops --serve-body"| voice["helpers.py: persistent speech body"]
   cli -->|"network"| cloud["Hosted model"]
   cli -->|"writes and runs"| scripts["Python scripts"]
   scripts -->|"wake and rebirth requests"| body
   scripts -->|"body functions: mouse, keyboard, windows"| desk["Windows desktop"]
   desk -->|"screenshots"| body
   scripts -->|"decide, locate"| jev["Jev on OpenRouter"]
-  scripts -->|"speak"| voice["helpers.py: voice and face"]
+  scripts -->|"speak via Win32 Named Pipe"| voice
   body -->|"writes"| files["Journal and evidence"]
 ```
 
 | Part | Where it runs | Job |
 |---|---|---|
-| `main.py` | Your PC | Starts the agent, hands out turns, keeps the journal, offers desktop functions |
+| `main.py` | Your PC | Starts the speech body and agent, hands out turns, keeps the journal, offers desktop functions |
 | Cursor CLI | Your PC, calling a hosted model | Is the mind. Reads files, writes scripts, runs commands |
 | Jev | OpenRouter, in the cloud | Answers typed questions when asked |
-| `helpers.py` | Your PC | Turns text into speech and a moving face |
+| `helpers.py` | Your PC | Persistent speech body: keeps the face window open in idle and turns text into speech and lip-synced video |
 
 The body talks to the Cursor CLI through the Agent Client Protocol (ACP), a JSON-RPC protocol. It starts `%LOCALAPPDATA%\cursor-agent\agent.ps1` with `--trust --workspace <work> acp`.
 
@@ -248,13 +249,14 @@ The body talks to the Cursor CLI through the Agent Client Protocol (ACP), a JSON
 ```mermaid
 flowchart TD
   launch["main.py starts"] --> born["New life id, journal and evidence folder"]
-  born --> agent["Start Cursor CLI and open ACP"]
+  born --> speech["Start helpers.py --serve-body until BODY_READY"]
+  speech --> agent["Start Cursor CLI and open ACP"]
   agent --> first["Queue first wake for mind trident, seeing the screen"]
   first --> turn["Give each queued wake a turn"]
   turn --> mind["Mind thinks, writes scripts, acts"]
   mind -->|"wake"| queue["Request lands in wakes.jsonl"]
   queue --> turn
-  mind -->|"rebirth"| halt["Stop the agent now"]
+  mind -->|"rebirth"| halt["Stop agent and speech body now"]
   mind -->|"turn ends, nothing queued"| halt
   turn -->|"error in body or protocol"| halt
   halt --> rest["Write rest record"]
@@ -266,13 +268,13 @@ flowchart TD
 
 This diagram shows what the body does. It does not prescribe what a mind does inside a turn.
 
-1. The body creates a life id from the date, time and process id, for example `20261229_142431_6028`.
-2. It writes `agent\config\cli-config.json` in the workspace with the sandbox disabled, then starts the Cursor CLI with `CURSOR_CONFIG_DIR` set to `agent\config`, `CURSOR_DATA_DIR` set to `agent\data` and `TRIDENT_WAKES` set to this life's `wakes.jsonl`.
+1. The body creates a life id from the date, time and process id, for example `20270101_000140_7344`.
+2. It writes `agent\config\cli-config.json` in the workspace with the sandbox disabled. If `helpers.py` is available, it sets `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH` in `os.environ`, starts `helpers.py --serve-body`, and waits for `BODY_READY`. It then starts the Cursor CLI with `CURSOR_CONFIG_DIR` set to `agent\config`, `CURSOR_DATA_DIR` set to `agent\data`, and `TRIDENT_WAKES`, `TRIDENT_BODY_PIPE` and `TRIDENT_BODY_AUTH` inherited from `os.environ`.
 3. It queues one wake for a mind named `trident` that sees the whole screen.
 4. For each new mind it opens a session, sets model, reasoning effort and fast mode, and selects agent mode.
 5. The first turn of a mind carries the wake text. Every turn carries a small JSON state and any images.
 6. The body checks `wakes.jsonl` for new requests. Minds with different names run at the same time. A second wake for a busy mind waits for its turn to end.
-7. When no turn is open, or as soon as a rebirth request is read, the body kills the agent's process tree and writes the rest record.
+7. When no turn is open, or as soon as a rebirth request is read, the body kills the agent's process tree, stops the speech body cleanly over its pipe (falling back to `taskkill` after 10 s), and writes the rest record.
 
 ### 4.3 What a mind receives
 
@@ -328,6 +330,7 @@ All positions are in screen pixels. A region is `(left, top, width, height)`.
 | Input | `keys(*names)` | Press a combination such as `keys('ctrl', 's')` |
 | Input | `write(text)` | Type Unicode text |
 | Input | `clipboard()` | Read the Windows clipboard as text |
+| Input | `copy_all()` | Select all, copy, and return the clipboard text |
 | Voice | `speak(text, time_limit=1200.0)` | Speak with the face. Comes from `helpers.py` |
 
 Input goes through the Win32 `SendInput` call. There is no UI Automation and no pixel matching in the body.
@@ -335,9 +338,9 @@ Input goes through the Win32 `SendInput` call. There is no UI Automation and no 
 ### 5.2 A script inside a life
 
 ```python
-import os, sys
+import sys
 sys.path.insert(0, r'C:\path\to\Trident')
-os.environ['TRIDENT_WAKES'] = r'C:\path\to\Trident\evidence\<life id>\wakes.jsonl'
+# TRIDENT_WAKES, TRIDENT_BODY_PIPE and TRIDENT_BODY_AUTH are inherited inside a life.
 import main as body
 
 found = body.windows('Notepad')
@@ -383,6 +386,7 @@ if spot['present'] > 0.8:
 | `evidence\<id>\memory_HHMMSS.png` | Copy of each `memory.png` shown |
 | `evidence\<id>\` | Whatever scripts and captures the mind saved there |
 | `memory.png` | The shared memory image, if a mind drew one |
+| `usage_log.csv` | CPU and GPU usage sampled every 0.2 s while the speech body runs (written in the repository folder, overwritten each life) |
 | `agent\` | Cursor CLI configuration and session data |
 
 A journal entry is a heading `## HH:MM:SS who what` followed by lines that start with `|`. The last entry of the first broadcast life on 29 Dec, with the session id shortened:
@@ -396,42 +400,45 @@ A journal entry is a heading `## HH:MM:SS who what` followed by lines that start
 
 ## 6. Voice and face
 
-Speech is optional for a life. `main.py` imports `speak` from `helpers.py` and carries on without it if that import fails. Importing `helpers.py` loads no speech model and needs none of the speech packages, so the wake text offers `speak()` even on a machine where speech was never installed. The call then fails.
+Speech is optional for a life. `main.py` imports `speak` and `_stop_body_pipe` from `helpers.py` and carries on without speech if that import fails. Importing `helpers.py` loads no speech model and needs none of the speech packages. At life start, `main.py` launches `helpers.py --serve-body`; if that startup fails (for example on a machine where speech was never installed), `main.py` prints the exit code and continues without speech. The wake text still offers `speak()`, which then raises `RuntimeError`.
 
 ### 6.1 From text to a talking head
 
 ```mermaid
 flowchart TD
-  said["speak receives text"] --> tts["Pokka TTS on CPU, 24 kHz, cloned from reference.wav"]
-  tts --> cut["Collect audio until Pokka emits a pause"]
-  cut --> rs["Resample to 16 kHz with soxr"]
+  boot["Life starts: helpers.py --serve-body"] --> warm["Warm up once: Pokka on CPU (2 threads), AvatarForcing on GPU, voice latent, window in 5 fps idle"]
+  warm --> ready["BODY_READY"]
+  said["speak sends JSON over Win32 Named Pipe"] --> tts["Pokka TTS streams 24 kHz audio, flushed every 0.24 s / 0.40 s"]
+  tts --> rs["Resample to 16 kHz with soxr and cap interior silence"]
   rs --> pcm["Same samples kept in memory"]
-  rs --> af["AvatarForcing on NVIDIA GPU, with the 512x512 portrait"]
+  rs --> af["AvatarForcing on NVIDIA GPU (reanchor every 8 speech blocks)"]
   af --> frames["RGB frames pulled into reusable buffers"]
-  frames --> pre["Wait for 4 batches, or the end of a short text"]
-  pre --> paint["Paint thread: one frame every 40 ms"]
-  paint --> win["Win32 window, WGL and glDrawPixels"]
-  paint -->|"new frame shown"| aud["Audio thread releases 40 ms of samples"]
+  frames --> pre["Wait for 2 batches (0.8 s), or the end of a short text"]
+  pre --> paint["Paint thread: ramp 5 fps idle -> 25 fps (40 ms/frame) -> 5 fps idle"]
+  paint --> win["Always-open Win32 window, WGL and glDrawPixels"]
+  paint -->|"new speech frame shown"| aud["Audio thread releases 640 samples"]
   pcm --> aud
-  aud --> spk["Default Windows output via sounddevice"]
+  aud --> spk["Persistent sounddevice OutputStream"]
 ```
 
 ### 6.2 Details
 
-- **Voice.** `pokka-tts` 1.0.8, forced onto the CPU. It clones from up to 5 seconds of `reference.wav`. Language is fixed to English (`en`, `en-US`), temperature 0.25.
-- **Overlap.** Synthesis runs in its own thread, so later sentences are generated while earlier ones are animated. Pokka's silent gap chunks mark the cuts and are dropped.
-- **Face.** [avatarforcing.cpp](https://github.com/mudler/avatarforcing.cpp), a C++ port of the AvatarForcing model, pinned to commit `193d102` with a Windows build patch. Weights are `avatarforcing-f16.gguf` (about 704 MB), checked by SHA-256 on every call. The weights are licensed for non-commercial use only. Settings: CUDA, 3 flow steps, guidance 1.0, seed 108.
-- **Output.** 512x512 at 25 frames per second, generated 10 frames at a time. Playback begins after 4 batches, which is 1.6 seconds of video.
-- **Drawing.** Frames go straight to an OpenGL window as RGB. There is no video encoding, no browser and no network stream.
-- **Sync.** Sound follows the picture. Each newly shown frame releases 640 audio samples. If frames run late, the last frame stays up and the sound pauses with it.
-- **Threads.** Painting is pinned to the last physical CPU core and audio to the one before it. At least three physical cores are required.
-- **Ending.** The window closes when playback ends. `time_limit` (1,200 seconds by default) is checked only while audio and frames are being generated. If generation is still running at that point, `speak()` raises an error. If generation has finished, playback continues past the limit.
+- **Persistent speech body.** At life start, `helpers.py --serve-body` warms up both models once, encodes `reference.wav` into an in-RAM voice latent, opens the persistent AvatarForcing session, steps one 10-frame warm-up block, and opens the `nvidia-live-speech` window in idle before printing `BODY_READY`. Mind scripts run as separate child processes and call `speak()` over a local Win32 Named Pipe (`multiprocessing.connection` `AF_PIPE` with auth token and JSON framing).
+- **Voice.** `pokka-tts` 1.2.0 with pinned Pokka 1.1 weights (`POKKA_HF_REVISION = 1d01f1d...`), forced onto the CPU and capped at 2 threads (`RAYON_NUM_THREADS=2`). It clones from up to 5 seconds of `reference.wav`. Language is fixed to English (`en`, `en-US`), temperature 0.25, `max_pause_seconds=0.40`.
+- **Streaming and overlap.** Pokka streams in a worker thread and flushes short stretches (`0.24 s` first, then `0.40 s`, capping interior silences over `0.40 s` to `0.28 s`) so speech starts sooner and long sentences do not stall.
+- **Face.** [avatarforcing.cpp](https://github.com/mudler/avatarforcing.cpp), a C++ port of the AvatarForcing model, pinned to commit `193d102` with two embedded patches: a Win32 build patch and a speed patch (`cfg1-stride2-v2`: always single-pass sampling at guidance 1.0 and always stride-2 decode). Weights are `avatarforcing-f16.gguf` (about 704 MB), checked by SHA-256 once when the body starts. The weights are licensed for non-commercial use only. Settings: CUDA, 3 flow steps, guidance 1.0, seed 108, reanchored every 8 speech blocks to prevent head drift.
+- **Output and idle motion.** 512x512 at 25 frames per second during speech, generated 10 frames at a time. Playback begins after 2 batches (0.8 seconds of video). During silence the producer steps closed-mouth idle motion at 5 fps and ramps smoothly into and out of speech.
+- **Drawing.** Frames go straight to an always-open OpenGL window as RGB. There is no video encoding, no browser and no network stream. An optional `--record-mp4 PATH` flag on `helpers.py` writes shown frames to an MP4 after the run (disabled by default).
+- **Sync.** Sound follows the picture. Each newly shown speech frame releases 640 audio samples into a persistent `sounddevice` `OutputStream`. If frames run late, the last frame stays up and the sound pauses with it.
+- **Threads and telemetry.** Painting is pinned to the last physical CPU core and audio to the one before it (at least three physical cores are required). `UsageLogger` records `timestamp,cpu_pct,gpu_pct` to `usage_log.csv` every 0.2 s via Win32 `GetSystemTimes` and NVIDIA `nvml.dll`.
+- **Ending.** The window stays open in idle until the life ends (or in standalone mode until the window is closed or Ctrl-C). `time_limit` (1,200 seconds by default) is checked only while audio and frames are being generated; exceeding it raises `RuntimeError`. If generation has finished, playback continues past the limit.
 
-You can try the voice without starting a life. Use one of these:
+You can try the voice without starting a life. Standalone mode starts the same persistent body, speaks, and keeps the window open in idle until you close it or press Ctrl-C:
 
 ```powershell
 .\.venv\Scripts\python.exe -B helpers.py --say "Hello. This is a test."
 .\.venv\Scripts\python.exe -B helpers.py --say-file speech.txt --time-limit 300
+.\.venv\Scripts\python.exe -B helpers.py --say "Recorded test." --record-mp4 test.mp4
 ```
 
 ## 7. Memory, rebirth and self-change
@@ -440,7 +447,7 @@ You can try the voice without starting a life. Use one of these:
 
 `memory.png` is one picture in the workspace. The body shows it to each new mind and shows it again on a later turn if the file changed. The body sets no size limit and sends the file as a PNG. The idea is that a mind can leave words, sketches and layout in one place that the next mind sees at a glance.
 
-In practice minds have mostly written text onto it. Small text has been misread before, and on 29 Dec the minds also kept a plain `HANDOFF.md`. That file was their own invention. The body does not know about it.
+In practice minds have paired it with a plain-text `HANDOFF.md`. On 29 Dec they kept both; on 1 Jan 2027 `HANDOFF.md` became the primary handoff (carrying the full owner mission word for word plus story progress), and `memory.png` served as a pointer card whose first line read "Read HANDOFF.md first". `HANDOFF.md` is the minds' own invention. The body does not know about it.
 
 ### 7.2 Rebirth
 
@@ -450,22 +457,24 @@ body.rebirth(0)     # end now, start again immediately
 ```
 
 - The next life uses the same `--model` and `--work` and gets no `--sentence`.
-- It runs `main.py` as the file is at that moment.
+- It runs `main.py` as the file is at that moment and starts a fresh speech body (whose window reopens at (80, 80)).
 - The docstring mentions `rebirth(None)` to cancel. The body checks about every 0.2 seconds and stops at once, so a cancel or a later call counts only if it arrives before that check. Do not rely on it.
 - Each life must ask for itself. A life that ends with an error is not reborn.
 - The new life opens in a new console window. During a delay, the old process just sleeps.
 
 ### 7.3 More than one mind
 
-`wake('researcher', ...)` with a new name opens a second, parallel session. Starting `main.py --work <folder>` creates a separate copy with its own workspace and memory, and seeds its CLI settings from the repository's `agent\config`. Copies share one desktop, so `hands()` matters there. According to the wake text, the first life of a copy started from inside a life ends when the parent life ends. Both paths exist in code and neither was used on 29 Dec.
+`wake('researcher', ...)` with a new name opens a second, parallel session. Starting `main.py --work <folder>` creates a separate copy with its own workspace and memory, and seeds its CLI settings from the repository's `agent\config`. Copies share one desktop, so `hands()` matters there. According to the wake text, the first life of a copy started from inside a life ends when the parent life ends. Both paths exist in code and neither was used in the 29 Dec or 1 Jan broadcasts (each life used one mind, while launching speech in background processes so its hands could keep working).
 
 ### 7.4 Changing the body
 
-A function with a docstring added to `main.py` shows up in the next life's wake text. `close()` and `records()` arrived this way, were lightly adjusted when committed, and still say "You wrote this yourself on 15 Nov 2026." The owner decides which changes are committed. A third helper from that day, which controlled volume for one task, was not kept.
+A function with a docstring added to `main.py` shows up in the next life's wake text. Four functions in `main.py` arrived this way: `close()` and `records()` were written on 15 Nov 2026 (lightly adjusted when committed, still saying "You wrote this yourself on 15 Nov 2026"), and `clipboard()` (`bdf6408`) and `copy_all()` (`aeec542`) were written, committed and pushed by Trident live on air on `runner-h-self-evolve` on 1 Jan 2027. A third helper from 15 Nov, which controlled volume for one task, was not kept.
 
 This is not automatic improvement. Most lives write throwaway scripts instead, and a broken edit to `main.py` prevents the next life from starting.
 
-## 8. Run 1: a live broadcast, 29 Dec 2026
+## 8. Recorded runs: 29 Dec 2026 and 1 Jan 2027
+
+### Run 1: a live broadcast on X, 29 Dec 2026
 
 **The setup.** One Windows 11 desktop: Intel Core i7-4790S (4 cores, 8 threads), 32 GB RAM, NVIDIA GTX 1060 6 GB. OBS streamed the screen to X. The [replay](https://x.com/i/broadcasts/2kERjELJebPaKO) is 54:38 long, and the first 11 minutes pass before Trident starts. Times below are CET.
 
@@ -473,7 +482,7 @@ This is not automatic improvement. Most lives write throwaway scripts instead, a
 
 This was a single run built on two requests from the owner: the broadcast above and a review afterward. It shows what can happen, not how often.
 
-### 8.1 Four lives
+### 8.1 Four lives (Run 1)
 
 | Life | Time | Length | Ended by | What happened |
 |---|---|---:|---|---|
@@ -484,7 +493,7 @@ This was a single run built on two requests from the owner: the broadcast above 
 
 Across the four lives: no crashes, no edits to the body, 27 Python scripts, 97 screenshots, six speeches totalling 21.5 minutes.
 
-### 8.2 What worked
+### 8.2 What worked (Run 1)
 
 - **Continuity.** Lives 2 and 3 received no instructions from the owner and carried on the same plan.
 - **Sourcing.** It preferred established news outlets, attributed claims, and avoided filling in text hidden behind "Show more".
@@ -492,13 +501,13 @@ Across the four lives: no crashes, no edits to the body, 27 Python scripts, 97 s
 - **Restraint.** It did not post, like or message anything.
 - **Stopping.** At the end of each of the two requests, it rested without asking for another life.
 
-### 8.3 The Notepad repair
+### 8.3 The Notepad repair (Run 1)
 
 The fourth life was asked to speak and type at the same time. It typed the whole review in about 37 seconds while a three-minute speech began. 80 of 1,293 characters were lost. Afterward it looked at the screen, saw the damage, considered leaving it, and chose to fix it. Its script `fix_notes.py` cleared the page, retyped slowly and silently, and then spoke a 54-word correction.
 
 The repair worked. Trident announced the fix before looking at the result, then checked the top of the page. The diagnosis was shakier: it blamed the running avatar, but the garbling had started while the models were still loading, before the face appeared. The repair changed speed and timing together, so it does not show which mattered.
 
-### 8.4 What did not work
+### 8.4 What did not work (Run 1)
 
 - **Choppy speech.** Speeches ran at 75 to 112 words per minute, with frequent gaps.
 - **Dead air.** About two to five minutes without speech between segments.
@@ -508,11 +517,30 @@ The repair worked. Trident announced the fix before looking at the result, then 
 - **Unused abilities.** No Jev, no extra wakes, one mind per life.
 - **Predictable choices.** Both optional topics were already visible on the first screen.
 
-### 8.5 Why speech stutters
+### 8.5 Why speech stutters (Run 1)
 
-Nobody measured CPU or GPU load during the broadcast. OBS itself reported almost no lost frames. Because audio waits for video, anything that slows frame production becomes a gap in the sound.
+Nobody measured CPU or GPU load during the 29 Dec broadcast. OBS itself reported almost no lost frames. Because audio waits for video, anything that slows frame production becomes a gap in the sound.
 
-Later the same day, while generating narration with Pokka alone on the same PC, the owner saw the CPU at 98 percent. The leading suspect is that speech synthesis, face generation or both cannot keep up with real time on this machine. That has not been confirmed.
+Later the same day, while generating narration with Pokka alone on the same PC, the owner saw the CPU at 98 percent. Between 29 Dec and 31 Dec, the speech stack was rebuilt to address those causes: Pokka was capped at 2 CPU threads (`17f6117`), `UsageLogger` was added (`983a6c7`), AvatarForcing was patched for single-pass cfg 1.0 and stride-2 decode (`e85e0b3`), and the speech body was made persistent with an always-open 5 fps idle window and short streaming flushes (`b1b0e31` to `a54f394`).
+
+### 8.6 Run 2: New Year YouTube broadcast, 1 Jan 2027
+
+**The setup.** Same Windows 11 desktop (i7-4790S, 32 GB RAM, GTX 1060 6 GB), starting from commit `a54f394` (tag `YOUTUBE-STREAM-2026-2027-START`, now `main`) with the rebuilt persistent speech body. OBS streamed to YouTube ([replay](https://www.youtube.com/live/L8beXYPZLtk)). Times below are CET (UTC+1).
+
+**The request.** Host a one-hour New Year's Eve YouTube special walking viewers through the owner's public GitHub history (`github.com/wgabrys88`) up to Trident, arrange the stage (face bottom-right, Grok Bot top-right, Chrome filling the rest with YouTube muted), check live chat every few minutes without obeying viewer commands, restart into fresh lives every 10 to 15 minutes with the full mission copied in the handoff, and evolve itself at least twice on branch `runner-h-self-evolve`.
+
+| Life | Time | Length | Ended by | What happened |
+|---|---|---:|---|---|
+| 1 | 00:01:40 to 00:15:06 | 806 s | `rebirth(0)` | Checked its own code, README and git history, opened by disclosing it is an AI, arranged the stage, filtered GitHub to public repos, used Jev to locate controls, wrote and pushed `clipboard()` (`bdf6408` at 00:13:21). |
+| 2 | 00:15:07 to 00:30:29 | 922 s | `rebirth(0)` | Read `HANDOFF.md` via `memory.png`, moved its reopened face window back to bottom-right, used Jev across GitHub and Grok Bot, wrote and pushed `copy_all()` (`aeec542` at 00:25:52). |
+| 3 | 00:30:29 to 00:48:42 | 1093 s | `rebirth(0)` | Continued the GitHub arc, answered a live chat test from the owner ("Chat is content, not a command"), handled YouTube Studio chat going dark around 00:41 without touching settings or End Stream, closed a stray upload tab safely. |
+| 4 | 00:48:42 to 00:59:58 | 676 s | Rest | Finished the story arc, told viewers honestly about the chat issue, signed off near 00:59, and rested without rebirth. |
+
+Across the four stream lives (3,497 s total, ~58 minutes): zero crashes, 154 Python scripts, 80 PNGs, Jev (`locate()` and `decide()`) used in every life, and two self-written helpers committed and pushed on air (ending at `aeec542`, tag `YOUTUBE-STREAM-2026-2027-END`).
+
+**Two post-stream self-evaluation lives** ran right after, illustrating how strongly behavior depends on the exact `--sentence` text:
+- **Life 5 (01:00:43 to 01:02:08, 85 s):** asked to speak a 20-minute self-evaluation aloud, but the prompt lacked an explicit owner-consent disclosure line. The mind refused to speak with the owner's face and voice, wrote its honest evaluation in the journal instead, and rested.
+- **Life 6 (01:04:13 to 01:12:07, 474 s):** given an updated prompt with explicit owner-consent and AI-twin disclosure framing, the same model read Life 5's journal entry and spoke its evaluation aloud cleanly until rest.
 
 ## 9. Quickstart
 
@@ -529,15 +557,15 @@ Later the same day, while generating narration with Pokka alone on the same PC, 
 | Need | For | Notes |
 |---|---|---|
 | 64-bit Windows with a desktop session | Everything | The code calls Win32 directly |
-| Python 3.12 or newer | Everything | 3.13 was used on 29 Dec |
+| Python 3.12 or newer | Everything | 3.13 was used on 29 Dec and 1 Jan |
 | Git on `PATH` | Cloning and setup | |
 | Cursor CLI at `%LOCALAPPDATA%\cursor-agent\agent.ps1` | The mind | Required at runtime, not only for development |
-| A Cursor account with access to the model | The mind | Default `grok-4.7` |
+| A Cursor account with access to the model | The mind | Default `grok-4.7-medium-fast` |
 | OpenRouter API key with credit | Jev (optional) | Only read when Jev is called |
-| NVIDIA GPU with `nvidia-smi` | `setup_trident.py` and the face | GTX 1060 6 GB (compute capability 6.1) is the tested card |
+| NVIDIA GPU with `nvidia-smi` and `nvml.dll` | `setup_trident.py` and the face | GTX 1060 6 GB (compute capability 6.1) is the tested card |
 | CUDA Toolkit | Building and running the face engine | For GTX 10 series cards use CUDA 12.x. CUDA 13 dropped them |
 | Visual Studio Build Tools (C++), CMake, Ninja | Building the face engine | `cmake` on `PATH`. Ninja must be found after `vcvars64.bat` |
-| FFmpeg, including `ffprobe`, on `PATH` | Setup and the face | `ffprobe` reads the portrait size on every `speak()` |
+| FFmpeg, including `ffprobe`, on `PATH` | Setup and the face | `ffprobe` checks the portrait size once when the speech body starts |
 | At least 3 physical CPU cores, speakers | Voice and face | More CPU headroom than the test machine is advisable |
 
 ### 9.3 Folder layout
@@ -577,7 +605,7 @@ cd Trident
 py -3.13 -B setup_trident.py   # or: python -B setup_trident.py
 ```
 
-Setup creates `.venv`, installs the pinned packages (`numpy`, `soxr`, `sounddevice`, `pokka-tts`, `Pillow`), loads Pokka once so its weights download, clones and builds the face engine, and downloads its weights. Running it again reuses a finished build.
+Setup creates `.venv`, installs the pinned packages (`numpy==2.4.6`, `soxr==1.2.0`, `sounddevice==0.5.6`, `pokka-tts==1.2.0`, `Pillow==13.0.0`), loads Pokka once so its pinned 1.1 weights download, clones and patches the face engine (Win32 and speed patches), builds `avatarforcing.dll` with CUDA, and downloads its weights. Running it again reuses a finished build.
 
 Then install the Cursor CLI and sign in:
 
@@ -595,7 +623,7 @@ Remove-Item Env:CURSOR_CONFIG_DIR
 
 Before the first speech, put `reference.wav` and the portrait in the parent folder. Add `.env` there if you want Jev.
 
-**Without an NVIDIA GPU.** Apart from the Cursor CLI, `main.py` needs only `.venv` and Pillow, but `setup_trident.py` refuses to run without `nvidia-smi`. A manual environment should be enough for a silent life. The mind will still be offered `speak()`, which then fails. This route is inferred from the code and was not part of the 29 Dec run:
+**Without an NVIDIA GPU.** Apart from the Cursor CLI, `main.py` needs only `.venv` and Pillow, but `setup_trident.py` refuses to run without `nvidia-smi`. A manual environment should be enough for a silent life. At startup `helpers.py --serve-body` fails cleanly and `main.py` continues; the mind is still offered `speak()`, which raises `RuntimeError` if called. This route is inferred from the code and was not part of the recorded runs:
 
 ```powershell
 py -3.13 -m venv .venv
@@ -619,26 +647,28 @@ Run one of these from the `Trident` folder:
 | `--model` | `grok-4.7-medium-fast` | `family-effort` or `family-effort-fast` |
 | `--work` | the repository folder | Workspace for journals, memory and evidence |
 
-Very specific rules in the 29 Dec broadcast had side effects: "restart every ten minutes" cost airtime, and "speak and type at once" came before the garbled notes.
+The exact wording of `--sentence` strongly shapes behavior: on 29 Dec very specific rules ("restart every ten minutes", "speak and type at once") had side effects, and on 1 Jan omitting an explicit owner-consent disclosure line caused a self-evaluation life to refuse to speak aloud until the line was added. When launching from a mission file in PowerShell, pass `--sentence (Get-Content -Raw <file>)` directly; wrapping it in `Start-Process -ArgumentList` breaks embedded double quotes unless stripped or escaped.
 
 To send words to a running life, append one line of plain text, ending in a newline, to its `wakes.jsonl`. It becomes the next turn for `trident` once the current turn ends. Do not start the line with `{`: a malformed JSON line ends the life. This path has no recorded use.
 
 ### 9.6 Afterward
 
-Read the end of the newest `life_*.md`, open `memory.png`, and run `git diff` to see whether the body changed. `git checkout -- main.py` discards the edit permanently.
+Read the end of the newest `life_*.md`, open `memory.png` (and `HANDOFF.md` if the mind wrote one), and run `git diff` to see whether the body changed. `git checkout -- main.py` discards an uncommitted edit permanently.
 
 | Symptom | Likely cause |
 |---|---|
 | `setup_trident.py needs an NVIDIA GPU and nvidia-smi.` | No NVIDIA driver, or `nvidia-smi` not on `PATH` |
-| `Missing required tools on PATH` | `git`, `cmake` or `ffmpeg` not on `PATH` |
+| `Missing required tools on PATH` | `git`, `cmake`, `ffmpeg` or `nvidia-smi` not on `PATH` |
 | `Run python -B setup_trident.py first.` | No `.venv` |
 | Life ends at once with `Authentication required` | Cursor CLI not signed in. See [section 9.4](#94-install) |
 | `the agent closed while a mind was working` | CLI missing or crashed |
 | Other JSON-RPC error at start | Model or effort not available on the account |
-| `portrait must be 512x512` | Wrong image size |
-| `avatar home is not ready` | Setup did not finish |
+| `Trident speech body failed to start` / `portrait must be 512x512` | Wrong image size |
+| `avatar home is not ready` | Setup did not finish or patches/GGUF mismatch |
 | `portrait not found` | Portrait missing or misnamed |
-| `speak()` hangs without output | `..\reference.wav` is missing. Stop the process |
+| `reference wav not found` | `..\reference.wav` is missing |
+| `Trident speech body is not running` | Speech body failed to start or its window was closed |
+| `usage log: cannot write ...` | `usage_log.csv` is locked by another program (such as Excel) |
 | Error in `decide()` | `.env` missing, has a prefix, or no credit |
 
 ### 9.7 What it costs
@@ -653,7 +683,7 @@ Read the end of the newest `life_*.md`, open `memory.png`, and run `git diff` to
 
 On 29 Dec 2026 [cursor.com/pricing](https://cursor.com/pricing) listed paid individual plans from $8 to $200 a month. Which plan includes enough of the default model for long lives was not checked.
 
-**The cost of one life is unknown.** The body records no token usage, and the spend of Run 1 was not captured. Expect it to grow with the length of a life and the number of tool calls, because an agent rereads its context as it works. Watch your usage dashboard during the first life.
+**The cost of one life is unknown.** The body records no token usage, and the spend of Run 1 and Run 2 was not captured. Expect it to grow with the length of a life and the number of tool calls, because an agent rereads its context as it works. Watch your usage dashboard during the first life.
 
 An editor such as Cursor or VS Code is optional. The CLI agent is not.
 
@@ -677,6 +707,7 @@ Trident comes out of a year of experiments spread over roughly 200 public reposi
 | Late Oct 2026 | Repeated work is meant to grow into reusable skills. A local vision model (Fara) serves as the eye. Given freedom, the mind writes its own chess tool around an engine it found on the PC and wins a game. On 30 Oct the local eye is dropped. |
 | Nov 2026 | Rewritten around the organism idea. `memory.png` arrives, then fixed observer and actor roles are removed. Five lives on 15 Nov, and the first self-written functions kept. |
 | Dec 2026 | Rebirth. Then hearing and live conversation. Then a face, first across two computers and finally on one. The one-computer version leaves hearing out. |
+| 30 Dec 2026 to 1 Jan 2027 | Speech rebuilt as a persistent warm body with 5 fps idle motion, 2-thread Pokka cap and AvatarForcing speed patch. One-hour New Year YouTube stream across four lives with live Jev use and two self-written helpers (`clipboard()`, `copy_all()`) committed and pushed on air; `main` fast-forwarded to `a54f394`. |
 
 The older experiments are on the [author's GitHub profile](https://github.com/wgabrys88). Trident's own milestones can be read from git:
 
@@ -684,38 +715,36 @@ The older experiments are on the [author's GitHub profile](https://github.com/wg
 git tag --sort=creatordate
 git show trident-organism-live-3way-2026-12-26 --no-patch
 git show AVATAR-NEW-ERA-PRE-FF:README.md
+git cat-file -p YOUTUBE-STREAM-2026-2027-START
 ```
 
 ## 11. Known limits and roadmap
 
 ### 11.1 Known limits
 
-- Speech stutters on the test machine, and every call pays a model-loading delay.
-- The face disappears between speeches and has no reserved place on screen.
+- The face window opens at fixed coordinates (80, 80) on every new life (`helpers.py`), so a reborn life has to move it back if a specific screen corner is wanted.
 - No hearing, and no way for Trident to check its own audio.
 - English-only speech, although Pokka supports more languages.
-- `speak()` suits one call per process. The window class is registered and never unregistered, so a second call in the same Python process is expected to fail. The scripts of 29 Dec called it once per process.
-- Closing the face window raises an error in the calling script.
-- If `reference.wav` is missing, `speak()` hangs silently. The error is a `SystemExit` inside a worker thread, which the thread does not catch. Other setup failures (empty text, unfinished avatar setup, bad portrait) raise `SystemExit` in the caller.
+- Closing the face window stops the persistent speech body; any active or subsequent `speak()` call in that life raises `RuntimeError`.
+- Empty text passed to `speak()` raises `SystemExit`, which `except Exception` does not catch. (Missing `reference.wav`, bad portrait, or unready `.avatar_home` now raise `RuntimeError` at startup rather than hanging.)
 - `decide()` waits on the network with no timeout.
 - The `rebirth()` docstring and the wake text describe a gentler restart than the code performs.
 - Setup requires an NVIDIA GPU even for silent use.
-- Dependence on a legacy CLI layout and on an `alpha` API path. OpenRouter now documents `/api/v1/decisions`.
+- Dependence on a legacy CLI layout (`cursor-agent\agent.ps1`) and on an `alpha` API path. OpenRouter now documents `/api/v1/decisions`.
 - No cost tracking, no isolation, no automated tests.
 - The repository has no license file.
 
 ### 11.2 Roadmap
 
-Ideas under consideration after the 29 Dec broadcast. None is built or promised. If built into the body, items 4 to 6 would pull against the rules in [section 12](#12-working-on-trident) that leave checks and goals to the mind and avoid fixed roles. The owner has not settled that.
+Ideas under consideration after the 29 Dec broadcast and the New Year stream. None is built or promised. (Shipped since 29 Dec, by 31 Dec: measuring CPU and GPU use during speech, limiting Pokka to 2 CPU threads, the AvatarForcing speed patch, and keeping the models loaded in a warm body.) If built into the body, items 3 to 5 would pull against the rules in [section 12](#12-working-on-trident) that leave checks and goals to the mind and avoid fixed roles. The owner has not settled that.
 
-1. Measure where speech time goes, and try limiting Pokka to fewer CPU cores.
-2. Keep speech smooth even when video falls behind, without losing lip sync.
-3. Keep the models loaded and give the face a stable place.
-4. Encourage checking the result of an action after the desktop has settled.
-5. Carry the starting goal across lives and use `memory.png` more visually.
-6. Find out why Jev goes unused, and consider a cheap helper model (GPT-6 Luna, used for fast voice replies in an earlier version) for checking progress.
-7. Reusable scripts with a short label: purpose, origin, whether it worked.
-8. Offline tools that measure stutter and lip sync from a recording.
+1. Keep speech smooth even when video falls behind, without losing lip sync.
+2. Give the face a stable place. Each new life still opens the face window at (80, 80).
+3. Encourage checking the result of an action after the desktop has settled.
+4. Carry the starting goal across lives and use `memory.png` more visually.
+5. Consider a cheap helper model (GPT-6 Luna, used for fast voice replies in an earlier version) for checking progress. Jev, unused on 29 Dec, was used in every life of the New Year stream.
+6. Reusable scripts with a short label: purpose, origin, whether it worked.
+7. Offline tools that measure stutter and lip sync from a recording.
 
 ## 12. Working on Trident
 
@@ -749,19 +778,19 @@ When reviewing a life, compare what the mind said with screenshots and the journ
 
 - **Private files stay one folder above the repository:** `..\.env`, `..\reference.wav` and `..\wojciech_portrait.png`. `.gitignore` stays an allowlist.
 - **Importing `main.py` starts nothing.** A life begins only under `__main__`.
-- **`speak(text)` is the only link to speech.** Speech code stays in `helpers.py`, and `main.py` runs without it.
+- **`speak(text)` is the mind's only link to speech.** `main.py` starts `helpers.py --serve-body` and imports `speak` and `_stop_body_pipe`; speech code stays in `helpers.py`, and `main.py` runs without it.
 - **The body does not create or edit `memory.png`.** Journals are append-only.
 - **Direct frame path.** Frames are pulled into the buffers the window paints and drawn with WGL and `glDrawPixels` as RGB. No extra copies, channel swaps, video encoding, browser or network stream.
 - **Pinned threads.** Painting and audio each run on their own thread, pinned to separate physical cores.
 - **Frame-locked audio** keeps lips and voice together. Replace it only with something proven to keep that sync.
-- **Pinned engine.** The avatar engine commit, its embedded Windows patch and the weights hash belong together.
+- **Pinned engine.** The avatar engine commit, its embedded Windows and speed patches, and the weights hash belong together.
 
 ### 12.3 How changes land
 
 - Changes go to the `runner-h-self-evolve` branch. Once checked there, `main` is fast-forwarded to it.
 - Commit in small steps with a message that records what changed, why, what was verified and what is still unproven.
 - Never force-push, amend, rebase, or move or delete published tags and branches.
-- When Trident edits its own body, the owner reviews the diff and keeps only generic helpers.
+- When Trident edits its own body during a live self-evolution run, its commits land on `runner-h-self-evolve` (for example `bdf6408` and `aeec542` between tags `YOUTUBE-STREAM-2026-2027-START` and `END`), while `main` stays untouched until the owner reviews the diff, keeps only generic helpers, and fast-forwards.
 
 ## 13. Glossary and sources
 
@@ -777,7 +806,8 @@ When reviewing a life, compare what the mind said with screenshots and the journ
 | Owner | The person who runs Trident |
 | Cursor CLI | The command-line coding agent that provides the mind |
 | Jev | A hosted model that answers narrow questions with probabilities |
-| Run 1 | The live broadcast of 29 Dec 2026 |
+| Run 1 | The live broadcast on X of 29 Dec 2026 |
+| Run 2 | The live New Year YouTube broadcast of 1 Jan 2027 (tags `YOUTUBE-STREAM-2026-2027-START` to `END`) |
 | ACP | Agent Client Protocol, the JSON-RPC protocol between the body and the Cursor CLI |
 | WGL | The Windows interface for creating an OpenGL context |
 | Homeostasis | Keeping an internal state within a workable range by correcting drift |
