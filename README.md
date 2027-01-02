@@ -573,7 +573,7 @@ Jarvis\
     evidence\               created on first life
 ```
 
-- `.env` holds the raw key only. Do not write `OPENROUTER_API_KEY=` in front of it. Save it as plain ASCII, for example `Set-Content ..\.env "<key>" -Encoding ascii`.
+- `.env` holds the OpenRouter key, either as one bare line or as `OPENROUTER_API_KEY=<key>`. Jev (`decide()`, `locate()`) and the fast brain (`fast()`) read it the same way.
 - The portrait name is fixed in `default_ref_path()` in `helpers.py`. Rename your own image to match, or change that line.
 - `.gitignore` ignores everything except the files it lists by name, so runtime files stay out of git. A new file is tracked only after you add a `!/<name>` line.
 
@@ -668,7 +668,7 @@ Read the end of the newest `life_*.md`, open `memory.png`, and run `git diff` to
 | `avatar home is not ready` | Setup did not finish |
 | `portrait not found` | Portrait missing or misnamed |
 | `speak()` hangs without output | `..\reference.wav` is missing. Stop the process |
-| Error in `decide()` | `.env` missing, has a prefix, or no credit |
+| Error in `decide()` or `fast()` | `.env` missing, no `OPENROUTER_API_KEY` in it, or no credit |
 
 ### 9.7 What it costs
 
