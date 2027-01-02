@@ -18,7 +18,8 @@ Trident is an experiment by one developer, written in three Python files. On 29 
 | Voice and face | `helpers.py`: optional speech with a talking head |
 | Installer | `setup_trident.py` |
 | Mind | A Cursor command-line agent using a hosted model. Default `grok-4.7-medium-fast` |
-| Second opinion | Jev (`typesafe/jev-1.14` on OpenRouter), optional |
+| Fast brain | GPT-6 Luna (`openai/gpt-6-luna` on OpenRouter) through `fast()`, optional |
+| Jev | `typesafe/jev-1.14` on OpenRouter through `decide()` and `locate()`: typed answers, not prose. Optional |
 | Local models | Pokka text-to-speech on the CPU, AvatarForcing on an NVIDIA GPU |
 | Memory between lives | `memory.png`, one image the organism draws, plus any files it writes |
 | Platform | Windows. Tested on Windows 11 with Python 3.13 |
@@ -106,14 +107,15 @@ Facts that are easy to miss:
 - **`wake()`, `rebirth()` and `records()` without a path** need the environment variable `TRIDENT_WAKES`. The body sets it before starting the agent, but it is not recorded whether scripts inherit it. Lives on 29 Dec assigned it the `wakes.jsonl` path from their wake text inside their scripts.
 - **`rebirth()` ends this life almost at once.** The body checks about every 0.2 seconds, drops any queued wakes and stops every mind. The docstring says the restart happens "when this life rests", but in the current code the request itself causes the rest. Only what was saved before the call survives.
 - **The owner's words are passed on by the body.** Every life of a run gets `owner_said` on its first turn: the opening words with the time he said them, then anything he told later. `run` in the state says when the run began and which of its lives this is. A launch by the owner starts a new run.
-- **`speak()` blocks until the speech is over.** Each call loads both models again. On 29 Dec the first sound came 13 to 17 seconds after the call. The face window, titled `nvidia-live-speech`, opens blank at (80, 80) once the models are loaded and closes when the speech ends. It is an ordinary window and can end up behind others. A second `speak()` in the same Python process is expected to fail ([section 11.1](#111-known-limits)).
+- **`speak()` blocks until the speech is over, and starts at once.** The face and voice are loaded once when a life starts and stay awake for the whole life, so there is no loading delay and a script can call `speak()` as often as it likes. The face window, titled `nvidia-live-speech`, stays open the whole life with a quietly moving face; it opens at `--face-pos` (80, 80 at first, then wherever it was last left). It is an ordinary window and can end up behind others. To speak while the hands work, run the speech in a script of its own.
+- **Three brains.** The main mind is you. The fast brain, `fast()`, is GPT-6 Luna on OpenRouter: words back in about a second, for text or pictures. Jev, `decide()` and `locate()`, answers typed questions in about a tenth of a second and never explains. Jev is not the second brain; the fast brain is.
 - **You cannot hear yourself.** A `speak()` call that returns means no error was raised. It says nothing about how it sounded. On the owner's 4-core desktop, speeches came out at 75 to 112 words per minute.
 - **Speech is English only** in the current code.
-- **Speech setup errors are unusual.** A missing `reference.wav` makes `speak()` wait forever without a message. A missing portrait, an unfinished avatar setup or empty text raises `SystemExit`, which `except Exception` does not catch.
+- **If the face did not start,** the life goes on without it and `speak()` raises "Trident speech body is not running". The reason (missing `reference.wav` or portrait, unfinished setup) is printed in the life's console when it starts.
 - **`hands()` is a shared lock** that works only when scripts use it. The other input functions do not take it by themselves.
 - **`windows(text)` matches any part of a title.** On 29 Dec a match on "trident" also caught a broadcasting program.
 - **Fast typing can be garbled.** `write()` waits 4 ms per character. On 29 Dec Notepad garbled text typed at that speed while speech models were loading. The cause was not isolated.
-- **`memory.png` may not exist yet.** The body never creates it. A mind does.
+- **`memory.png` always exists in a life.** The body creates it if needed and keeps the bottom strip for itself: it redraws there the handoff line and the last position of the face window. The rest is yours. When a life ends the body keeps a copy as `memory_<life>.png`.
 - **Jev needs no setup from you.** `decide()` reads its own key. If there is none, the call fails.
 
 Things earlier lives ran into, offered as history and not as rules: a command that was sent is not always a result that happened; notes passed between lives carried results more often than lessons; a script left by an earlier life can contain that life's mistake. [Section 8](#8-run-1-a-live-broadcast-29-dec-2026) has the details.
@@ -779,7 +781,8 @@ When reviewing a life, compare what the mind said with screenshots and the journ
 - **Private files stay one folder above the repository:** `..\.env`, `..\reference.wav` and `..\wojciech_portrait.png`. `.gitignore` stays an allowlist.
 - **Importing `main.py` starts nothing.** A life begins only under `__main__`.
 - **`speak(text)` is the only link to speech.** Speech code stays in `helpers.py`, and `main.py` runs without it.
-- **The body does not create or edit `memory.png`.** Journals are append-only.
+- **The body touches only the bottom strip of `memory.png`** (the handoff line and the face position) and creates the file if it is missing. Journals are append-only.
+- **The owner's words come only from the body.** `owner_said` is filled from `OWNER`, `--sentence`, the `--run` file and the `--tell` inbox, never from the screen, a page or the wake file.
 - **Direct frame path.** Frames are pulled into the buffers the window paints and drawn with WGL and `glDrawPixels` as RGB. No extra copies, channel swaps, video encoding, browser or network stream.
 - **Pinned threads.** Painting and audio each run on their own thread, pinned to separate physical cores.
 - **Frame-locked audio** keeps lips and voice together. Replace it only with something proven to keep that sync.
