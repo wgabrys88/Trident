@@ -18,7 +18,7 @@ Trident is an experiment by one developer, written in three Python files. On 29 
 | Voice and face | `helpers.py`: optional speech with a talking head |
 | Installer | `setup_trident.py` |
 | Mind | A Cursor command-line agent using a hosted model. Default `grok-4.7-medium-fast` |
-| Fast brain | GPT-6 Luna (`openai/gpt-6-luna` on OpenRouter) through `fast()`, optional |
+| Fast brain | GPT-6 Luna (`openai/gpt-6-luna` on OpenRouter) through `fast()` and `glance()`, optional |
 | Jev | `typesafe/jev-1.14` on OpenRouter through `decide()` and `locate()`: typed answers, not prose. Optional |
 | Local models | Pokka text-to-speech on the CPU, AvatarForcing on an NVIDIA GPU |
 | Memory between lives | `memory.png`, one image the organism draws, plus any files it writes |
@@ -50,7 +50,7 @@ A single run is **a life**. The person who starts it is **the owner**.
 
 ### 1.1 What it can do
 
-- **See** the desktop as images. It gets the whole screen when it wakes and can ask for more views.
+- **See** the desktop as images. The first wake of a life does not attach the screen; a mind can ask for a view, or see in words through Luna.
 - **Act** with the real mouse and keyboard: click, drag, draw curves, scroll, press shortcuts, type in any language.
 - **Handle windows**: list, focus, move, resize and close them.
 - **Write software for itself.** The mind is a coding agent, so it usually writes a small Python script that calls the body, then runs it.
@@ -78,7 +78,7 @@ The middle column is a common pattern, not every product.
 |---|---|---|
 | What is the task? | Given by the user, required | Optional. The owner's opening words are offered to every life of the run |
 | Who acts next? | Fixed roles in code | Whichever mind was asked for with `wake()` |
-| What does it see? | A screenshot every step | The screen at the start, then whatever a wake asks for |
+| What does it see? | A screenshot every step | No screenshot on the first wake; then whatever a wake asks for, or Luna in words |
 | When does it stop? | Step limit, budget or "done" check | When no mind is working or asked for, or a mind asks for rebirth |
 | What is remembered? | A store managed by the program | An image and files the mind writes itself |
 | Can it change its own code? | Usually no | Yes. The next life runs the edited file |
@@ -258,7 +258,7 @@ The body talks to the Cursor CLI through the Agent Client Protocol (ACP), a JSON
 flowchart TD
   launch["main.py starts"] --> born["New life id, journal and evidence folder"]
   born --> agent["Start Cursor CLI and open ACP"]
-  agent --> first["Queue first wake for mind trident, seeing the screen"]
+  agent --> first["Queue first wake for mind trident, without a screenshot"]
   first --> turn["Give each queued wake a turn"]
   turn --> mind["Mind thinks, writes scripts, acts"]
   mind -->|"wake"| queue["Request lands in wakes.jsonl"]
@@ -277,11 +277,11 @@ This diagram shows what the body does. It does not prescribe what a mind does in
 
 1. The body creates a life id from the date, time and process id, for example `20261229_142431_6028`.
 2. It starts the face and voice process and waits until it is ready, stamps the strip on `memory.png`, writes the owner's standing words as a workspace rule and `agent\config\cli-config.json` with the sandbox disabled, then starts the Cursor CLI with `CURSOR_CONFIG_DIR` set to `agent\config`, `CURSOR_DATA_DIR` set to `agent\data` and `TRIDENT_WAKES` set to this life's `wakes.jsonl`.
-3. It queues one wake for a mind named `trident` that sees the whole screen.
+3. It queues one wake for a mind named `trident`, without a screenshot.
 4. For each new mind it opens a session, sets model, reasoning effort and fast mode, and selects agent mode.
 5. The first turn of a mind carries the wake text. Every turn carries a small JSON state and any images.
 6. The body checks `wakes.jsonl` for new requests. Minds with different names run at the same time. A second wake for a busy mind waits for its turn to end.
-7. When no turn is open, or as soon as a rebirth request is read, the body kills the agent's process tree, removes the rule file, keeps a copy of `memory.png` as `memory_<life>.png`, stops the face and voice process and writes the rest record. On rebirth it hands the owner's words to the next life.
+7. When no turn is open, or as soon as a rebirth request is read, the body kills the agent's process tree, removes the rule file, keeps a copy of `memory.png` as `memory_<life>.png`, and writes the rest record. On rest it stops the face and voice process. On rebirth it leaves the face running for the next life and hands on the owner's words.
 
 ### 4.3 What a mind receives
 
@@ -327,6 +327,7 @@ All positions are in screen pixels. A region is `(left, top, width, height)`.
 | Jev | `decide(state, questions)` | Ask typed questions |
 | Jev | `locate(target, region=None)` | Find a described thing |
 | Fast brain | `fast(prompt, images=(), max_tokens=400)` | Ask GPT-6 Luna in words, with pictures if wanted. Returns `{text, model, usage}` |
+| Fast brain | `glance(prompt=..., source=None, max_tokens=300)` | Ask Luna to describe the screen, a region or a file in words. Cheaper than the mind reading the picture |
 | Windows | `windows(text='')` | Visible titled windows, front to back |
 | Windows | `focus(window)` | Bring to front |
 | Windows | `place(window, left, top, width, height)` | Move and resize |
@@ -415,7 +416,7 @@ A journal entry is a heading `## HH:MM:SS who what` followed by lines that start
 
 Speech is optional for a life. `main.py` imports `speak` from `helpers.py` and carries on without it if that import fails. Importing `helpers.py` loads no speech model and needs none of the speech packages, so the wake text offers `speak()` even on a machine where speech was never installed. The call then fails.
 
-When speech is installed, each life starts `helpers.py --serve-body` as a process of its own. The models load once, the face window opens and stays open for the whole life with a quietly moving face, and every `speak()` from any script reaches that process over a named pipe and starts at once.
+When speech is installed, each life starts `helpers.py --serve-body` as a process of its own, unless a previous life left the face running and the new life can adopt it. The models load once, the face window opens and stays open for the whole life with a quietly moving face, and every `speak()` from any script reaches that process over a named pipe and starts at once.
 
 ### 6.1 From text to a talking head
 
@@ -459,7 +460,7 @@ Options of `helpers.py`: `--say TEXT` (repeatable) or `--say-file PATH` to speak
 
 ### 7.1 memory.png
 
-`memory.png` is one picture in the workspace. The body shows it to each new mind and shows it again on a later turn if the file changed. The body sets no size limit and sends the file as a PNG. The bottom strip is the body's: it writes there "This image is the handoff. Always read and update it. No other text files." and the last position of the face window, and it creates the file if it is missing. When a life ends, a copy is kept as `memory_<life>.png`. The idea is that a mind can leave words, sketches and layout in one place that the next mind sees at a glance.
+`memory.png` is one picture in the workspace. When it is new or changed, the body asks Luna to quote its words into the turn, and attaches the picture only if that reading fails. The body sets no size limit on the file. Images sent to a mind are shrunk when the longest side is over 1280 pixels and that saves bytes. The bottom strip is the body's: it writes there "This image is the handoff. Always read and update it. No other text files." and the last position of the face window, and it creates the file if it is missing. When a life ends, a copy is kept as `memory_<life>.png`. The idea is that a mind can leave words, sketches and layout in one place that the next mind sees at a glance.
 
 In practice minds have mostly written text onto it. Small text has been misread before, and on 29 Dec the minds also kept a plain `HANDOFF.md`. That file was their own invention. The body does not know about it.
 

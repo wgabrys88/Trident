@@ -1854,7 +1854,27 @@ def _send_reply(conn, resp):
         conn.close()
 
 
+class _SafeStd:
+    """Keep talking if the parent life is gone and its stdout pipe is dead."""
+    def __init__(self, stream):
+        self._stream = stream
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except Exception:
+            return len(text) if text else 0
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def run_body_server(record_mp4=None, window_x=80, window_y=80):
+    sys.stdout = _SafeStd(sys.stdout)
+    sys.stderr = _SafeStd(sys.stderr)
     pipe_addr = os.environ["TRIDENT_BODY_PIPE"]
     auth_hex = os.environ["TRIDENT_BODY_AUTH"]
     if not pipe_addr or not auth_hex:
