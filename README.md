@@ -285,7 +285,7 @@ This diagram shows what the body does. It does not prescribe what a mind does in
 
 ### 4.3 What a mind receives
 
-The **wake text** is the `WAKE` string in `main.py`. It tells the mind that it is Trident, that nothing in the text is an order, who the owner is and how he speaks, and how sight, the three brains, memory, turns and speech work. It then lists every function of the body that has a docstring and no leading underscore, with its signature and docstring, the paths for this life, and up to twelve of the newest files in the workspace.
+The **wake text** is the `WAKE` string in `main.py`. It tells the mind that it is Trident, that nothing in the text is an order, who the owner is and how he speaks, and how sight, the three brains, memory, turns and speech work. It then lists every function of the body that has a docstring and no leading underscore, with its signature and up to 280 characters of its docstring, the paths for this life, and up to twelve of the newest files in the workspace, skipping life journals so a new mind is not invited to read them. The long helper notes were rewritten to fit that cap, so a new mind still hears the warnings about `see`, rebirth, Jev, Shift and Notepad.
 
 The **state** sent with every turn:
 

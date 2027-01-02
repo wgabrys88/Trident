@@ -153,11 +153,11 @@ def _lay(value, depth=0):
     return '\n'.join(' ' * depth + line for line in str(value).split('\n'))
 
 def wake(mind, note='', see=()):
-    """Ask for a turn. mind is a name: the same name continues that mind after its current turn, a new name is a new mind, different names work at once. note is your words to it. see is what it gets as real images when it wakes: 'screen', a region (left, top, width, height), an image path, or a list of these."""
+    """Ask for a turn. mind is a name: the same name continues that mind after its current turn, a new name is a new mind, different names work at once. note is your words to it. see is images it gets when it wakes: 'screen', a region, a path, or a list of these."""
     alone = isinstance(see, str) or (len(see) == 4 and all(isinstance(value, (int, float)) for value in see))
     with open(os.environ['TRIDENT_WAKES'], 'a', encoding='utf-8') as file: file.write(json.dumps(dict(mind=mind, note=note, see=[see] if alone else list(see))) + '\n')
 def rebirth(seconds=0):
-    """End this life and live again. The life rests as soon as your body reads this, within a fraction of a second: every mind stops and wakes not yet begun are dropped, so leave your memory first. Your body then waits that many seconds and starts your next life in a window of its own, from the body file as it is by then, with the owner's words for this run. Each life asks for itself. Without it, rest lasts until someone launches you. A life that ends by an error is not reborn."""
+    """End this life and live again. Rest starts at once, so leave memory first: minds stop and pending wakes drop. Then wait seconds and start the next life from the body file as it is then, with the owner's words. Without it, rest lasts until launch. An error ending is not reborn."""
     with open(os.environ['TRIDENT_WAKES'], 'a', encoding='utf-8') as file: file.write(json.dumps(dict(rebirth=seconds)) + '\n')
 def now():
     """The local time with its offset, the clock the screen shows."""
@@ -174,7 +174,7 @@ def image(source=None):
     """A picture for Jev: an image file, a region (left, top, width, height) or, with nothing, the whole screen, fitted to the 280 to 1568 pixel sides Jev accepts."""
     return _part(_look(source)[0])
 def decide(state, questions):
-    """Ask Jev, the brain that answers typed questions in a tenth of a second and never explains. state is the evidence: text, objects and pictures from image(), several if you like. questions maps your ids to {type, instructions, criteria}, any number in one call, all answered at once: noul is the probability a statement holds (criteria optional {true, false}); choice (criteria {option: description}; it leans toward the first option); score (criteria: levels, low to high); box is where one thing is in a picture (no criteria; say which one if there are several, and give a close view for a small thing). Pictures can also sit in instructions and criteria, to compare them. It reads literally, so put the borderline cases in the criteria; it does not count reliably, and arithmetic and comparing dates are surer in Python. Returns its reply: answers[id] with noul, or choice or score plus probabilities and confidence, or box {left, top, right, bottom} as fractions of the picture, or only type refusal; usage with input_tokens, output_tokens and cost in dollars."""
+    """Ask Jev typed questions; it never explains. state is text, objects and image() pictures. questions maps ids to {type, instructions, criteria}: noul, choice, score, or box as picture fractions. It reads literally and counts poorly. Returns answers[id] and usage with cost."""
     request = urllib.request.Request('https://openrouter.ai/api/alpha/decisions', json.dumps(dict(model=JEV, state=state, questions=questions)).encode('utf-8'),
                                      {'Authorization': 'Bearer ' + _openrouter_key(), 'Content-Type': 'application/json'})
     try:
@@ -223,7 +223,7 @@ def glance(prompt='Describe what is visible, briefly and literally. Quote readab
     """See in words through Luna, cheaper than reading a picture yourself. source is empty for the whole screen, a region (left, top, width, height), an image path, or a picture from image(). Returns Luna's {text, model, usage}."""
     return fast(prompt, images=image() if source is None else source, max_tokens=max_tokens)
 def locate(target, region=None):
-    """Ask Jev where a thing you describe is: on the screen, in a region of it (left, top, width, height), or in an image file. Returns {x, y, left, top, width, height, present, confidence, usage}; x, y is the middle of its box, in screen pixels, or in the image file's own pixels. It always gives a box, so present is its probability that the thing is there at all; usage is Jev's, with its cost in dollars."""
+    """Ask Jev where a described thing is: on the screen, in a region, or in an image file. Returns x, y, box, present, confidence, usage. x, y is the box middle in screen or file pixels. It always gives a box, so check present."""
     sheet, scale, (left, top) = _look(region)
     reply = decide(['A picture:', _part(sheet)], dict(where=dict(type='box', instructions=target + ', in the picture'),
                                                       there=dict(type='noul', instructions='The picture shows ' + target + '.')))
@@ -291,12 +291,12 @@ def wheel(x, y, notches):
     """Turn the mouse wheel at a point; positive notches scroll up."""
     _mouse(x, y); _mouse(x, y, 0x0800, int(notches) * 120)
 def keys(*names):
-    """Press keys together, then release: keys('ctrl', 's'). A name is one character, a virtual-key number, or ctrl shift alt win enter esc tab space backspace delete insert home end pageup pagedown left up right down f1..f12. A letter names its key in either case, so 'S' is the s key; any other character brings the Shift or AltGr its key needs, so '?' comes out as '?'."""
+    """Press keys together, then release: keys('ctrl', 's'). Names: one character, a virtual-key number, or ctrl shift alt win enter esc tab space backspace delete insert home end pageup pagedown left up right down f1..f12. A letter is that key; other characters add Shift or AltGr."""
     scans = [name if isinstance(name, int) else KEYS.get(name.lower()) or user32.VkKeyScanW(ord(name.lower())) for name in names]
     codes = [code for scan in scans for code in [held for bit, held in ((0x100, 0x10), (0x200, 0x11), (0x400, 0x12)) if scan & bit] + [scan & 0xFF]]
     _send(*[_key(code) for code in codes], *[_key(code, 2) for code in reversed(codes)])
 def write(text, pause=0.004):
-    """Type text into the window in front, in any language; a line break presses Enter. pause is the seconds between characters. Some programs lose or repeat characters typed this fast: in Windows 11 Notepad plain letters mostly survive from a pause of about 0.03 and accented letters at no speed, so text goes there safely only by pasting."""
+    """Type text into the window in front, in any language; a line break presses Enter. pause is seconds between characters. Fast typing can drop or repeat letters; in Windows 11 Notepad, paste instead."""
     for char in text:
         units = char.encode('utf-16-le')
         _send(*([_key(0x0D), _key(0x0D, 2)] if char == '\n' else [_key(0, flags, int.from_bytes(units[at:at + 2], 'little')) for at in range(0, len(units), 2) for flags in (4, 6)]))
@@ -711,8 +711,13 @@ class Life:
         self.journal.say(name, 'wakes', full, text)
         return [dict(type='text', text=full)] + images
     def welcome(self):
-        helpers = '\n'.join(f'  {name}{inspect.signature(thing)}: {inspect.getdoc(thing)}' for name, thing in globals().items() if inspect.isfunction(thing) and thing.__module__ in (__name__, 'helpers') and thing.__doc__ and not name.startswith('_'))
-        left = sorted((path for path in self.work.iterdir() if path.is_file() and path != self.journal.path and not re.fullmatch(r'memory_\d+_\d+_\d+\.png', path.name)), key=lambda path: path.stat().st_mtime)[-12:]
+        def brief(doc):
+            text = ' '.join((doc or '').split())
+            if len(text) <= 280: return text
+            cut = text.rfind('. ', 0, 280)
+            return text[:cut + 1] if cut >= 80 else text[:280]
+        helpers = '\n'.join(f'  {name}{inspect.signature(thing)}: {brief(inspect.getdoc(thing))}' for name, thing in globals().items() if inspect.isfunction(thing) and thing.__module__ in (__name__, 'helpers') and thing.__doc__ and not name.startswith('_'))
+        left = sorted((path for path in self.work.iterdir() if path.is_file() and path != self.journal.path and not re.fullmatch(r'(?:life_\d{8}_\d{6}_\d+\.md|memory_\d+_\d+_\d+\.png)', path.name)), key=lambda path: path.stat().st_mtime)[-12:]
         return WAKE.format(body=BODY, owner=_owner(), root=ROOT, module=BODY.stem, python=sys.executable, work=self.work, journal=self.journal.path, folder=self.folder, wakes=self.wakes, helpers=helpers, left=', '.join(path.name for path in left))
     def hear(self, message):
         if 'method' not in message:
