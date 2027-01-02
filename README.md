@@ -453,6 +453,8 @@ You can try the voice without starting a life. Use one of these:
 .\.venv\Scripts\python.exe -B helpers.py --say-file speech.txt --time-limit 300
 ```
 
+Options of `helpers.py`: `--say TEXT` (repeatable) or `--say-file PATH` to speak; `--time-limit SECONDS`; `--record-mp4 PATH` to write the shown frames to a video afterwards; `--window-x` and `--window-y` for the place of the face window (default 80, 80); and `--serve-body`, which `main.py` uses to keep the face running for a life. Started by hand, the window stays open until you close it.
+
 ## 7. Memory, rebirth and self-change
 
 ### 7.1 memory.png
@@ -561,7 +563,7 @@ Opening words with no consent line, a note on the desktop asking for research on
 | Cursor CLI at `%LOCALAPPDATA%\cursor-agent\agent.ps1` | The mind | Required at runtime, not only for development |
 | A Cursor account with access to the model | The mind | Default `grok-4.7` |
 | OpenRouter API key with credit | Jev (optional) | Only read when Jev is called |
-| NVIDIA GPU with `nvidia-smi` | `setup_trident.py` and the face | GTX 1060 6 GB (compute capability 6.1) is the tested card |
+| NVIDIA GPU with `nvidia-smi` | `setup_trident.py` and the face | GTX 1060 6 GB (compute capability 6.1) is the tested card. The face process also loads `nvml.dll` from the NVIDIA driver |
 | CUDA Toolkit | Building and running the face engine | For GTX 10 series cards use CUDA 12.x. CUDA 13 dropped them |
 | Visual Studio Build Tools (C++), CMake, Ninja | Building the face engine | `cmake` on `PATH`. Ninja must be found after `vcvars64.bat` |
 | FFmpeg, including `ffprobe`, on `PATH` | Setup and the face | `ffprobe` reads the portrait size when the face process starts |
