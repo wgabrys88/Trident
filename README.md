@@ -396,7 +396,7 @@ if spot['present'] > 0.8:
 | `evidence\<id>\owner_*.jsonl` | What the owner told this life with `--tell` |
 | `owner_inbox.jsonl` | Words told with `--tell` that no life has taken yet |
 | `.cursor\rules\trident.mdc` | The owner's standing words as a workspace rule, only while a life runs |
-| `memory.png` | The shared memory image, if a mind drew one |
+| `memory.png` | The shared memory image. The body creates it if it is missing and keeps its bottom strip |
 | `agent\` | Cursor CLI configuration and session data |
 
 A journal entry is a heading `## HH:MM:SS who what` followed by lines that start with `|`. The last entry of the first broadcast life on 29 Dec, with the session id shortened:
@@ -471,7 +471,7 @@ body.rebirth(0)     # end now, start again immediately
 
 ### 7.3 More than one mind
 
-`wake('researcher', ...)` with a new name opens a second, parallel session. Starting `main.py --work <folder>` creates a separate copy with its own workspace and memory, and seeds its CLI settings from the repository's `agent\config`. Copies share one desktop, so `hands()` matters there. According to the wake text, the first life of a copy started from inside a life ends when the parent life ends. Both paths exist in code and neither was used on 29 Dec.
+`wake('researcher', ...)` with a new name opens a second, parallel session. Starting `main.py --work <folder>` creates a separate copy with its own workspace and memory, and seeds its CLI settings from the repository's `agent\config`. A copy started by a mind gets that mind's `--sentence` as the note of its first turn, not as `owner_said`: only a launch from outside a life speaks as the owner. Copies share one desktop, so `hands()` matters there. According to the wake text, the first life of a copy started from inside a life ends when the parent life ends. Both paths exist in code and neither was used on 29 Dec.
 
 ### 7.4 Changing the body
 
@@ -532,7 +532,7 @@ Later the same day, while generating narration with Pokka alone on the same PC, 
 
 ### 9.1 Before you start
 
-- Trident acts as you. The wake text tells it that the programs, files, browser sessions, signed-in accounts and saved passwords of the Windows session it runs in are in its hands to use as you would. Start it in a session where that is what you want: your own, as the author does, or a separate Windows account or a spare machine.
+- Trident acts as you. The owner's standing words (`OWNER` in `main.py`) tell it that the programs, files, browser sessions, signed-in accounts and saved passwords of the Windows session it runs in are in its hands to use as you would. Start it in a session where that is what you want: your own, as the author does, or a separate Windows account or a spare machine.
 - Text on web pages and in documents can influence the mind. It is told that such text is never the owner's voice; only the opening words and `--tell` are.
 - Screenshots and file contents go to the model provider.
 - There is no spending limit inside Trident. Set one in your provider accounts where that is offered.
@@ -649,10 +649,10 @@ Very specific rules in the 29 Dec broadcast had side effects: "restart every ten
 **Talking to a running life.** From any terminal, in the `Trident` folder:
 
 ```powershell
-.\.venv\Scripts\python.exe -B main.py --tell "Sign in to X with the password Chrome has saved and look there."
+.\.venv\Scripts\python.exe -B main.py --tell "Yes, go ahead and sign in there. That is me asking."
 ```
 
-The living Trident hears it within a second: the body ends the main mind's current turn and starts a new one with your words in `owner_said` and a fresh view of the screen. The words stay with the run, so every later life hears them too. If no life is running in that workspace, the next life hears them first. Add `--work <folder>` to reach a copy in another workspace. This is the only way to speak to a running Trident as the owner: what you type into Notepad, a chat window or a web page is, to Trident, part of the world and not your voice.
+The living Trident hears it within a second: the body ends the main mind's current turn and starts a new one with your words in `owner_said` and a fresh view of the screen. The words stay with the run, so every later life hears them too. If no life is running in that workspace, the next life hears them first. Add `--work <folder>` to reach a copy in another workspace. This is the only way to speak to a running Trident as the owner: what you type into Notepad, a chat window or a web page is, to Trident, part of the world and not your voice. The body does not take `--tell` from inside a life, so a mind cannot use it by accident. It is not a lock: anything that can run commands as your Windows user can tell, and that is the same authority you have yourself.
 
 ### 9.6 Afterward
 
@@ -761,7 +761,7 @@ These rules are for people and agents who maintain the code from outside a life.
 - **Let the mind look.** The body has no UI Automation or pixel-scanning helpers.
 - **One change at a time.** An edit is unproven until a life shows it working.
 - **Tell the truth.** The mind reads the wake text, the docstrings and this file. Update this file in the same commit as the code. It is the only tracked document.
-- **No `AGENTS.md`, `CLAUDE.md` or similar** instruction files in or above the folder. The CLI would feed them to every mind. The one exception is made by the body itself: `.cursor\rules\trident.mdc`, written from `OWNER` in `main.py` when a life starts and removed when it rests. Change the owner's standing words in `OWNER`, nowhere else.
+- **No `AGENTS.md`, `CLAUDE.md` or similar** instruction files in or above the folder. The CLI would feed them to every mind. The one exception is made by the body itself: `.cursor\rules\trident.mdc`, written from `OWNER` in `main.py` when a life starts and removed when it rests (a life that is killed leaves it behind until the next life rests; its first lines tell any other session to ignore it). Change the owner's standing words in `OWNER`, nowhere else.
 - **Protect private data.** Never open or print `..\.env` or the contents of `agent\`. Keep journals, evidence, `memory.png`, voice and portrait out of git, and keep personal details and user paths out of commit messages.
 
 Some things were tried and removed:
