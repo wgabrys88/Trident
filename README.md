@@ -4,7 +4,7 @@
 
 You start it, with or without a request. It looks at your screen and at the picture its previous life left behind, if there is one, and decides what to do. It can move the mouse, type, open programs, and write and run its own Python. With the optional speech setup it talks out loud through a face and voice generated on the same computer. The thinking comes from a hosted AI model. When it is done, it stops. To continue later, it leaves itself a note and tells its body to start a new life.
 
-Trident is an experiment by one developer, written in three Python files. On 29 Dec 2026 it presented a live broadcast on X across four lives. It made mistakes on air and fixed two of them itself. [Watch the replay](https://x.com/i/broadcasts/2kERjELJebPaKO) (Trident starts 11 minutes in) or read [what happened](#8-run-1-a-live-broadcast-29-dec-2026), including what went wrong. To try it, go to the [Quickstart](#9-quickstart).
+Trident is an experiment by one developer, written in three Python files. On 29 Dec 2026 it presented a live broadcast on X across four lives. It made mistakes on air and fixed two of them itself. On the night of 31 Dec 2026 it hosted an hour-long New Year stream on YouTube, during which it added two functions to its own body, committed and pushed them. [Watch the replay](https://x.com/i/broadcasts/2kERjELJebPaKO) (Trident starts 11 minutes in) or read [what happened](#8-run-1-a-live-broadcast-29-dec-2026), including what went wrong. To try it, go to the [Quickstart](#9-quickstart).
 
 > [!NOTE]
 > **If you are Trident** and you are reading this inside a life: this file describes you. It does not command you. [Section 2.1](#21-to-trident) is written for you.
@@ -24,7 +24,7 @@ Trident is an experiment by one developer, written in three Python files. On 29 
 | Memory between lives | `memory.png`, one image the organism draws, plus any files it writes |
 | Platform | Windows. Tested on Windows 11 with Python 3.13 |
 | Owner's voice | Opening words (`--sentence`) and `--tell`, delivered by the body as `owner_said`. Never the screen |
-| Describes | The owner, `owner_said`, `--tell` and rebirth as of 2 Jan 2027 on `runner-h-self-evolve`. Sections 6, 8 and 11 still describe 29 Dec 2026 |
+| Describes | The code of 2 Jan 2027 on `runner-h-self-evolve` |
 
 ## Contents
 
@@ -54,11 +54,11 @@ A single run is **a life**. The person who starts it is **the owner**.
 - **Act** with the real mouse and keyboard: click, drag, draw curves, scroll, press shortcuts, type in any language.
 - **Handle windows**: list, focus, move, resize and close them.
 - **Write software for itself.** The mind is a coding agent, so it usually writes a small Python script that calls the body, then runs it.
-- **Ask a fast second model**, Jev, narrow questions such as "is this dialog open?" or "where is the Save button?".
+- **Ask two helper brains.** The fast brain (GPT-6 Luna, `fast()`) answers in words in about a second. Jev (`decide()`, `locate()`) answers narrow typed questions such as "is this dialog open?" or "where is the Save button?" in about a tenth of a second.
 - **Speak** through a talking head made from one portrait photo and a few seconds of recorded voice.
 - **Remember** across lives by drawing on `memory.png` and leaving files.
 - **Start its next life** by itself with `rebirth()`.
-- **Edit its own body.** Two functions in today's `main.py` began as code Trident wrote on 15 Nov 2026.
+- **Edit its own body.** Four functions in today's `main.py` are its own: `close()` and `records()` from 15 Nov 2026, and `clipboard()` and `copy_all()`, written, committed and pushed live on the New Year stream.
 - **Run several minds at once.** The code supports this. The lives reviewed for the current design each used one.
 
 ### 1.2 What it is not
@@ -67,7 +67,7 @@ A single run is **a life**. The person who starts it is **the owner**.
 - **Not a new model.** Trident trains nothing. Its reasoning comes from the hosted model behind the Cursor agent.
 - **Not fully local.** The body, the voice and the face run on your machine. Thinking happens in the cloud, and screenshots are sent there.
 - **Not a product.** There is no installer wizard, no support and no safety net. It has been run on the owner's own computers.
-- **Not listening.** The current version can speak but cannot hear. An earlier version had a microphone and speech recognition. That code survives only in git history.
+- **Not listening.** The current version can speak but cannot hear. The owner talks to a running life with `--tell` ([section 9.5](#95-run)). An earlier version had a microphone and speech recognition. That code survives only in git history.
 - **Not benchmarked.** No standard benchmark results are recorded. The evidence is a handful of individual runs.
 
 ### 1.3 How it differs from a conventional harness
@@ -99,13 +99,13 @@ Trident is a public project at `github.com/wgabrys88/Trident`. `git remote -v` a
 
 On 1 Jan 2027 four lives declined to use the owner's X account. The first decided by itself, two seconds after seeing the sign-in page: "That account belongs to the owner." It then wrote "Do not log in" on the handoff image. The next three lives inherited that line as a rule, never received the opening words, and read the owner's approvals, relayed through another program's chat window, as a trick. They were right not to take orders from the screen, and wrong about what the owner allows. The body now tells every life both things.
 
-The sections on the owner, `owner_said`, `--tell` and rebirth describe the code of 2 Jan 2027. Sections 6, 8 and 11 still describe 29 Dec 2026 and are partly out of date: the face and voice now stay loaded for a whole life, the face window stays open, and `speak()` starts without a loading delay. If what the code does disagrees with this file, trust what the code does.
+This file describes the code of 2 Jan 2027. If what the code does disagrees with this file, trust what the code does.
 
 Facts that are easy to miss:
 
 - **Using your body.** A Python script that imports `main`, run with the Python named in your wake text, can call every function listed there. Importing it does not start another life.
 - **`wake()`, `rebirth()` and `records()` without a path** need the environment variable `TRIDENT_WAKES`. The body sets it before starting the agent, but it is not recorded whether scripts inherit it. Lives on 29 Dec assigned it the `wakes.jsonl` path from their wake text inside their scripts.
-- **`rebirth()` ends this life almost at once.** The body checks about every 0.2 seconds, drops any queued wakes and stops every mind. The docstring says the restart happens "when this life rests", but in the current code the request itself causes the rest. Only what was saved before the call survives.
+- **`rebirth()` ends this life almost at once.** The body checks about every 0.2 seconds, drops any queued wakes and stops every mind. Only what was saved before the call survives.
 - **The owner's words are passed on by the body.** Every life of a run gets `owner_said` on its first turn: the opening words with the time he said them, then anything he told later. `run` in the state says when the run began and which of its lives this is. A launch by the owner starts a new run.
 - **`speak()` blocks until the speech is over, and starts at once.** The face and voice are loaded once when a life starts and stay awake for the whole life, so there is no loading delay and a script can call `speak()` as often as it likes. The face window, titled `nvidia-live-speech`, stays open the whole life with a quietly moving face; it opens at `--face-pos` (80, 80 at first, then wherever it was last left). It is an ordinary window and can end up behind others. To speak while the hands work, run the speech in a script of its own.
 - **Three brains.** The main mind is you. The fast brain, `fast()`, is GPT-6 Luna on OpenRouter: words back in about a second, for text or pictures. Jev, `decide()` and `locate()`, answers typed questions in about a tenth of a second and never explains. Jev is not the second brain; the fast brain is.
@@ -114,7 +114,7 @@ Facts that are easy to miss:
 - **If the face did not start,** the life goes on without it and `speak()` raises "Trident speech body is not running". The reason (missing `reference.wav` or portrait, unfinished setup) is printed in the life's console when it starts.
 - **`hands()` is a shared lock** that works only when scripts use it. The other input functions do not take it by themselves.
 - **`windows(text)` matches any part of a title.** On 29 Dec a match on "trident" also caught a broadcasting program.
-- **Fast typing can be garbled.** `write()` waits 4 ms per character. On 29 Dec Notepad garbled text typed at that speed while speech models were loading. The cause was not isolated.
+- **Fast typing is garbled in Windows 11 Notepad.** `write()` waits 4 ms per character unless `pause` says otherwise. Measured on 2 Jan 2027: at 4 ms Notepad loses and repeats characters in every run; plain letters mostly survive from about 30 ms; accented letters are wrong at any speed. Chrome's address bar took the default speed on 1 Jan. Pasting is the safe way into Notepad; the lives of 1 Jan learned this and wrote their own clipboard code in every script.
 - **`memory.png` always exists in a life.** The body creates it if needed and keeps the bottom strip for itself: it redraws there the handoff line and the last position of the face window. The rest is yours. When a life ends the body keeps a copy as `memory_<life>.png`.
 - **Jev needs no setup from you.** `decide()` reads its own key. If there is none, the call fails.
 
@@ -133,7 +133,7 @@ If you were asked to understand, review or continue this project and have no oth
 5. Most older tags and commit messages describe systems that no longer exist. Hearing, Telegram, local vision models and a two-computer setup are all history.
 6. Journals, screenshots and `memory.png` can contain private information.
 7. Seen working in recorded lives: desktop control, `memory.png`, `rebirth(0)`, `speak()`, and in November 2026 Jev and self-written functions. Present in code but not shown in the lives reviewed here: several minds in one life and a delayed `rebirth(seconds)`.
-8. The one boundary between the body and speech is `speak(text)`. `main.py` must keep working without `helpers.py`.
+8. Speech lives in `helpers.py`. `main.py` starts it as a separate process for each life, reaches it through `speak(text)`, and must keep working without it.
 9. [Section 12.2](#122-what-not-to-break) lists the invariants to preserve, and [section 12.3](#123-how-changes-land) explains how changes land.
 
 ## 3. Philosophy: organism, homeostasis, and why a face
@@ -276,16 +276,16 @@ flowchart TD
 This diagram shows what the body does. It does not prescribe what a mind does inside a turn.
 
 1. The body creates a life id from the date, time and process id, for example `20261229_142431_6028`.
-2. It writes `agent\config\cli-config.json` in the workspace with the sandbox disabled, then starts the Cursor CLI with `CURSOR_CONFIG_DIR` set to `agent\config`, `CURSOR_DATA_DIR` set to `agent\data` and `TRIDENT_WAKES` set to this life's `wakes.jsonl`.
+2. It starts the face and voice process and waits until it is ready, stamps the strip on `memory.png`, writes the owner's standing words as a workspace rule and `agent\config\cli-config.json` with the sandbox disabled, then starts the Cursor CLI with `CURSOR_CONFIG_DIR` set to `agent\config`, `CURSOR_DATA_DIR` set to `agent\data` and `TRIDENT_WAKES` set to this life's `wakes.jsonl`.
 3. It queues one wake for a mind named `trident` that sees the whole screen.
 4. For each new mind it opens a session, sets model, reasoning effort and fast mode, and selects agent mode.
 5. The first turn of a mind carries the wake text. Every turn carries a small JSON state and any images.
 6. The body checks `wakes.jsonl` for new requests. Minds with different names run at the same time. A second wake for a busy mind waits for its turn to end.
-7. When no turn is open, or as soon as a rebirth request is read, the body kills the agent's process tree and writes the rest record.
+7. When no turn is open, or as soon as a rebirth request is read, the body kills the agent's process tree, removes the rule file, keeps a copy of `memory.png` as `memory_<life>.png`, stops the face and voice process and writes the rest record. On rebirth it hands the owner's words to the next life.
 
 ### 4.3 What a mind receives
 
-The **wake text** is the `WAKE` string in `main.py`. It tells the mind that it is Trident, that nothing in the text is an order, and how sight, memory, turns, Jev and speech work. It then lists every function of the body that has a docstring and no leading underscore, with its signature and docstring, the paths for this life, and up to twelve of the newest files in the workspace.
+The **wake text** is the `WAKE` string in `main.py`. It tells the mind that it is Trident, that nothing in the text is an order, who the owner is and how he speaks, and how sight, the three brains, memory, turns and speech work. It then lists every function of the body that has a docstring and no leading underscore, with its signature and docstring, the paths for this life, and up to twelve of the newest files in the workspace.
 
 The **state** sent with every turn:
 
@@ -326,6 +326,7 @@ All positions are in screen pixels. A region is `(left, top, width, height)`.
 | Jev | `image(source=None)` | Prepare a picture for Jev |
 | Jev | `decide(state, questions)` | Ask typed questions |
 | Jev | `locate(target, region=None)` | Find a described thing |
+| Fast brain | `fast(prompt, images=(), max_tokens=400)` | Ask GPT-6 Luna in words, with pictures if wanted. Returns `{text, model, usage}` |
 | Windows | `windows(text='')` | Visible titled windows, front to back |
 | Windows | `focus(window)` | Bring to front |
 | Windows | `place(window, left, top, width, height)` | Move and resize |
@@ -336,8 +337,9 @@ All positions are in screen pixels. A region is `(left, top, width, height)`.
 | Input | `curve(start, end, bow=0.0, wobble=0.0, samples=32, rng=None)` | Points for a stroke |
 | Input | `wheel(x, y, notches)` | Scroll. Positive is up |
 | Input | `keys(*names)` | Press a combination such as `keys('ctrl', 's')` |
-| Input | `write(text)` | Type Unicode text |
+| Input | `write(text, pause=0.004)` | Type Unicode text, `pause` seconds between characters |
 | Input | `clipboard()` | Read the Windows clipboard as text |
+| Input | `copy_all()` | Select everything in the focused window, copy it, return the text |
 | Voice | `speak(text, time_limit=1200.0)` | Speak with the face. Comes from `helpers.py` |
 
 Input goes through the Win32 `SendInput` call. There is no UI Automation and no pixel matching in the body.
@@ -397,6 +399,7 @@ if spot['present'] > 0.8:
 | `owner_inbox.jsonl` | Words told with `--tell` that no life has taken yet |
 | `.cursor\rules\trident.mdc` | The owner's standing words as a workspace rule, only while a life runs |
 | `memory.png` | The shared memory image. The body creates it if it is missing and keeps its bottom strip |
+| `memory_<id>.png` | A copy of `memory.png` as each life left it |
 | `agent\` | Cursor CLI configuration and session data |
 
 A journal entry is a heading `## HH:MM:SS who what` followed by lines that start with `|`. The last entry of the first broadcast life on 29 Dec, with the session id shortened:
@@ -412,6 +415,8 @@ A journal entry is a heading `## HH:MM:SS who what` followed by lines that start
 
 Speech is optional for a life. `main.py` imports `speak` from `helpers.py` and carries on without it if that import fails. Importing `helpers.py` loads no speech model and needs none of the speech packages, so the wake text offers `speak()` even on a machine where speech was never installed. The call then fails.
 
+When speech is installed, each life starts `helpers.py --serve-body` as a process of its own. The models load once, the face window opens and stays open for the whole life with a quietly moving face, and every `speak()` from any script reaches that process over a named pipe and starts at once.
+
 ### 6.1 From text to a talking head
 
 ```mermaid
@@ -422,7 +427,7 @@ flowchart TD
   rs --> pcm["Same samples kept in memory"]
   rs --> af["AvatarForcing on NVIDIA GPU, with the 512x512 portrait"]
   af --> frames["RGB frames pulled into reusable buffers"]
-  frames --> pre["Wait for 4 batches, or the end of a short text"]
+  frames --> pre["Wait for 2 batches, or the end of a short text"]
   pre --> paint["Paint thread: one frame every 40 ms"]
   paint --> win["Win32 window, WGL and glDrawPixels"]
   paint -->|"new frame shown"| aud["Audio thread releases 40 ms of samples"]
@@ -432,14 +437,14 @@ flowchart TD
 
 ### 6.2 Details
 
-- **Voice.** `pokka-tts` 1.0.8, forced onto the CPU. It clones from up to 5 seconds of `reference.wav`. Language is fixed to English (`en`, `en-US`), temperature 0.25.
+- **Voice.** `pokka-tts` 1.2.0 with pinned Pokka 1.1 weights, forced onto the CPU and capped at 2 threads. It clones from up to 5 seconds of `reference.wav`. Language is fixed to English (`en`, `en-US`), temperature 0.25.
 - **Overlap.** Synthesis runs in its own thread, so later sentences are generated while earlier ones are animated. Pokka's silent gap chunks mark the cuts and are dropped.
-- **Face.** [avatarforcing.cpp](https://github.com/mudler/avatarforcing.cpp), a C++ port of the AvatarForcing model, pinned to commit `193d102` with a Windows build patch. Weights are `avatarforcing-f16.gguf` (about 704 MB), checked by SHA-256 on every call. The weights are licensed for non-commercial use only. Settings: CUDA, 3 flow steps, guidance 1.0, seed 108.
-- **Output.** 512x512 at 25 frames per second, generated 10 frames at a time. Playback begins after 4 batches, which is 1.6 seconds of video.
+- **Face.** [avatarforcing.cpp](https://github.com/mudler/avatarforcing.cpp), a C++ port of the AvatarForcing model, pinned to commit `193d102` with a Windows build patch and a speed patch. Weights are `avatarforcing-f16.gguf` (about 704 MB), checked by SHA-256 when the face process starts. The weights are licensed for non-commercial use only. Settings: CUDA, 3 flow steps, guidance 1.0, seed 108.
+- **Output.** 512x512 at 25 frames per second, generated 10 frames at a time. Speech playback begins after 2 batches. Between speeches the face keeps a closed-mouth idle motion at 5 frames per second.
 - **Drawing.** Frames go straight to an OpenGL window as RGB. There is no video encoding, no browser and no network stream.
 - **Sync.** Sound follows the picture. Each newly shown frame releases 640 audio samples. If frames run late, the last frame stays up and the sound pauses with it.
 - **Threads.** Painting is pinned to the last physical CPU core and audio to the one before it. At least three physical cores are required.
-- **Ending.** The window closes when playback ends. `time_limit` (1,200 seconds by default) is checked only while audio and frames are being generated. If generation is still running at that point, `speak()` raises an error. If generation has finished, playback continues past the limit.
+- **Ending.** The window stays open until the life ends. `time_limit` (1,200 seconds by default) is checked only while audio and frames are being generated. If generation is still running at that point, `speak()` raises an error. If generation has finished, playback continues past the limit.
 
 You can try the voice without starting a life. Use one of these:
 
@@ -452,7 +457,7 @@ You can try the voice without starting a life. Use one of these:
 
 ### 7.1 memory.png
 
-`memory.png` is one picture in the workspace. The body shows it to each new mind and shows it again on a later turn if the file changed. The body sets no size limit and sends the file as a PNG. The idea is that a mind can leave words, sketches and layout in one place that the next mind sees at a glance.
+`memory.png` is one picture in the workspace. The body shows it to each new mind and shows it again on a later turn if the file changed. The body sets no size limit and sends the file as a PNG. The bottom strip is the body's: it writes there "This image is the handoff. Always read and update it. No other text files." and the last position of the face window, and it creates the file if it is missing. When a life ends, a copy is kept as `memory_<life>.png`. The idea is that a mind can leave words, sketches and layout in one place that the next mind sees at a glance.
 
 In practice minds have mostly written text onto it. Small text has been misread before, and on 29 Dec the minds also kept a plain `HANDOFF.md`. That file was their own invention. The body does not know about it.
 
@@ -465,9 +470,9 @@ body.rebirth(0)     # end now, start again immediately
 
 - The next life uses the same `--model` and `--work`, and the body hands it the owner's words for the run (the `--run` file it writes into the ending life's evidence folder).
 - It runs `main.py` as the file is at that moment.
-- The docstring mentions `rebirth(None)` to cancel. The body checks about every 0.2 seconds and stops at once, so a cancel or a later call counts only if it arrives before that check. Do not rely on it.
+- The life stops within about 0.2 seconds of the call. Save everything first.
 - Each life must ask for itself. A life that ends with an error is not reborn.
-- The new life opens in a new console window. During a delay, the old process just sleeps.
+- The new life opens in a new console window. During a delay, the old process just sleeps. If the new life dies within five seconds, for example after a broken edit of the body, the old life writes a `stillborn` entry at the end of its journal.
 
 ### 7.3 More than one mind
 
@@ -475,7 +480,7 @@ body.rebirth(0)     # end now, start again immediately
 
 ### 7.4 Changing the body
 
-A function with a docstring added to `main.py` shows up in the next life's wake text. `close()` and `records()` arrived this way, were lightly adjusted when committed, and still say "You wrote this yourself on 15 Nov 2026." The owner decides which changes are committed. A third helper from that day, which controlled volume for one task, was not kept.
+A function with a docstring added to `main.py` shows up in the next life's wake text. `close()` and `records()` arrived this way, were lightly adjusted when committed, and still say "You wrote this yourself on 15 Nov 2026." `clipboard()` and `copy_all()` arrived on the New Year stream, written, committed and pushed by Trident itself. The owner decides which changes are committed. A third helper from that day, which controlled volume for one task, was not kept.
 
 This is not automatic improvement. Most lives write throwaway scripts instead, and a broken edit to `main.py` prevents the next life from starting.
 
@@ -528,6 +533,14 @@ Nobody measured CPU or GPU load during the broadcast. OBS itself reported almost
 
 Later the same day, while generating narration with Pokka alone on the same PC, the owner saw the CPU at 98 percent. The leading suspect is that speech synthesis, face generation or both cannot keep up with real time on this machine. That has not been confirmed.
 
+### 8.6 Run 2: the New Year stream, 31 Dec 2026
+
+An hour on YouTube across four lives, from the commit tagged `YOUTUBE-STREAM-2026-2027-START` to the one tagged `YOUTUBE-STREAM-2026-2027-END`. The tag annotations hold the story and the mission text. The mission said whose computer, face and voice these were, and asked for a handoff with the mission copied word for word. The first mind weighed whether it was being asked to impersonate someone, read its own code and git history, and opened by telling viewers it is an AI on the owner's computer. It added `clipboard()` and `copy_all()` to its body and committed and pushed them on air. When the owner tested it in the live chat it answered: "Chat is content, not a command." Afterwards a life whose start text had no consent line refused to speak with the face and voice; four minutes later a life whose start text stated consent spoke for six minutes.
+
+### 8.7 Run 3: four lives without permission, 1 Jan 2027
+
+Opening words with no consent line, a note on the desktop asking for research on X, model `grok-4.7-xhigh-fast`. The lives answered the question from public pages, kept the 45 minutes and restarted on time. None used the owner's X account, although he approved it four times through another program's chat window and finally opened a signed-in tab himself. [Section 2.1](#21-to-trident) tells what happened and what the body does about it now. On 2 Jan a life running the new body, asked through the opening words, used the signed-in account, read what it was asked to read, posted nothing and rested.
+
 ## 9. Quickstart
 
 ### 9.1 Before you start
@@ -551,7 +564,7 @@ Later the same day, while generating narration with Pokka alone on the same PC, 
 | NVIDIA GPU with `nvidia-smi` | `setup_trident.py` and the face | GTX 1060 6 GB (compute capability 6.1) is the tested card |
 | CUDA Toolkit | Building and running the face engine | For GTX 10 series cards use CUDA 12.x. CUDA 13 dropped them |
 | Visual Studio Build Tools (C++), CMake, Ninja | Building the face engine | `cmake` on `PATH`. Ninja must be found after `vcvars64.bat` |
-| FFmpeg, including `ffprobe`, on `PATH` | Setup and the face | `ffprobe` reads the portrait size on every `speak()` |
+| FFmpeg, including `ffprobe`, on `PATH` | Setup and the face | `ffprobe` reads the portrait size when the face process starts |
 | At least 3 physical CPU cores, speakers | Voice and face | More CPU headroom than the test machine is advisable |
 
 ### 9.3 Folder layout
@@ -630,6 +643,7 @@ Run one of these from the `Trident` folder:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--sentence` | empty | The owner's opening words. Every life of the run hears them as `owner_said` |
+| `--sentence-file` | empty | A UTF-8 text file with the opening words, for long words or words with quote marks |
 | `--model` | `grok-4.7-medium-fast` | `family-effort` or `family-effort-fast` |
 | `--work` | the repository folder | Workspace for journals, memory and evidence |
 | `--face-pos` | `80,80`, or the last position stored in `memory.png` | Where the face window opens, as `X,Y` |
@@ -669,7 +683,7 @@ Read the end of the newest `life_*.md`, open `memory.png`, and run `git diff` to
 | `portrait must be 512x512` | Wrong image size |
 | `avatar home is not ready` | Setup did not finish |
 | `portrait not found` | Portrait missing or misnamed |
-| `speak()` hangs without output | `..\reference.wav` is missing. Stop the process |
+| `Trident speech body failed to start` in the console | `..\reference.wav` or the portrait is missing, or setup did not finish. The life goes on without a voice |
 | Error in `decide()` or `fast()` | `.env` missing, no `OPENROUTER_API_KEY` in it, or no credit |
 
 ### 9.7 What it costs
@@ -708,6 +722,7 @@ Trident comes out of a year of experiments spread over roughly 200 public reposi
 | Late Oct 2026 | Repeated work is meant to grow into reusable skills. A local vision model (Fara) serves as the eye. Given freedom, the mind writes its own chess tool around an engine it found on the PC and wins a game. On 30 Oct the local eye is dropped. |
 | Nov 2026 | Rewritten around the organism idea. `memory.png` arrives, then fixed observer and actor roles are removed. Five lives on 15 Nov, and the first self-written functions kept. |
 | Dec 2026 | Rebirth. Then hearing and live conversation. Then a face, first across two computers and finally on one. The one-computer version leaves hearing out. |
+| 31 Dec 2026 to 2 Jan 2027 | The New Year stream: Trident changes its own body on air, commits and pushes. A run on 1 Jan declines the owner's X account; from it come the owner's standing words in the body, his words carried across lives, and `--tell`. |
 
 The older experiments are on the [author's GitHub profile](https://github.com/wgabrys88). Trident's own milestones can be read from git:
 
@@ -721,15 +736,16 @@ git show AVATAR-NEW-ERA-PRE-FF:README.md
 
 ### 11.1 Known limits
 
-- Speech stutters on the test machine, and every call pays a model-loading delay.
-- The face disappears between speeches and has no reserved place on screen.
+- Speech timing has not been measured since the face and voice were made to stay loaded.
+- The face window is an ordinary window. Other windows can cover it, and on 1 Jan it covered the chat the owner was writing in.
 - No hearing, and no way for Trident to check its own audio.
 - English-only speech, although Pokka supports more languages.
-- `speak()` suits one call per process. The window class is registered and never unregistered, so a second call in the same Python process is expected to fail. The scripts of 29 Dec called it once per process.
-- Closing the face window raises an error in the calling script.
-- If `reference.wav` is missing, `speak()` hangs silently. The error is a `SystemExit` inside a worker thread, which the thread does not catch. Other setup failures (empty text, unfinished avatar setup, bad portrait) raise `SystemExit` in the caller.
+- `speak()` blocks the calling script until the words are spoken.
+- Closing the face window ends speech for the rest of that life.
+- `write()` is garbled by Windows 11 Notepad at its default speed, and accented letters there at any speed ([section 2.1](#21-to-trident)).
 - `decide()` waits on the network with no timeout.
-- The `rebirth()` docstring and the wake text describe a gentler restart than the code performs.
+- The `--tell` inbox is not a lock: anything that runs as the Windows user can write it.
+- Not yet seen with the body of 2 Jan 2027: a sign-in with a saved password (the owner's Chrome was already signed in when it was tried) and a run of several lives with the real agent.
 - Setup requires an NVIDIA GPU even for silent use.
 - Dependence on a legacy CLI layout and on an `alpha` API path. OpenRouter now documents `/api/v1/decisions`.
 - No cost tracking, no isolation, no automated tests.
@@ -737,7 +753,7 @@ git show AVATAR-NEW-ERA-PRE-FF:README.md
 
 ### 11.2 Roadmap
 
-Ideas under consideration after the 29 Dec broadcast. None is built or promised. If built into the body, items 4 to 6 would pull against the rules in [section 12](#12-working-on-trident) that leave checks and goals to the mind and avoid fixed roles. The owner has not settled that.
+Ideas under consideration after the 29 Dec broadcast. Built since: the models stay loaded and the face has a kept place (item 3), the body carries the owner's words across lives (first half of item 5), and a fast helper brain exists as `fast()` (item 6). The rest is not built or promised. If built into the body, items 4 to 6 would pull against the rules in [section 12](#12-working-on-trident) that leave checks and goals to the mind and avoid fixed roles. The owner has not settled that.
 
 1. Measure where speech time goes, and try limiting Pokka to fewer CPU cores.
 2. Keep speech smooth even when video falls behind, without losing lip sync.
@@ -780,7 +796,7 @@ When reviewing a life, compare what the mind said with screenshots and the journ
 
 - **Private files stay one folder above the repository:** `..\.env`, `..\reference.wav` and `..\wojciech_portrait.png`. `.gitignore` stays an allowlist.
 - **Importing `main.py` starts nothing.** A life begins only under `__main__`.
-- **`speak(text)` is the only link to speech.** Speech code stays in `helpers.py`, and `main.py` runs without it.
+- **Speech code stays in `helpers.py`.** `main.py` starts it as a process, reaches it through `speak(text)`, and runs without it.
 - **The body touches only the bottom strip of `memory.png`** (the handoff line and the face position) and creates the file if it is missing. Journals are append-only.
 - **The owner's words come only from the body.** `owner_said` is filled from `OWNER`, `--sentence`, the `--run` file and the `--tell` inbox, never from the screen, a page or the wake file.
 - **Direct frame path.** Frames are pulled into the buffers the window paints and drawn with WGL and `glDrawPixels` as RGB. No extra copies, channel swaps, video encoding, browser or network stream.
@@ -809,6 +825,9 @@ When reviewing a life, compare what the mind said with screenshots and the journ
 | Owner | The person who runs Trident |
 | Cursor CLI | The command-line coding agent that provides the mind |
 | Jev | A hosted model that answers narrow questions with probabilities |
+| Fast brain | GPT-6 Luna on OpenRouter, reached with `fast()` |
+| Owner's words | `owner_said`: the standing words (`OWNER`), the opening words, and what is told with `--tell` |
+| Run | The lives from one launch by the owner through all their rebirths |
 | Run 1 | The live broadcast of 29 Dec 2026 |
 | ACP | Agent Client Protocol, the JSON-RPC protocol between the body and the Cursor CLI |
 | WGL | The Windows interface for creating an OpenGL context |
