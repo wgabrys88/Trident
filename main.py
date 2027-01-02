@@ -180,6 +180,14 @@ def decide(state, questions):
     try:
         with urllib.request.urlopen(request) as reply: return json.load(reply)
     except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8')) from None
+def spend():
+    """Read OpenRouter key usage: total, daily, weekly, monthly, limit and remaining. Does not print the key."""
+    request = urllib.request.Request('https://openrouter.ai/api/v1/key', headers={'Authorization': 'Bearer ' + _openrouter_key()})
+    try:
+        with urllib.request.urlopen(request) as reply: data = json.load(reply)
+    except urllib.error.HTTPError as refusal: raise RuntimeError(refusal.read().decode('utf-8', 'replace')) from None
+    info = data.get('data') or data
+    return {name: info.get(name) for name in ('usage', 'usage_daily', 'usage_weekly', 'usage_monthly', 'limit', 'limit_remaining', 'is_free_tier')}
 def _openrouter_key():
     path = ROOT.parent / '.env'
     try:

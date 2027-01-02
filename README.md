@@ -326,6 +326,7 @@ All positions are in screen pixels. A region is `(left, top, width, height)`.
 | Jev | `image(source=None)` | Prepare a picture for Jev |
 | Jev | `decide(state, questions)` | Ask typed questions |
 | Jev | `locate(target, region=None)` | Find a described thing |
+| OpenRouter | `spend()` | Read key usage: total, daily, weekly, monthly, limit and remaining |
 | Fast brain | `fast(prompt, images=(), max_tokens=400)` | Ask GPT-6 Luna in words, with pictures if wanted. Returns `{text, model, usage}` |
 | Fast brain | `glance(prompt=..., source=None, max_tokens=300)` | Ask Luna to describe the screen, a region or a file in words. Cheaper than the mind reading the picture |
 | Windows | `windows(text='')` | Visible titled windows, front to back |
